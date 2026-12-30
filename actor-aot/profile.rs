@@ -16,15 +16,21 @@ impl<'a> Tokens<'a> {
                 if s.is_empty() {
                     break;
                 }
-                let n = if s.starts_with("critical-write") && !s.as_bytes().get(14).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+                let n = if s.starts_with("critical-write")
+                    && !s
+                        .as_bytes()
+                        .get(14)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                {
                     14
                 } else if s.starts_with("->") {
                     2
-                } else { s
-                    .bytes()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
-                    .count()
-                    .max(1) };
+                } else {
+                    s.bytes()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                        .count()
+                        .max(1)
+                };
                 tokens.push_back(&s[..n]);
                 s = &s[n..];
             }
@@ -72,54 +78,71 @@ impl<'a> Tokens<'a> {
 }
 #[derive(Debug)]
 pub struct Plan {
-    serial: bool,
-    stages: usize,
+    stages: Vec<(bool, i64)>,
     input: i64,
-    pub delta: i64,
     turns: Vec<i64>,
 }
 pub fn parse(src: &str) -> Result<Plan> {
     let mut p = Tokens::lex(src)?;
-    p.require("define")?;
-    let serial = p.accept("serial");
-    p.require("actor")?;
-    let ty = p.name()?;
-    p.require("as")?;
-    let counter = p.accept("state");
-    let delta;
-    if counter {
-        if !serial {
-            return Err("E_SERIAL_REQUIRED");
+    let mut types = std::collections::BTreeMap::new();
+    let mut counter = false;
+    while p.accept("define") {
+        if types.len() == 8 {
+            return Err("E_TYPE_LIMIT");
         }
-        p.require("{ let int")?;
-        let field = p.name()?;
-        p.require(":")?;
-        delta = p.number()?;
-        p.require("; } receive ( ActorMail < int >")?;
-        let mail = p.name()?;
-        p.require(") : void { val")?;
-        let total = p.name()?;
-        p.require("= handle_state ( critical-write |")?;
-        let view = p.name()?;
-        if view == mail || mail == total || view == total {
-            return Err("E_DUPLICATE");
+        if counter {
+            return Err("E_COUNTER_CHILD");
         }
-        p.require("| -> {")?;
-        let projection = format!("{view} . {field}");
-        p.require(&format!("{projection} = {projection} + {mail} . value ; {projection} ; }} ) ;"))?;
-        p.require(&format!("self . send ( {total} ) ;"))?;
-    } else {
-        p.require("receive ( ActorMail < int >")?;
-        let mail = p.name()?;
-        p.require(") : void { self . send (")?;
-        if p.name()? != mail {
-            return Err("E_MAIL");
+        let serial = p.accept("serial");
+        p.require("actor")?;
+        let ty = p.name()?;
+        p.require("as")?;
+        counter = p.accept("state");
+        if counter && !types.is_empty() {
+            return Err("E_COUNTER_CHILD");
         }
-        p.require(". value +")?;
-        delta = p.number()?;
-        p.require(") ; self . end ( ) ;")?;
+        let delta;
+        if counter {
+            if !serial {
+                return Err("E_SERIAL_REQUIRED");
+            }
+            p.require("{ let int")?;
+            let field = p.name()?;
+            p.require(":")?;
+            delta = p.number()?;
+            p.require("; } receive ( ActorMail < int >")?;
+            let mail = p.name()?;
+            p.require(") : void { val")?;
+            let total = p.name()?;
+            p.require("= handle_state ( critical-write |")?;
+            let view = p.name()?;
+            if view == mail || mail == total || view == total {
+                return Err("E_DUPLICATE");
+            }
+            p.require("| -> {")?;
+            let projection = format!("{view} . {field}");
+            p.require(&format!(
+                "{projection} = {projection} + {mail} . value ; {projection} ; }} ) ;"
+            ))?;
+            p.require(&format!("self . send ( {total} ) ;"))?;
+        } else {
+            p.require("receive ( ActorMail < int >")?;
+            let mail = p.name()?;
+            p.require(") : void { self . send (")?;
+            if p.name()? != mail {
+                return Err("E_MAIL");
+            }
+            p.require(". value +")?;
+            delta = p.number()?;
+            p.require(") ; self . end ( ) ;")?;
+        }
+        p.require("return ; } end")?;
+        if types.insert(ty, (serial, delta)).is_some() {
+            return Err("E_DUPLICATE_ACTOR");
+        }
     }
-    p.require("return ; } end pub async routine main ( ) : void {")?;
+    p.require("pub async routine main ( ) : void {")?;
+    let mut stages = Vec::new();
     let mut workers = Vec::new();
     while p.accept("val") {
         if workers.len() == 8 {
@@ -130,9 +153,7 @@ pub fn parse(src: &str) -> Result<Plan> {
             return Err("E_DUPLICATE");
         }
         p.require("= spawn")?;
-        if p.name()? != ty {
-            return Err("E_ACTOR");
-        }
+        stages.push(*types.get(p.name()?).ok_or("E_ACTOR")?);
         p.require("( )")?;
         if p.accept("under") {
             p.require("workers")?
@@ -156,7 +177,7 @@ pub fn parse(src: &str) -> Result<Plan> {
         }
         let worker = workers[0];
         let mut turns = Vec::new();
-        let mut sum = delta;
+        let mut sum = stages[0].1;
         while p.accept(worker) {
             if turns.len() == 64 {
                 return Err("E_TURN_LIMIT");
@@ -180,16 +201,22 @@ pub fn parse(src: &str) -> Result<Plan> {
             }
             p.require(". value ) ;")?;
         }
-        p.require(&format!("stop {worker} ; await {worker} . get_done ( ) ; return ; }}"))?;
+        p.require(&format!(
+            "stop {worker} ; await {worker} . get_done ( ) ; return ; }}"
+        ))?;
         if !p.0.is_empty() {
             return Err("E_TRAILING");
         }
         let input = *turns.first().ok_or("E_NO_TURNS")?;
-        return Ok(Plan { serial, stages: 1, input, delta, turns });
+        return Ok(Plan {
+            stages,
+            input,
+            turns,
+        });
     }
     let mut input = 0;
     let mut value = 0;
-    for &worker in &workers {
+    for (&worker, &(_, delta)) in workers.iter().zip(&stages) {
         p.require(worker)?;
         p.require(". send (")?;
         if let Some(&previous) = replies.last() {
@@ -225,28 +252,29 @@ pub fn parse(src: &str) -> Result<Plan> {
         return Err("E_TRAILING");
     }
     Ok(Plan {
-        serial,
-        stages: workers.len(),
+        stages,
         input,
-        delta,
         turns: Vec::new(),
     })
 }
 
 impl Plan {
     pub fn scalar(&self) -> String {
-        if !self.turns.is_empty() {
+        if !self.turns.is_empty() || self.stages.iter().any(|s| s.1 != self.stages[0].1) {
             return "pub fnc main(int payload, int prior): int { return payload + prior; }".into();
         }
         format!(
             "pub fnc main(int payload): int {{ return payload + {}; }}",
-            self.delta
+            self.stages[0].1
         )
     }
     pub fn entry(&self) -> String {
         format!(
-            "const STAGES:usize={}; const SERIAL:bool={}; const INPUT:i64={}; const DELTA:i64={}; const TURNS:&[i64]=&{:?};",
-            self.stages, self.serial, self.input, self.delta, self.turns
+            "const STAGES:usize={}; const SPECS:[(bool,i64);STAGES]={:?}; const INPUT:i64={}; const TURNS:&[i64]=&{:?};",
+            self.stages.len(),
+            self.stages,
+            self.input,
+            self.turns
         )
     }
 }
@@ -291,8 +319,8 @@ fn strict() {
         assert!(parse(&src.replace(before, after)).is_err(), "{after}")
     }
     assert!(parse(&format!("{src} garbage")).is_err());
-    assert!(!parse(src).unwrap().serial);
-    assert!(parse(include_str!("serial.atto")).unwrap().serial);
+    assert!(!parse(src).unwrap().stages[0].0);
+    assert!(parse(include_str!("serial.atto")).unwrap().stages[0].0);
 }
 
 #[test]
@@ -319,7 +347,7 @@ fn source_limits_and_binding() {
 #[test]
 fn sibling_bindings_and_arithmetic() {
     let src = include_str!("siblings.atto");
-    assert_eq!(parse(src).unwrap().stages, 2);
+    assert_eq!(parse(src).unwrap().stages.len(), 2);
     for (from, to, err) in [
         (
             " with { supervisor = workers; }",
@@ -354,7 +382,7 @@ fn serial_counter() {
     let source = include_str!("counter.atto");
     let plan = parse(source).unwrap();
     assert_eq!(plan.turns, [4, 35]);
-    assert_eq!(plan.delta, 3);
+    assert_eq!(plan.stages[0].1, 3);
     assert!(plan.scalar().contains("payload + prior"));
     for (before, after) in [
         ("serial actor", "actor"),
@@ -367,10 +395,27 @@ fn serial_counter() {
     ] {
         assert!(parse(&source.replace(before, after)).is_err(), "{after}");
     }
-    let extra = |n| (0..n).map(|i| format!(
+    let extra = |n| {
+        (0..n).map(|i| format!(
         "worker.send(1); val r{i} = (await worker.outputs.next()).value.unwrap(); stdio.stdout.write(r{i}.value);"
-    )).collect::<String>();
+    )).collect::<String>()
+    };
     let expand = |n| source.replace("stop worker;", &(extra(n) + "stop worker;"));
     assert_eq!(parse(&expand(62)).unwrap().turns.len(), 64);
     assert_eq!(parse(&expand(63)).unwrap_err(), "E_TURN_LIMIT");
+}
+
+#[test]
+fn mixed_actor_types_are_bound_by_name() {
+    let src = include_str!("mixed.atto");
+    let plan = parse(src).unwrap();
+    assert_eq!(plan.stages, [(false, 3), (true, 11)]);
+    assert!(plan.scalar().contains("payload + prior"));
+    for (before, after, code) in [
+        ("actor Finish", "actor Start", "E_DUPLICATE_ACTOR"),
+        ("spawn Finish", "spawn Unknown", "E_ACTOR"),
+        ("28", "9223372036854775800", "E_OVERFLOW"),
+    ] {
+        assert_eq!(parse(&src.replace(before, after)).unwrap_err(), code);
+    }
 }

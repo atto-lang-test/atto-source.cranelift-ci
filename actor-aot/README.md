@@ -1,10 +1,14 @@
 # Supervised integer actor AOT probe
 
-This opt-in frontend accepts one named actor type, one receive with integer addition and self termination, and one ordered main routine. It checks identifiers, literals, arithmetic bounds and lifecycle operations. Both supervisor spellings select the only registered host supervisor, workers. An omitted, repeated or unknown owner fails before output. See the paired fixtures for the complete supported grammar.
+This opt-in frontend accepts up to eight named stateless actor types with one integer addition receive each and one ordered main routine. It checks identifiers, literals, arithmetic bounds and lifecycle operations. Both supervisor spellings select the only registered host supervisor, workers. An omitted, repeated or unknown owner fails before output. See the paired fixtures for the complete supported grammar.
 
 The lowerer emits a typed input, delta and mode, a scalar Atto receive function and LLVM IR. A fixed native host specializes this lifecycle at build time and links the selected receive implementation. At runtime it supervises one to eight siblings, stores each message in the receiving actor’s private slab, uses the broker for admission and cleanup, flushes the reply and verifies stale grant rejection. The ready and done awaits are synchronous fast paths. No guest parser, interpreter or fallback runs in the executable.
 
-In `siblings.atto` the main routine starts both children, waits for readiness and copies the first integer reply into the second mailbox. Every child has its own grant and heap. The supervisor owns the actor references. No actor contains another actor. The profile checks each binding, the order of the sends and awaits, and arithmetic at every stage. Eight is a probe resource limit only. All stages use the same actor type and run in dependency order. The host test also retires a sender between delivery and consumption to verify that the receiver owns its copy.
+In `siblings.atto` the main routine starts both children, waits for readiness and copies the first integer reply into the second mailbox. Every child has its own grant and heap. The supervisor owns the actor references. No actor contains another actor. The profile checks each binding, the order of the sends and awaits, and arithmetic at every stage. Eight is a probe resource limit only. Stages run in dependency order. Their types may differ. The host test also retires a sender between delivery and consumption to verify that the receiver owns its copy.
+
+In `mixed.atto`, the declarations appear in reverse order. The supervisor starts concurrent Start first and serial Finish second. Each worker receives its own mode and increment at spawn. The two replies are 31 and 42. When increments vary, the checked scalar object receives the worker increment as its second argument. Only one receive kernel is required. The serial counter remains a separate single-child profile. Mixing stateful and stateless declarations is rejected.
+
+Run the optional shared checks with `ACTOR_BACKEND=rust sh "$CONF/fixtures/supervised-actor-v1/mixed.sh" "$PWD/actor-aot/run.sh"` or select the other backends below.
 
 From the repository root run one of the following in a trusted checkout with Rust 2024 support.
 

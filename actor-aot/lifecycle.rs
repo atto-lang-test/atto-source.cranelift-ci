@@ -52,6 +52,7 @@ fn receive(payload: i64, prior: i64) -> i64 {
 }
 const CAP: usize = 1 << 20;
 struct Worker {
+    delta: i64,
     actor: Actor,
     grant: Grant,
     mail: ScopedHandle32,
@@ -63,10 +64,15 @@ struct Supervisor {
     children: Vec<Worker>,
 }
 impl Supervisor {
+    #[cfg(test)]
     fn spawn(&mut self) {
         self.spawn_direct(Dispatch::Shared);
     }
+    #[cfg(test)]
     fn spawn_direct(&mut self, dispatch: Dispatch) {
+        self.spawn_spec(dispatch, SPECS[0]);
+    }
+    fn spawn_spec(&mut self, dispatch: Dispatch, (serial, delta): (bool, i64)) {
         assert!(self.children.len() < 8);
         let mut cfg = Config::new(65536, 65536);
         cfg.commit_granule = 4096;
@@ -76,26 +82,29 @@ impl Supervisor {
             .broker
             .spawn(Trust::Trusted, Placement::Direct(dispatch), cfg, 2, 2, CAP)
             .unwrap();
-        let mode = if SERIAL {
+        let mode = if serial {
             Mode::Serial
         } else {
             Mode::Concurrent
         };
         let grant = self
             .broker
-            .attach(a, mode, if SERIAL { 1 } else { 2 }, 0)
+            .attach(a, mode, if serial { 1 } else { 2 }, 0)
             .unwrap();
         let mail = self.broker.allocate(a, 8).unwrap();
         let state = (!TURNS.is_empty()).then(|| {
             let handle = self.broker.allocate(a, 8).unwrap();
-            self.broker.with_loan(a, &handle, Loan::Write, |mut cell| {
-                for (i, byte) in DELTA.to_le_bytes().into_iter().enumerate() {
-                    cell.write(i, byte).unwrap();
-                }
-            }).unwrap();
+            self.broker
+                .with_loan(a, &handle, Loan::Write, |mut cell| {
+                    for (i, byte) in delta.to_le_bytes().into_iter().enumerate() {
+                        cell.write(i, byte).unwrap();
+                    }
+                })
+                .unwrap();
             handle
         });
         self.children.push(Worker {
+            delta,
             actor: a,
             grant,
             mail,
@@ -128,16 +137,18 @@ impl Supervisor {
             })
             .unwrap();
         let reply = if let Some(handle) = &w.state {
-            self.broker.with_loan(w.actor, handle, Loan::Write, |mut cell| {
-                let prior = i64::from_le_bytes(std::array::from_fn(|i| cell.read(i).unwrap()));
-                let next = receive(value, prior);
-                for (i, byte) in next.to_le_bytes().into_iter().enumerate() {
-                    cell.write(i, byte).unwrap();
-                }
-                next
-            }).unwrap()
+            self.broker
+                .with_loan(w.actor, handle, Loan::Write, |mut cell| {
+                    let prior = i64::from_le_bytes(std::array::from_fn(|i| cell.read(i).unwrap()));
+                    let next = receive(value, prior);
+                    for (i, byte) in next.to_le_bytes().into_iter().enumerate() {
+                        cell.write(i, byte).unwrap();
+                    }
+                    next
+                })
+                .unwrap()
         } else {
-            receive(value, DELTA)
+            receive(value, w.delta)
         };
         self.broker.returned(w.grant, turn).unwrap();
         let cleanup = self.broker.cleanup(w.grant, id).unwrap();
@@ -153,7 +164,9 @@ impl Supervisor {
             }
             self.broker.retire(w.actor).unwrap();
             assert!(self.broker.enqueue(w.grant, Kind::Data).is_err());
-            if completed { eprintln!("done"); }
+            if completed {
+                eprintln!("done");
+            }
         }
     }
 }
@@ -175,8 +188,8 @@ fn main() -> std::io::Result<()> {
         broker: Broker::new(STAGES * CAP),
         children: Vec::new(),
     };
-    for _ in 0..STAGES {
-        workers.spawn();
+    for spec in SPECS {
+        workers.spawn_spec(Dispatch::Shared, spec);
     }
     let result = (|| -> std::io::Result<()> {
         let mut stdout = std::io::stdout().lock();
@@ -234,7 +247,7 @@ fn suspended_cancel_fences_wake_and_preserves_other_child() {
     host.broker.cleaned(old.grant, id, clean, true).unwrap();
     host.broker.retire(old.actor).unwrap();
     assert!(host.broker.wake(old.grant, w).is_err());
-    assert_eq!(host.dispatch(0), INPUT + DELTA);
+    assert_eq!(host.dispatch(0), INPUT + SPECS[0].1);
     host.stop(true);
 }
 
@@ -291,7 +304,7 @@ fn direct_mail_survives_tenant_revocation() {
             spawn(&mut host.broker, Trust::Trusted, hosted),
             Err(Error::Authority)
         );
-        assert_eq!(host.dispatch(0), INPUT + DELTA);
+        assert_eq!(host.dispatch(0), INPUT + SPECS[0].1);
         host.stop(true);
     }
 }
@@ -313,7 +326,7 @@ fn copied_reply_outlives_retired_sender() {
             .with_loan(receiver.actor, &sender.mail, Loan::Read, |_| ())
             .is_err()
     );
-    host.send(0, -1 - DELTA);
+    host.send(0, -1 - SPECS[0].1);
     let reply = host.dispatch(0);
     host.send(1, reply);
     let old = host.children.remove(0);
@@ -327,6 +340,25 @@ fn copied_reply_outlives_retired_sender() {
         })
         .unwrap();
     assert_eq!(saved, -1);
-    assert_eq!(host.dispatch(0), DELTA - 1);
+    assert_eq!(host.dispatch(0), SPECS[0].1 - 1);
+    host.stop(true);
+}
+
+#[test]
+fn stage_replies_match_their_own_declarations() {
+    let mut host = Supervisor {
+        broker: Broker::new(STAGES * CAP),
+        children: Vec::new(),
+    };
+    for spec in SPECS {
+        host.spawn_spec(Dispatch::Shared, spec);
+    }
+    let mut payload = INPUT;
+    for (i, (_, delta)) in SPECS.iter().enumerate() {
+        host.send(i, payload);
+        let actual = host.dispatch(i);
+        assert_eq!(actual, payload.checked_add(*delta).unwrap());
+        payload = actual;
+    }
     host.stop(true);
 }
