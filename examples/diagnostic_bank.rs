@@ -1,3 +1,4 @@
+#[allow(dead_code)] // this example only calls the validation entry points
 #[path = "../src/frontend.rs"]
 mod frontend;
 

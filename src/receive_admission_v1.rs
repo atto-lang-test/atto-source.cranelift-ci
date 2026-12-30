@@ -17,72 +17,174 @@ fn next_gate(counter: &AtomicU64) -> Result<u64, Error> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind { Data, Method }
+pub enum Kind {
+    Data,
+    Method,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mode { Concurrent, Serial }
+pub enum Mode {
+    Concurrent,
+    Serial,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error { InvalidConfig, Fenced, Capacity, Exhausted, Stale, WrongPhase }
+pub enum Error {
+    InvalidConfig,
+    Fenced,
+    Capacity,
+    Exhausted,
+    Stale,
+    WrongPhase,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Invocation { gate: u64, actor: u64, incarnation: u64, id: u64, slot: usize }
+pub struct Invocation {
+    gate: u64,
+    actor: u64,
+    incarnation: u64,
+    id: u64,
+    slot: usize,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Turn { invocation: Invocation, sequence: u64 }
+pub struct Turn {
+    invocation: Invocation,
+    sequence: u64,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Wait { invocation: Invocation, sequence: u64 }
+pub struct Wait {
+    invocation: Invocation,
+    sequence: u64,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    Ready, Running(Turn), Parking(Turn, Wait, bool), Parked(Wait),
-    CleanupReady, Cleaning(Turn), Quarantined,
+    Ready,
+    Running(Turn),
+    Parking(Turn, Wait, bool),
+    Parked(Wait),
+    CleanupReady,
+    Cleaning(Turn),
+    Quarantined,
 }
 #[derive(Clone, Copy, Debug)]
-struct Entry { ticket: Invocation, kind: Kind, phase: Phase, cancelled: bool }
+struct Entry {
+    ticket: Invocation,
+    kind: Kind,
+    phase: Phase,
+    cancelled: bool,
+}
 
 /// A gate belongs to one authenticated local incarnation. The external owner
 /// must enforce unique durable incarnation authority across processes/restore.
 pub struct Admission<const N: usize> {
-    gate: u64, actor: u64, incarnation: u64, mode: Mode,
-    data_limit: usize, method_limit: usize, next: u64, fenced: bool,
+    gate: u64,
+    actor: u64,
+    incarnation: u64,
+    mode: Mode,
+    data_limit: usize,
+    method_limit: usize,
+    next: u64,
+    fenced: bool,
     slots: [Option<Entry>; N],
 }
 impl<const N: usize> Admission<N> {
-    pub fn new(actor: u64, incarnation: u64, mode: Mode, data_limit: usize,
-               method_limit: usize) -> Result<Self, Error> {
-        if actor == 0 || incarnation == 0 || data_limit == 0
+    pub fn new(
+        actor: u64,
+        incarnation: u64,
+        mode: Mode,
+        data_limit: usize,
+        method_limit: usize,
+    ) -> Result<Self, Error> {
+        if actor == 0
+            || incarnation == 0
+            || data_limit == 0
             || (mode == Mode::Serial && data_limit != 1)
-            || data_limit.checked_add(method_limit).filter(|n| *n <= N).is_none() {
+            || data_limit
+                .checked_add(method_limit)
+                .filter(|n| *n <= N)
+                .is_none()
+        {
             return Err(Error::InvalidConfig);
         }
         let gate = next_gate(&NEXT_GATE)?;
-        Ok(Self { gate, actor, incarnation, mode, data_limit, method_limit,
-            next: 0, fenced: false, slots: [None; N] })
+        Ok(Self {
+            gate,
+            actor,
+            incarnation,
+            mode,
+            data_limit,
+            method_limit,
+            next: 0,
+            fenced: false,
+            slots: [None; N],
+        })
     }
     fn issue(&mut self) -> Result<u64, Error> {
         self.next = self.next.checked_add(1).ok_or(Error::Exhausted)?;
         Ok(self.next)
     }
     fn entry(&self, t: Invocation) -> Result<Entry, Error> {
-        self.slots.get(t.slot).copied().flatten().filter(|e| e.ticket == t)
+        self.slots
+            .get(t.slot)
+            .copied()
+            .flatten()
+            .filter(|e| e.ticket == t)
             .ok_or(Error::Stale)
     }
-    fn set(&mut self, t: Invocation, e: Entry) { self.slots[t.slot] = Some(e); }
-    pub fn mode(&self) -> Mode { self.mode }
+    fn set(&mut self, t: Invocation, e: Entry) {
+        self.slots[t.slot] = Some(e);
+    }
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
     pub fn live(&self, kind: Kind) -> usize {
-        self.slots.iter().flatten().filter(|e| e.kind == kind).count()
+        self.slots
+            .iter()
+            .flatten()
+            .filter(|e| e.kind == kind)
+            .count()
     }
     pub fn admit(&mut self, kind: Kind) -> Result<Invocation, Error> {
-        if self.fenced { return Err(Error::Fenced); }
-        let limit = match kind { Kind::Data => self.data_limit, Kind::Method => self.method_limit };
-        if self.live(kind) >= limit { return Err(Error::Capacity); }
-        let slot = self.slots.iter().position(Option::is_none).ok_or(Error::Capacity)?;
-        let t = Invocation { gate: self.gate, actor: self.actor, incarnation: self.incarnation,
-            id: self.issue()?, slot };
-        self.set(t, Entry { ticket: t, kind, phase: Phase::Ready, cancelled: false });
+        if self.fenced {
+            return Err(Error::Fenced);
+        }
+        let limit = match kind {
+            Kind::Data => self.data_limit,
+            Kind::Method => self.method_limit,
+        };
+        if self.live(kind) >= limit {
+            return Err(Error::Capacity);
+        }
+        let slot = self
+            .slots
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Error::Capacity)?;
+        let t = Invocation {
+            gate: self.gate,
+            actor: self.actor,
+            incarnation: self.incarnation,
+            id: self.issue()?,
+            slot,
+        };
+        self.set(
+            t,
+            Entry {
+                ticket: t,
+                kind,
+                phase: Phase::Ready,
+                cancelled: false,
+            },
+        );
         Ok(t)
     }
     /// Caller separately acquires a physical worker and any required state loans.
     pub fn begin(&mut self, t: Invocation) -> Result<Turn, Error> {
         let mut e = self.entry(t)?;
-        if e.phase != Phase::Ready { return Err(Error::WrongPhase); }
-        let turn = Turn { invocation: t, sequence: self.issue()? };
+        if e.phase != Phase::Ready {
+            return Err(Error::WrongPhase);
+        }
+        let turn = Turn {
+            invocation: t,
+            sequence: self.issue()?,
+        };
         e.phase = Phase::Running(turn);
         self.set(t, e);
         Ok(turn)
@@ -91,8 +193,13 @@ impl<const N: usize> Admission<N> {
     pub fn prepare_wait(&mut self, turn: Turn) -> Result<Wait, Error> {
         let t = turn.invocation;
         let mut e = self.entry(t)?;
-        if e.phase != Phase::Running(turn) { return Err(Error::WrongPhase); }
-        let wait = Wait { invocation: t, sequence: self.issue()? };
+        if e.phase != Phase::Running(turn) {
+            return Err(Error::WrongPhase);
+        }
+        let wait = Wait {
+            invocation: t,
+            sequence: self.issue()?,
+        };
         e.phase = Phase::Parking(turn, wait, false);
         self.set(t, e);
         Ok(wait)
@@ -101,9 +208,13 @@ impl<const N: usize> Admission<N> {
     pub fn wake(&mut self, wait: Wait) -> Result<(), Error> {
         let t = wait.invocation;
         let mut e = self.entry(t)?;
-        if e.cancelled { return Err(Error::WrongPhase); }
+        if e.cancelled {
+            return Err(Error::WrongPhase);
+        }
         e.phase = match e.phase {
-            Phase::Parking(turn, pending, false) if pending == wait => Phase::Parking(turn, wait, true),
+            Phase::Parking(turn, pending, false) if pending == wait => {
+                Phase::Parking(turn, wait, true)
+            }
             Phase::Parked(pending) if pending == wait => Phase::Ready,
             _ => return Err(Error::WrongPhase),
         };
@@ -114,10 +225,19 @@ impl<const N: usize> Admission<N> {
     pub fn confirm_park_returned(&mut self, turn: Turn) -> Result<(), Error> {
         let t = turn.invocation;
         let mut e = self.entry(t)?;
-        let Phase::Parking(active, wait, woken) = e.phase else { return Err(Error::WrongPhase); };
-        if active != turn { return Err(Error::WrongPhase); }
-        e.phase = if e.cancelled { Phase::CleanupReady }
-            else if woken { Phase::Ready } else { Phase::Parked(wait) };
+        let Phase::Parking(active, wait, woken) = e.phase else {
+            return Err(Error::WrongPhase);
+        };
+        if active != turn {
+            return Err(Error::WrongPhase);
+        }
+        e.phase = if e.cancelled {
+            Phase::CleanupReady
+        } else if woken {
+            Phase::Ready
+        } else {
+            Phase::Parked(wait)
+        };
         self.set(t, e);
         Ok(())
     }
@@ -125,7 +245,9 @@ impl<const N: usize> Admission<N> {
     pub fn cancel(&mut self, t: Invocation) -> Result<(), Error> {
         let mut e = self.entry(t)?;
         e.cancelled = true;
-        if matches!(e.phase, Phase::Ready | Phase::Parked(_)) { e.phase = Phase::CleanupReady; }
+        if matches!(e.phase, Phase::Ready | Phase::Parked(_)) {
+            e.phase = Phase::CleanupReady;
+        }
         self.set(t, e);
         Ok(())
     }
@@ -133,15 +255,22 @@ impl<const N: usize> Admission<N> {
     pub fn finish_turn(&mut self, turn: Turn) -> Result<(), Error> {
         let t = turn.invocation;
         let mut e = self.entry(t)?;
-        if e.phase != Phase::Running(turn) { return Err(Error::WrongPhase); }
+        if e.phase != Phase::Running(turn) {
+            return Err(Error::WrongPhase);
+        }
         e.phase = Phase::CleanupReady;
         self.set(t, e);
         Ok(())
     }
     pub fn begin_cleanup(&mut self, t: Invocation) -> Result<Turn, Error> {
         let mut e = self.entry(t)?;
-        if e.phase != Phase::CleanupReady { return Err(Error::WrongPhase); }
-        let turn = Turn { invocation: t, sequence: self.issue()? };
+        if e.phase != Phase::CleanupReady {
+            return Err(Error::WrongPhase);
+        }
+        let turn = Turn {
+            invocation: t,
+            sequence: self.issue()?,
+        };
         e.phase = Phase::Cleaning(turn);
         self.set(t, e);
         Ok(turn)
@@ -151,14 +280,22 @@ impl<const N: usize> Admission<N> {
     pub fn finish_cleanup(&mut self, turn: Turn, proven_retired: bool) -> Result<(), Error> {
         let t = turn.invocation;
         let mut e = self.entry(t)?;
-        if e.phase != Phase::Cleaning(turn) { return Err(Error::WrongPhase); }
-        if proven_retired { self.slots[t.slot] = None; }
-        else { e.phase = Phase::Quarantined; self.set(t, e); }
+        if e.phase != Phase::Cleaning(turn) {
+            return Err(Error::WrongPhase);
+        }
+        if proven_retired {
+            self.slots[t.slot] = None;
+        } else {
+            e.phase = Phase::Quarantined;
+            self.set(t, e);
+        }
         Ok(())
     }
     /// Fence new work; existing invocations may drain. STOP must separately cancel
     /// live work and revoke external ingress. This is not a durable fence.
-    pub fn fence(&mut self) { self.fenced = true; }
+    pub fn fence(&mut self) {
+        self.fenced = true;
+    }
     /// Necessary, never sufficient, condition for quiescent durable checkpoint.
     pub fn checkpoint_ready(&self) -> bool {
         self.fenced && self.slots.iter().all(Option::is_none)
@@ -182,7 +319,8 @@ mod tests {
         assert_eq!(g.admit(Kind::Data), Err(Error::Capacity));
         let m = g.admit(Kind::Method).unwrap();
         let mt = g.begin(m).unwrap();
-        g.finish_turn(mt).unwrap(); drain(&mut g, m);
+        g.finish_turn(mt).unwrap();
+        drain(&mut g, m);
         g.wake(w).unwrap(); // early signal cannot enter before physical return
         assert_eq!(g.wake(w), Err(Error::WrongPhase));
         assert_eq!(g.begin(t), Err(Error::WrongPhase));
@@ -196,7 +334,8 @@ mod tests {
         g.wake(w2).unwrap();
         let turn3 = g.begin(t).unwrap();
         assert_eq!(g.finish_turn(turn2), Err(Error::WrongPhase));
-        g.finish_turn(turn3).unwrap(); drain(&mut g, t);
+        g.finish_turn(turn3).unwrap();
+        drain(&mut g, t);
         assert!(g.admit(Kind::Data).is_ok());
     }
     #[test]
@@ -207,15 +346,19 @@ mod tests {
         let at = g.begin(a).unwrap();
         let bt = g.begin(b).unwrap();
         assert_eq!(g.live(Kind::Data), 2);
-        g.finish_turn(at).unwrap(); drain(&mut g, a);
+        g.finish_turn(at).unwrap();
+        drain(&mut g, a);
         let c = g.admit(Kind::Data).unwrap();
         assert_eq!(a.slot, c.slot);
         assert_eq!(g.cancel(a), Err(Error::Stale));
         assert_eq!(g.finish_turn(at), Err(Error::Stale));
         assert_eq!(g.live(Kind::Data), 2);
-        g.finish_turn(bt).unwrap(); drain(&mut g, b);
-        g.cancel(c).unwrap(); drain(&mut g, c);
-        g.fence(); assert!(g.checkpoint_ready());
+        g.finish_turn(bt).unwrap();
+        drain(&mut g, b);
+        g.cancel(c).unwrap();
+        drain(&mut g, c);
+        g.fence();
+        assert!(g.checkpoint_ready());
         let mut restored = Admission::<2>::new(1, 2, Mode::Concurrent, 2, 0).unwrap();
         let d = restored.admit(Kind::Data).unwrap();
         assert_eq!(restored.cancel(a), Err(Error::Stale));
@@ -232,7 +375,8 @@ mod tests {
         g.cancel(t).unwrap();
         assert_eq!(g.wake(w), Err(Error::WrongPhase));
         assert_eq!(g.begin_cleanup(t), Err(Error::WrongPhase));
-        g.fence(); assert!(!g.checkpoint_ready());
+        g.fence();
+        assert!(!g.checkpoint_ready());
         g.confirm_park_returned(turn).unwrap();
         let c = g.begin_cleanup(t).unwrap();
         assert_eq!(g.finish_cleanup(turn, true), Err(Error::WrongPhase));

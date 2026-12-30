@@ -23,7 +23,7 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED"
           test "$(git hash-object --no-filters 'src/receive_admission_v1.rs')" = "$(git rev-parse 'HEAD:src/receive_admission_v1.rs')"
-          test "$(git hash-object --no-filters 'src/receive_admission_v1.rs')" = 'bc256c603058d542c258d37f6de4279b19f47175'
+          test "$(git hash-object --no-filters 'src/receive_admission_v1.rs')" = '3e24cc1d93030f22fac20992398db44ce0e326ae'
           rustc --version
           for opt in 0 3; do
             rustc --edition=2021 --test -D warnings -C opt-level="$opt" 'src/receive_admission_v1.rs' -o "$RUNNER_TEMP/admission"

@@ -9,11 +9,7 @@ pub mod actor_slab_heap;
 pub mod actor_slab_temporal_heap;
 /// Trusted host terminal drain gate; not guest scheduling or release authority.
 pub mod actor_terminal_drain;
-/// Trusted-host logical invocation admission, not guest scheduling.
-pub mod receive_admission_v1;
 pub mod backend;
-/// Pinned public Rust finite ontology host candidate; no guest lowering or authority.
-pub mod finite_ontology_v1;
 pub mod compiler_artifact_receipt;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod compiler_artifact_store;
@@ -24,6 +20,8 @@ mod compiler_cache_key_policy;
 mod compiler_cache_ledger;
 /// Bounded constructor rank planning; no native guest lowering yet.
 pub mod constructor_delegation_rank;
+/// Pinned public Rust finite ontology host candidate; no guest lowering or authority.
+pub mod finite_ontology_v1;
 #[path = "frontend_host.rs"]
 pub mod frontend;
 /// Host-only serialized task polling meter; no guest checkpoint lowering.
@@ -37,6 +35,8 @@ pub mod isolate;
 pub mod layout;
 /// Bounded lifetime host solver; not guest admission.
 pub mod lifetime_regions_v1;
+/// Trusted-host logical invocation admission, not guest scheduling.
+pub mod receive_admission_v1;
 pub mod sha256;
 /// Restricted compiler-host identity-aware temporal CFG analysis.
 pub mod temporal_identity_plan_v2;
@@ -132,8 +132,6 @@ pub mod protocol_physical_bridge_v1;
 /// Trusted host-only CPU execution credit prototype.
 pub mod execution_credit_broker;
 
-/// Trusted owner-lane stdin descriptor lease; not native guest lowering.
-pub mod stdin_lease_host;
 /// Owner-lane bounded byte framing; not guest lowering.
 pub mod stdin_byte_framer;
 /// Serialized descriptor-local stdin broker, not guest lowering.
@@ -142,3 +140,5 @@ pub mod stdin_descriptor_broker;
 /// Bounded atomic storage for a trusted host scheduler.
 #[cfg(target_has_atomic = "64")]
 pub mod sharded_counter;
+/// Trusted owner-lane stdin descriptor lease; not native guest lowering.
+pub mod stdin_lease_host;
