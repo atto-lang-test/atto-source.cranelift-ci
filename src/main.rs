@@ -3,6 +3,8 @@ pub mod left_right_metadata;
 // Host-only STOP ledger; no guest supervisor lowering.
 #[allow(dead_code)]
 mod actor_isolation_access_v1;
+#[path = "../actor-aot/profile.rs"]
+mod actor_profile;
 mod backend;
 #[cfg(target_has_atomic = "64")]
 #[path = "../shared/counter_v1/mod.rs"]
@@ -231,6 +233,36 @@ fn run() -> Result<(), String> {
     let mode = argv.next().ok_or(
         "usage: orescranelift run|run-traced|ir|isolate|check|emit-object|emit-object-i32|emit-object-static-i32|emit-object-static-i32-scale|emit-object-u64|emit-object-strict|emit-attached-struct-object|emit-contextual-object|emit-durable-counter-object|emit-durable-scalar-object|emit-counted-static-ready-object|emit-sequence-object|emit-sequence-heap32-object-v1|emit-growing-array-object-v1 <file.atto|file.ores> [i64 args...] or hotload-capabilities",
     )?.into_string().map_err(|_| "invalid command mode encoding")?;
+    if mode == "emit-actor-bundle-v1" {
+        let usage = "emit-actor-bundle-v1 <source.atto> <fresh-directory>";
+        let source = std::path::PathBuf::from(argv.next().ok_or(usage)?);
+        let dir = std::path::PathBuf::from(argv.next().ok_or(usage)?);
+        if argv.next().is_some() || source.extension().is_none_or(|ext| ext != "atto") {
+            return Err(usage.into());
+        }
+        let mut text = String::new();
+        open_source_file(&source)?
+            .take(65537)
+            .read_to_string(&mut text)
+            .map_err(|e| e.to_string())?;
+        let plan = actor_profile::parse(&text)?;
+        let program = frontend::parse(&plan.scalar())?;
+        let object = backend::emit_object(&program)?;
+        if object.is_empty() {
+            return Err("E_EMPTY_ACTOR_OBJECT".into());
+        }
+        // Publish only after validation and code generation. Never overwrite a bundle.
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        for (name, bytes) in [
+            ("receive.o", object),
+            ("entry.rs", plan.entry().into_bytes()),
+        ] {
+            std::fs::File::create_new(dir.join(name))
+                .and_then(|mut file| file.write_all(&bytes))
+                .map_err(|e| format!("{name}: {e}"))?;
+        }
+        return Ok(());
+    }
     if mode == "--venv-compiler-facts-v1" {
         if argv.next().is_some() {
             return Err("--venv-compiler-facts-v1 must be used alone".into());
