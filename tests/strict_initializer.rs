@@ -1,5 +1,11 @@
 //! Actual strict object-mode compiler admission and output publication.
 use std::{fs, process::Command};
+const NATIVE_OBJECT_MAGIC: &[u8] = if cfg!(target_os = "macos") {
+    b"\xcf\xfa\xed\xfe" // 64-bit Mach-O
+} else {
+    b"\x7fELF"
+};
+
 #[test]
 fn typed_locals_require_explicit_initializers() {
     let dir = std::env::temp_dir().join(format!("atto-init-{}", std::process::id()));
@@ -27,6 +33,6 @@ fn typed_locals_require_explicit_initializers() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{:?}", out);
-    assert!(out.stdout.starts_with(b"\x7fELF"));
+    assert!(out.stdout.starts_with(NATIVE_OBJECT_MAGIC));
     fs::remove_dir_all(dir).unwrap();
 }

@@ -174,13 +174,30 @@ fn runtime_const_and_type_first_bindings_are_eager() {
 }
 
 #[test]
+fn redundant_val_mut_warns_and_preserves_the_fixed_binding() {
+    for mode in ["check", "ir", "run"] {
+        let source = "fnc main():int{val mut int x=1;return x;}";
+        let out = guest(mode, source, &[]);
+        let diag = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{mode}: {diag}");
+        assert!(diag.contains("warning[redundant_mut]"), "{mode}: {diag}");
+        if mode == "run" {
+            assert_eq!(out.stdout, b"1\n");
+        }
+        let bad = guest(mode, "fnc main():int{val mut int x=1;x=2;return x;}", &[]);
+        assert_eq!(bad.status.code(), Some(1));
+        assert!(bad.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&bad.stderr).contains("E_IMMUTABLE_REBIND"));
+    }
+}
+
+#[test]
 fn invalid_fixed_bindings_fail_before_ir() {
     for source in [
         "fnc main():int{const x=9223372036854775807+1;return 0;}",
         "fnc main():int{int x=9223372036854775807+1;return 0;}",
         "fnc main():int{const x: int=9223372036854775807+1;return x;}",
         "fnc main():int{mut int x=1;return x;}",
-        "fnc main():int{val mut int x=1;return x;}",
         "fnc main():int{val x=1;x=2;return x;}",
         "fnc main():int{val y=y+1;return y;}",
         "fnc main():int{const x=x+1;return x;}",
