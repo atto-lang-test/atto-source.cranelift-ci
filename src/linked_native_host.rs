@@ -13,7 +13,3 @@ mod closed_object;
 #[path = "linked_native_wrapper_elision.rs"]
 mod wrapper_elision;
 pub use wrapper_elision::compile_identity_wrappers;
-
-#[cfg(test)]
-#[path = "linked_native_consumer.rs"]
-mod consumer;

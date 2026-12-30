@@ -3,6 +3,8 @@ pub mod left_right_metadata;
 // Host-only STOP ledger; no guest supervisor lowering.
 #[allow(dead_code)]
 mod actor_isolation_access_v1;
+#[path = "../actor-aot/profile.rs"]
+mod actor_profile;
 mod backend;
 mod callable_metadata_plan_v1;
 mod closed_metadata_scalar_v1;
@@ -226,6 +228,36 @@ fn run() -> Result<(), String> {
     let mode = argv.next().ok_or(
         "usage: orescranelift run|run-traced|ir|isolate|check|emit-object|emit-object-i32|emit-object-static-i32|emit-object-static-i32-scale|emit-object-u64|emit-object-strict|emit-attached-struct-object|emit-contextual-object|emit-durable-counter-object|emit-durable-scalar-object|emit-counted-static-ready-object|emit-sequence-object|emit-sequence-heap32-object-v1|emit-growing-array-object-v1 <file.atto|file.ores> [i64 args...] or hotload-capabilities",
     )?.into_string().map_err(|_| "invalid command mode encoding")?;
+    if mode == "emit-actor-bundle-v1" {
+        let usage = "emit-actor-bundle-v1 <source.atto> <fresh-directory>";
+        let source = std::path::PathBuf::from(argv.next().ok_or(usage)?);
+        let dir = std::path::PathBuf::from(argv.next().ok_or(usage)?);
+        if argv.next().is_some() || source.extension().is_none_or(|ext| ext != "atto") {
+            return Err(usage.into());
+        }
+        let mut text = String::new();
+        open_source_file(&source)?
+            .take(65537)
+            .read_to_string(&mut text)
+            .map_err(|e| e.to_string())?;
+        let plan = actor_profile::parse(&text)?;
+        let program = frontend::parse(&plan.scalar())?;
+        let object = backend::emit_object(&program)?;
+        if object.is_empty() {
+            return Err("E_EMPTY_ACTOR_OBJECT".into());
+        }
+        // Publish only after validation and code generation. Never overwrite a bundle.
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+        for (name, bytes) in [
+            ("receive.o", object),
+            ("entry.rs", plan.entry().into_bytes()),
+        ] {
+            std::fs::File::create_new(dir.join(name))
+                .and_then(|mut file| file.write_all(&bytes))
+                .map_err(|e| format!("{name}: {e}"))?;
+        }
+        return Ok(());
+    }
     if mode == "--venv-compiler-facts-v1" {
         if argv.next().is_some() {
             return Err("--venv-compiler-facts-v1 must be used alone".into());
@@ -269,18 +301,29 @@ fn run() -> Result<(), String> {
             .map_err(|e| e.to_string());
     }
     if mode == "emit-qualified-consumer-object-v1" || mode == "emit-portable-consumer-object-v1" {
-        let mut bindings=Vec::new();
+        let mut bindings = Vec::new();
         for arg in argv {
-            if bindings.len()==8{return Err("E_QUALIFIED_CONSUMER: binding budget".into());}
-            bindings.push(arg.into_string().map_err(|_|"invalid binding encoding")?);
+            if bindings.len() == 8 {
+                return Err("E_QUALIFIED_CONSUMER: binding budget".into());
+            }
+            bindings.push(arg.into_string().map_err(|_| "invalid binding encoding")?);
         }
-        let mut bytes=Vec::new();
-        std::io::stdin().lock().take(4097).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
-        let source=std::str::from_utf8(&bytes).map_err(|_|"invalid UTF-8")?;
-        let object=if mode=="emit-portable-consumer-object-v1" {
-            linked_native::emit_portable_consumer(source,&bindings)?
-        }else{linked_native::emit_qualified_consumer(source,&bindings)?};
-        return std::io::stdout().lock().write_all(&object).map_err(|e|e.to_string());
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(4097)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        let source = std::str::from_utf8(&bytes).map_err(|_| "invalid UTF-8")?;
+        let object = if mode == "emit-portable-consumer-object-v1" {
+            linked_native::emit_portable_consumer(source, &bindings)?
+        } else {
+            linked_native::emit_qualified_consumer(source, &bindings)?
+        };
+        return std::io::stdout()
+            .lock()
+            .write_all(&object)
+            .map_err(|e| e.to_string());
     }
     // Explicit trusted-host adapter. No file discovery, JIT or implicit imports.
     if mode == "emit-namespace-provider-object"
@@ -500,8 +543,11 @@ fn run() -> Result<(), String> {
         if !values.is_empty() || path.extension().and_then(|x| x.to_str()) != Some("atto") {
             return Err("E_SEQUENCE_PROFILE: expected .atto and no arguments".into());
         }
-        let object=sequence_native::emit_growing(source)?;
-        return std::io::stdout().lock().write_all(&object).map_err(|e|e.to_string());
+        let object = sequence_native::emit_growing(source)?;
+        return std::io::stdout()
+            .lock()
+            .write_all(&object)
+            .map_err(|e| e.to_string());
     }
     if mode == "emit-sequence-object" || mode == "emit-sequence-heap32-object-v1" {
         if !values.is_empty() || path.extension().and_then(|x| x.to_str()) != Some("atto") {
@@ -512,6 +558,15 @@ fn run() -> Result<(), String> {
             .lock()
             .write_all(&object)
             .map_err(|e| e.to_string());
+    }
+    if matches!(mode.as_str(), "run" | "check" | "ir" | "emit-object")
+        && source.contains("Regex")
+        && source.contains("regex!")
+    {
+        frontend::validate_source_envelope(source)?;
+        if let Some(plan) = backend::regex_guest::plan::try_plan(source)? {
+            return backend::regex_guest::command(&plan, &mode, &values);
+        }
     }
     if frontend::native_readonly::selected(source) {
         if !values.is_empty() || path.extension().and_then(|x| x.to_str()) != Some("atto") {
@@ -880,21 +935,28 @@ pub struct ObjectObservation(std::sync::Arc<left_right_metadata::Store<3>>);
 #[cfg(not(target_arch = "wasm32"))]
 impl ObjectObservation {
     pub fn read(&self, slot: usize) -> Option<ObjectObservationMetadata> {
-        if slot >= 2 { return None; }
+        if slot >= 2 {
+            return None;
+        }
         let s = self.0.read(slot)?;
         Some(ObjectObservationMetadata {
-            generation:s.revision(), compiled:s.lookup(1).unwrap_or(0),
-            reused:s.lookup(2).unwrap_or(0), retained:s.lookup(3).unwrap_or(0),
-            partitions:s.lookup(4).unwrap_or(0),
+            generation: s.revision(),
+            compiled: s.lookup(1).unwrap_or(0),
+            reused: s.lookup(2).unwrap_or(0),
+            retained: s.lookup(3).unwrap_or(0),
+            partitions: s.lookup(4).unwrap_or(0),
         })
     }
-    fn prepare(&self) -> Result<left_right_metadata::Snapshot,String> {
+    fn prepare(&self) -> Result<left_right_metadata::Snapshot, String> {
         use left_right_metadata::Step;
-        if !matches!(self.0.step(),Step::Idle|Step::Repaired) {
+        if !matches!(self.0.step(), Step::Idle | Step::Repaired) {
             return Err("E_INCREMENTAL_OBJECT: observation repair pending".into());
         }
-        let token=self.0.read(2).ok_or("E_INCREMENTAL_OBJECT: observation ticket exhausted")?;
-        if token.revision()==u64::MAX {
+        let token = self
+            .0
+            .read(2)
+            .ok_or("E_INCREMENTAL_OBJECT: observation ticket exhausted")?;
+        if token.revision() == u64::MAX {
             return Err("E_INCREMENTAL_OBJECT: observation revision exhausted".into());
         }
         Ok(token)
@@ -908,34 +970,67 @@ pub struct IncrementalObjectSession {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl IncrementalObjectSession {
-    pub fn observed() -> (Self,ObjectObservation) {
-        let reader=ObjectObservation(std::sync::Arc::new(left_right_metadata::Store::new(0,[(0,0);4]).expect("valid initial table")));
-        (Self{observation:Some(reader.clone()),..Self::default()},reader)
+    pub fn observed() -> (Self, ObjectObservation) {
+        let reader = ObjectObservation(std::sync::Arc::new(
+            left_right_metadata::Store::new(0, [(0, 0); 4]).expect("valid initial table"),
+        ));
+        (
+            Self {
+                observation: Some(reader.clone()),
+                ..Self::default()
+            },
+            reader,
+        )
     }
     pub fn build(&mut self, source: &str, cold: bool) -> Result<(Vec<u8>, bool), String> {
-        self.build_checked(source,cold,|_|Ok(()))
+        self.build_checked(source, cold, |_| Ok(()))
     }
     /// Trusted host validation, including on warm hits, before cache/receipt
     /// commit. A rejected candidate changes neither.
-    pub fn build_checked(&mut self, source:&str, cold:bool,
-        validate:impl FnOnce(&[u8])->Result<(),String>) -> Result<(Vec<u8>,bool),String> {
-        let token=self.observation.as_ref().map(ObjectObservation::prepare).transpose()?;
-        let cached=self.prior.as_ref().filter(|(old,_)|!cold&&old==source);
-        let hit=cached.is_some();
-        let bytes=if let Some((_,bytes))=cached {bytes.clone()} else {
+    pub fn build_checked(
+        &mut self,
+        source: &str,
+        cold: bool,
+        validate: impl FnOnce(&[u8]) -> Result<(), String>,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let token = self
+            .observation
+            .as_ref()
+            .map(ObjectObservation::prepare)
+            .transpose()?;
+        let cached = self
+            .prior
+            .as_ref()
+            .filter(|(old, _)| !cold && old == source);
+        let hit = cached.is_some();
+        let bytes = if let Some((_, bytes)) = cached {
+            bytes.clone()
+        } else {
             backend::emit_object(&frontend::parse(source)?)?
         };
         validate(&bytes)?;
-        const BUDGET:usize=16*1024*1024;
-        let retained=source.len().saturating_add(bytes.len())<=BUDGET;
+        const BUDGET: usize = 16 * 1024 * 1024;
+        let retained = source.len().saturating_add(bytes.len()) <= BUDGET;
         if !hit {
-            self.prior=if retained {Some((source.to_owned(),bytes.clone()))} else {None};
+            self.prior = if retained {
+                Some((source.to_owned(), bytes.clone()))
+            } else {
+                None
+            };
         }
-        if let (Some(reader),Some(token))=(&self.observation,token) {
-            let table=[(1,u64::from(!hit)),(2,u64::from(hit)),(3,u64::from(retained)),(4,1)];
-            assert_eq!(reader.0.publish(&token,table),left_right_metadata::Publish::Published);
+        if let (Some(reader), Some(token)) = (&self.observation, token) {
+            let table = [
+                (1, u64::from(!hit)),
+                (2, u64::from(hit)),
+                (3, u64::from(retained)),
+                (4, 1),
+            ];
+            assert_eq!(
+                reader.0.publish(&token, table),
+                left_right_metadata::Publish::Published
+            );
         }
-        Ok((bytes,hit))
+        Ok((bytes, hit))
     }
 }
 // Portable check-only profile; no generated artifacts or legacy error-text parsing.
@@ -1003,8 +1098,19 @@ fn portable_jsonl(args: &[std::ffi::OsString]) -> i32 {
     }
 }
 
+#[cfg(feature = "native-session-v1")]
+mod native_session;
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(feature = "native-session-v1")]
+    if args.first().is_some_and(|a| a == "--native-session-v1") {
+        if let Err(error) = native_session::run(&args[1..]) {
+            eprintln!("orescranelift: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args
         .first()
         .is_some_and(|a| a == "--diagnostic-format=jsonl")
@@ -1013,7 +1119,10 @@ fn main() {
     }
     // The launcher requests a check-only operation with the default runtime
     // policy. Reuse the existing bounded portable checker, not JIT execution.
-    if args.first().is_some_and(|a| a == "--permission-check=runtime") {
+    if args
+        .first()
+        .is_some_and(|a| a == "--permission-check=runtime")
+    {
         if args.len() != 3 || args[1] != "--check" || args[2].to_string_lossy().starts_with('-') {
             eprintln!("E_ARGS: check transport requires exactly one .atto source");
             std::process::exit(2);
@@ -1033,35 +1142,82 @@ mod incremental_object_tests {
     use super::*;
     #[test]
     fn observed_object_validation_rollback() {
-        let a="pub fnc main(): int { return 41+1; }";
-        let b="pub fnc main(): int { return 41+2; }";
-        let (mut session,reader)=IncrementalObjectSession::observed();
-        let zero=ObjectObservationMetadata{generation:0,compiled:0,reused:0,retained:0,partitions:0};
-        assert_eq!(reader.read(0),Some(zero)); assert!(reader.read(2).is_none());
-        let (first,hit)=session.build_checked(a,false,|bytes|{
-            assert!(!bytes.is_empty());
-            let other=reader.clone();
-            std::thread::spawn(move||assert_eq!(other.read(1),Some(zero))).join().unwrap();
-            Ok(())
-        }).unwrap();
+        let a = "pub fnc main(): int { return 41+1; }";
+        let b = "pub fnc main(): int { return 41+2; }";
+        let (mut session, reader) = IncrementalObjectSession::observed();
+        let zero = ObjectObservationMetadata {
+            generation: 0,
+            compiled: 0,
+            reused: 0,
+            retained: 0,
+            partitions: 0,
+        };
+        assert_eq!(reader.read(0), Some(zero));
+        assert!(reader.read(2).is_none());
+        let (first, hit) = session
+            .build_checked(a, false, |bytes| {
+                assert!(!bytes.is_empty());
+                let other = reader.clone();
+                std::thread::spawn(move || assert_eq!(other.read(1), Some(zero)))
+                    .join()
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
         assert!(!hit);
-        let committed=ObjectObservationMetadata{generation:1,compiled:1,reused:0,retained:1,partitions:1};
-        assert_eq!(reader.read(0),Some(committed));
-        assert_eq!(session.build_checked(b,false,|bytes|{
-            assert_ne!(bytes,first.as_slice()); assert_eq!(reader.read(1),Some(committed));
-            Err("validation refused".into())
-        }).unwrap_err(),"validation refused");
-        assert!(session.build("invalid source",false).is_err());
-        assert_eq!(reader.read(0),Some(committed));
-        assert_eq!(session.build_checked(a,false,|_|Err("warm refused".into())).unwrap_err(),"warm refused");
-        assert_eq!(reader.read(0),Some(committed));
-        assert_eq!(session.build(a,false).unwrap(),(first,true));
-        assert_eq!(reader.read(0),Some(ObjectObservationMetadata{generation:2,compiled:0,reused:1,retained:1,partitions:1}));
-        let (edit,hit)=session.build(b,false).unwrap();assert!(!hit);
-        assert_eq!(edit,backend::emit_object(&frontend::parse(b).unwrap()).unwrap());
-        let last=ObjectObservationMetadata{generation:3,compiled:1,reused:0,retained:1,partitions:1};
+        let committed = ObjectObservationMetadata {
+            generation: 1,
+            compiled: 1,
+            reused: 0,
+            retained: 1,
+            partitions: 1,
+        };
+        assert_eq!(reader.read(0), Some(committed));
+        assert_eq!(
+            session
+                .build_checked(b, false, |bytes| {
+                    assert_ne!(bytes, first.as_slice());
+                    assert_eq!(reader.read(1), Some(committed));
+                    Err("validation refused".into())
+                })
+                .unwrap_err(),
+            "validation refused"
+        );
+        assert!(session.build("invalid source", false).is_err());
+        assert_eq!(reader.read(0), Some(committed));
+        assert_eq!(
+            session
+                .build_checked(a, false, |_| Err("warm refused".into()))
+                .unwrap_err(),
+            "warm refused"
+        );
+        assert_eq!(reader.read(0), Some(committed));
+        assert_eq!(session.build(a, false).unwrap(), (first, true));
+        assert_eq!(
+            reader.read(0),
+            Some(ObjectObservationMetadata {
+                generation: 2,
+                compiled: 0,
+                reused: 1,
+                retained: 1,
+                partitions: 1
+            })
+        );
+        let (edit, hit) = session.build(b, false).unwrap();
+        assert!(!hit);
+        assert_eq!(
+            edit,
+            backend::emit_object(&frontend::parse(b).unwrap()).unwrap()
+        );
+        let last = ObjectObservationMetadata {
+            generation: 3,
+            compiled: 1,
+            reused: 0,
+            retained: 1,
+            partitions: 1,
+        };
         drop(session);
-        assert_eq!(reader.read(1),Some(last));
+        assert_eq!(reader.read(1), Some(last));
         println!("CRANELIFT_OBSERVATION_PASS");
     }
     #[test]
