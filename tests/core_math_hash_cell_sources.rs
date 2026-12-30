@@ -37,8 +37,25 @@ fn fold_reference_vectors_not_compiled_guest() {
 }
 #[test]
 fn pure_policy_never_grants_cell_mutability() {
-    assert!(CELL.contains("not real Cell<T>/RefCell<T>"));
-    assert!(CELL.contains("do NOT grant loans"));
+    // Check the actual predicate bodies, independently of explanatory prose.
+    assert_predicate(
+        "can_borrow_read",
+        "readers>=0&&readers<65535&&!writer_active",
+    );
+    assert_predicate("can_borrow_write", "readers==0&&!writer_active");
+}
+
+fn assert_predicate(name: &str, expression: &str) {
+    let source: String = CELL
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or_default())
+        .flat_map(str::chars)
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let signature = format!("pubfnc{name}(intreaders,boolwriter_active):bool");
+    assert_eq!(source.matches(&signature).count(), 1, "{name}");
+    let expected = format!("{signature}{{return{expression};}}");
+    assert!(source.contains(&expected), "unexpected policy for {name}");
 }
 
 #[test]
@@ -71,7 +88,17 @@ fn no_core_policy_predicate_is_a_borrow_capability_or_guest_proof() {
         assert_eq!(owner_can_move, writable == 1);
     }
     // Host-only independent model deliberately confers no source-level loan.
-    assert!(CELL.contains("NON-CAPABILITIES"));
+    assert_predicate(
+        "valid_loan_state",
+        "readers>=0&&readers<=65535&&(!writer_active||readers==0)",
+    );
+    assert_predicate(
+        "can_owner_read",
+        "readers>=0&&readers<=65535&&!writer_active",
+    );
+    for method in ["can_owner_write", "can_move_owner", "can_suspend_unpinned"] {
+        assert_predicate(method, "readers==0&&!writer_active");
+    }
 }
 fn writer_active_is_true(value: i32) -> bool {
     value != 0

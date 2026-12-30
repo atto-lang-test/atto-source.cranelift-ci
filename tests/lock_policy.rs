@@ -222,7 +222,11 @@ fn parse_manifest(text: &str) -> Result<(String, String, BTreeMap<String, String
         }
     }
     if saw_features
-        && features != BTreeMap::from([("sqlite-native-host-v1".to_owned(), "[]".to_owned())])
+        && features
+            != BTreeMap::from([
+                ("native-session-v1".to_owned(), "[]".to_owned()),
+                ("sqlite-native-host-v1".to_owned(), "[]".to_owned()),
+            ])
     {
         return Err("unapproved feature declaration".into());
     }
@@ -606,13 +610,36 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(feature, valu
 }
 
 #[test]
-fn sqlite_feature_is_exactly_opt_in_and_dependency_free() {
-    let canonical = format!("{FIXTURE_MANIFEST}\n[features]\nsqlite-native-host-v1 = []\n");
+fn native_features_are_exactly_opt_in_and_dependency_free() {
+    let canonical = format!(
+        "{FIXTURE_MANIFEST}\n[features]\nnative-session-v1 = []\nsqlite-native-host-v1 = []\n"
+    );
     assert_eq!(validate(FIXTURE_LOCK, &canonical), Ok(3));
     for bad in [
-        canonical.replace("sqlite-native-host-v1 = []", "default = [\"sqlite-native-host-v1\"]"),
-        canonical.replace("sqlite-native-host-v1 = []", "sqlite-native-host-v1 = [\"dep:libc\"]"),
-        canonical.replace("sqlite-native-host-v1 = []", "sqlite-native-host-v1 = [\"other\"]"),
+        canonical.replace("native-session-v1 = []", ""),
+        canonical.replace("native-session-v1 = []", "unreviewed = []"),
+        canonical.replace(
+            "native-session-v1 = []",
+            "native-session-v1 = [\"dep:libc\"]",
+        ),
+        canonical.replace(
+            "native-session-v1 = []",
+            "native-session-v1 = [\"sqlite-native-host-v1\"]",
+        ),
+        format!("{canonical}native-session-v1 = []\n"),
+        format!("{canonical}default = [\"native-session-v1\"]\n"),
+        canonical.replace(
+            "sqlite-native-host-v1 = []",
+            "default = [\"sqlite-native-host-v1\"]",
+        ),
+        canonical.replace(
+            "sqlite-native-host-v1 = []",
+            "sqlite-native-host-v1 = [\"dep:libc\"]",
+        ),
+        canonical.replace(
+            "sqlite-native-host-v1 = []",
+            "sqlite-native-host-v1 = [\"other\"]",
+        ),
         canonical.replace("sqlite-native-host-v1 = []", "other = []"),
         canonical.replace("sqlite-native-host-v1 = []", ""),
         format!("{canonical}sqlite-native-host-v1 = []\n"),
@@ -620,5 +647,48 @@ fn sqlite_feature_is_exactly_opt_in_and_dependency_free() {
         format!("{canonical}[features]\nsqlite-native-host-v1 = []\n"),
     ] {
         assert!(validate(FIXTURE_LOCK, &bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn exact_binary_aliases_preserve_lock_policy() {
+    let old = r#"
+[[bin]]
+name = "orescranelift"
+path = "src/main.rs"
+"#;
+    let canonical = r#"
+[[bin]]
+name = "attoc-cranelift"
+path = "src/attoc_cranelift.rs"
+test = false
+bench = false
+"#;
+    let both = format!("{old}{canonical}");
+    assert_eq!(
+        validate(FIXTURE_LOCK, &format!("{FIXTURE_MANIFEST}{both}")),
+        Ok(3)
+    );
+    assert_eq!(
+        validate(FIXTURE_LOCK, &format!("{FIXTURE_MANIFEST}{canonical}{old}")),
+        Ok(3)
+    );
+    for bad in [
+        old.to_owned(),
+        canonical.to_owned(),
+        format!("{old}{old}"),
+        format!("{both}{old}"),
+        both.replace("src/attoc_cranelift.rs", "build.rs"),
+        both.replace("attoc-cranelift", "other"),
+        both.replace("test = false", "test = true"),
+        both.replace("bench = false", "bench = true"),
+        both.replace("bench = false", "bench = false\nrequired-features = []"),
+        both.replace("bench = false", "bench = false\nbench = false"),
+        both.replace("[[bin]]", "[bin]"),
+    ] {
+        assert!(
+            validate(FIXTURE_LOCK, &format!("{FIXTURE_MANIFEST}{bad}")).is_err(),
+            "{bad}"
+        );
     }
 }

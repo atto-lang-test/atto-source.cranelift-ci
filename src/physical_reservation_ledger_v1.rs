@@ -1,7 +1,7 @@
 //! Fixed-size physical reservation ledger candidate for trusted runtime owners.
 //! Not wired to allocators or guest ABI. Refund is an explicit physical reclaim
 //! acknowledgement, not Drop. The owner must prove actual reclamation first.
-//! One mutex serializes aggregate counters and identity state.
+//! One mutex serializes both aggregate counters and identity state.
 #[cfg(feature = "loom")]
 use loom::sync::Mutex;
 #[cfg(not(feature = "loom"))]
@@ -18,11 +18,13 @@ pub enum LedgerError {
 struct Entry {
     generation: u64,
     charge: u64,
+    reserved: u64,
 }
 #[derive(Debug)]
 struct State<const N: usize> {
     entries: [Entry; N],
     used: u64,
+    physical_used: u64,
 }
 
 /// A receipt is scoped to one live ledger, non-Copy, and carries no pointer
@@ -34,35 +36,54 @@ pub struct Reservation<'a, const N: usize> {
     slot: usize,
     generation: u64,
     charge: u64,
+    reserved: u64,
 }
-
 #[derive(Debug)]
 pub struct ReservationLedger<const N: usize> {
     cap: u64,
+    physical_cap: u64,
     state: Mutex<State<N>>,
 }
 impl<const N: usize> ReservationLedger<N> {
     pub fn new(cap: u64) -> Self {
+        Self::new_dual(cap, cap)
+    }
+    pub fn new_dual(cap: u64, physical_cap: u64) -> Self {
         Self {
             cap,
+            physical_cap,
             state: Mutex::new(State {
                 entries: [Entry {
                     generation: 1,
                     charge: 0,
+                    reserved: 0,
                 }; N],
                 used: 0,
+                physical_used: 0,
             }),
         }
     }
     pub fn used(&self) -> Result<u64, LedgerError> {
-        Ok(self.state.lock().map_err(|_| LedgerError::Poisoned)?.used)
+        Ok(self.usage()?.0)
+    }
+    /// Atomically observe charged bytes and backing reservations.
+    pub fn usage(&self) -> Result<(u64, u64), LedgerError> {
+        let state = self.state.lock().map_err(|_| LedgerError::Poisoned)?;
+        Ok((state.used, state.physical_used))
     }
     pub fn reserve(&self, bytes: u64) -> Result<Reservation<'_, N>, LedgerError> {
-        if bytes == 0 {
+        self.reserve_dual(bytes, bytes)
+    }
+    pub fn reserve_dual(
+        &self,
+        bytes: u64,
+        reserved: u64,
+    ) -> Result<Reservation<'_, N>, LedgerError> {
+        if bytes == 0 || reserved < bytes {
             return Err(LedgerError::InvalidSize);
         }
         let mut state = self.state.lock().map_err(|_| LedgerError::Poisoned)?;
-        if bytes > self.cap - state.used {
+        if bytes > self.cap - state.used || reserved > self.physical_cap - state.physical_used {
             return Err(LedgerError::Exhausted);
         }
         let slot = state
@@ -72,12 +93,15 @@ impl<const N: usize> ReservationLedger<N> {
             .ok_or(LedgerError::Exhausted)?;
         let generation = state.entries[slot].generation;
         state.entries[slot].charge = bytes;
+        state.entries[slot].reserved = reserved;
         state.used += bytes;
+        state.physical_used += reserved;
         Ok(Reservation {
             ledger: self,
             slot,
             generation,
             charge: bytes,
+            reserved,
         })
     }
     /// Call only after physical reclamation, with the original receipt.
@@ -97,14 +121,17 @@ impl<const N: usize> ReservationLedger<N> {
         if entry.generation != receipt.generation
             || entry.charge == 0
             || entry.charge != receipt.charge
+            || entry.reserved != receipt.reserved
         {
             return Err((LedgerError::InvalidReceipt, receipt));
         }
         state.entries[receipt.slot] = Entry {
             generation: entry.generation + 1,
             charge: 0,
+            reserved: 0,
         };
         state.used -= entry.charge;
+        state.physical_used -= entry.reserved;
         Ok(())
     }
 }
