@@ -1,6 +1,10 @@
-//! Host storage for the shared Atto counter. The caller owns the reservation
+//! Host storage for the shared Atto counter. The caller owns the lifetime
 //! and worker slots. Guest handle admission and import lowering are separate.
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicU32, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::OnceLock;
 
 #[repr(align(128))]
 struct Cell(AtomicU64);
@@ -8,51 +12,79 @@ struct Cell(AtomicU64);
 pub struct Counter<T> {
     // Active width in low 16 bits, retained extent in high 16 bits.
     layout: AtomicU32,
-    cells: Box<[Cell]>,
+    capacity: usize,
+    // Segment k contains indices [2^k, 2^(k+1)), clipped at capacity.
+    segments: [OnceLock<Vec<Cell>>; 12],
+    first: Cell,
     kind: std::marker::PhantomData<T>,
 }
 
 impl<T> Counter<T> {
-    /// Reserve all cells before publication, initially using just slot zero.
+    /// Start with one inline cell. No heap storage until the first growth.
     pub fn new(capacity: usize) -> Option<Self> {
         if !(1..=4096).contains(&capacity) {
             return None;
         }
-        let mut cells = Vec::new();
-        cells.try_reserve_exact(capacity).ok()?;
-        cells.resize_with(capacity, || Cell(AtomicU64::new(0)));
         Some(Self {
             layout: AtomicU32::new((1 << 16) | 1),
-            cells: cells.into_boxed_slice(),
+            capacity,
+            segments: std::array::from_fn(|_| OnceLock::new()),
+            first: Cell(AtomicU64::new(0)),
             kind: std::marker::PhantomData,
         })
     }
 
     #[must_use]
     pub fn set_parallelism(&self, width: i64) -> bool {
-        if !(1..=self.cells.len() as i64).contains(&width) {
+        if !(1..=self.capacity as i64).contains(&width) {
             return false;
+        }
+        // Publish the layout only after every reachable segment is ready.
+        // A concurrent grower may install the same segment first. A failed
+        // allocation leaves completed, unpublished segments for a retry.
+        let mut start = self.retained_shards().next_power_of_two();
+        while start < width as usize {
+            let slot = &self.segments[start.ilog2() as usize];
+            if slot.get().is_none() {
+                let len = start.min(self.capacity - start);
+                let mut cells = Vec::new();
+                if cells.try_reserve_exact(len).is_err() {
+                    return false;
+                }
+                cells.resize_with(len, || Cell(AtomicU64::new(0)));
+                let _ = slot.set(cells);
+            }
+            start *= 2;
         }
         let width = width as u32;
         // Resizing only changes routing. No cell is replaced or deallocated.
         self.layout
-            .try_update(Relaxed, Relaxed, |old| {
+            .try_update(Release, Relaxed, |old| {
                 Some(((old >> 16).max(width) << 16) | width)
             })
             .is_ok()
     }
 
     pub fn retained_shards(&self) -> usize {
-        (self.layout.load(Relaxed) >> 16) as usize
+        (self.layout.load(Acquire) >> 16) as usize
+    }
+
+    fn cell(&self, index: usize) -> &AtomicU64 {
+        if index == 0 {
+            return &self.first.0;
+        }
+        let k = index.ilog2() as usize;
+        let cells = self.segments[k].get().expect("published segment");
+        &cells[index - (1 << k)].0
     }
 
     fn local(&self, worker: usize) -> &AtomicU64 {
-        let active = (self.layout.load(Relaxed) & 0xffff) as usize;
-        &self.cells[worker % active].0
+        let active = (self.layout.load(Acquire) & 0xffff) as usize;
+        self.cell(worker % active)
     }
 
     fn sample(&self, index: usize) -> Option<u64> {
-        (index < self.retained_shards()).then(|| self.cells[index].0.load(Relaxed))
+        (index < self.retained_shards()).then(|| self.cell(index).load(Relaxed))
     }
 }
 
@@ -88,6 +120,34 @@ impl Counter<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segments_grow_once_and_clip_to_capacity() {
+        for limit in [1, 5, 4096] {
+            let c = Counter::<i64>::new(limit).unwrap();
+            let allocated = || {
+                c.segments
+                    .iter()
+                    .filter_map(OnceLock::get)
+                    .map(Vec::len)
+                    .sum::<usize>()
+            };
+            assert_eq!(allocated(), 0);
+            for i in 0..limit {
+                assert!(c.set_parallelism((i + 1) as i64));
+                assert_eq!(c.load_shard(i + 1), None);
+                assert_eq!(allocated() + 1, (i + 1).next_power_of_two().min(limit));
+                c.add(i, i as i64 + 1);
+            }
+            assert!(c.set_parallelism(1));
+            assert_eq!(allocated() + 1, limit);
+            for i in 0..limit {
+                assert_eq!(c.load_shard(i), Some(i as i64 + 1));
+            }
+            assert!(c.set_parallelism(limit as i64));
+            assert_eq!(allocated() + 1, limit);
+        }
+    }
 
     #[test]
     fn rejected_widths_and_retired_cells() {
