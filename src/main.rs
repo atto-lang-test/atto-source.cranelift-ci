@@ -4,6 +4,11 @@ pub mod left_right_metadata;
 #[allow(dead_code)]
 mod actor_isolation_access_v1;
 mod backend;
+#[cfg(target_has_atomic = "64")]
+#[path = "../shared/counter_v1/mod.rs"]
+mod counter;
+#[cfg(target_has_atomic = "64")]
+mod hosted_counter;
 mod callable_metadata_plan_v1;
 mod closed_metadata_scalar_v1;
 mod counted_static_ready;
@@ -497,6 +502,20 @@ fn run() -> Result<(), String> {
         return Err("source exceeds 1 MiB limit".into());
     }
     let source = std::str::from_utf8(&bytes).map_err(|_| "source is not valid UTF-8")?;
+    // Explicit hosted profile. Only a closed counter graph may use its
+    // bounded stdout and worker operations. Other imports still go through
+    // the scalar envelope and package-authorized linker below.
+    #[cfg(target_has_atomic = "64")]
+    if matches!(mode.as_str(), "check" | "run" | "ir")
+        && path.extension().and_then(|x| x.to_str()) == Some("atto")
+        && (source.contains("sharded_counter") || source.contains("counter_math"))
+        && let Some(program) = counter::compile(source)?
+    {
+        if !values.is_empty() {
+            return Err("counter main takes no arguments".into());
+        }
+        return hosted_counter::command(&program, &mode);
+    }
     if mode == "emit-growing-array-host-backed-v1" {
         if !values.is_empty() || path.extension().and_then(|x| x.to_str()) != Some("atto") {
             return Err("E_SEQUENCE_PROFILE: expected .atto and no arguments".into());

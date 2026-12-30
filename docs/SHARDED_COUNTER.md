@@ -1,0 +1,32 @@
+# Hosted counter programs
+
+Use the exact selectors `atto.std/sharded_counter` and
+`atto.core/counter_math`. The [shared source and contract](https://github.com/atto-lang/atto-common-source/blob/a33134d106a76aa0f11941faac0dda4fb4e04471/docs/SHARDED_COUNTER.md)
+define the Atto API, admission limits and concurrency semantics.
+The build verifies the embedded module and frontend bytes. Local guest files
+cannot replace either module.
+
+On hosts with 64-bit atomics, `run` JIT-compiles separate Cranelift
+functions for main, each task, and the embedded Atto library functions.
+The host handles checked arithmetic, output, task scheduling and opaque
+counter operations. The shared scope joins workers before releasing JIT
+memory. `ir` displays the generated CLIF without finalizing executable code.
+
+```sh
+cargo run --locked --bin orescranelift -- run fixtures/sharded-counter/tasks.atto
+cargo test --locked --test hosted_counter --test library_profile_admission
+cargo test --locked --lib sharded_counter
+```
+
+The task program prints `0|8042|3.75`. The shared CLI tests also execute
+unsigned wraparound, invalid widths, task failures and concurrent resizing.
+`check` and `ir` never execute the guest. The bounded hosted profile accepts
+a public main and up to 32 CPU tasks, each capturing one immutable handle.
+An automatic counter uses one slot per configured worker plus the root.
+Set `ATTO_COUNTER_WORKERS` from 1 through 32 before running the process.
+The pool size stays fixed within a run. Explicit counter resizing remains
+available while workers execute. Read after awaiting all tasks for the final
+total. During writes a read can combine samples from different instants.
+
+This profile does not admit general library graphs, tenant execution or
+ahead-of-time object emission.
