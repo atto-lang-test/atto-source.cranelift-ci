@@ -46,4 +46,14 @@ object and writes back the result before ending the loan. Each round
 flushes one reply. A failed write retires the child without reporting done.
 Use the same adapter with fixtures/supervised-counter-v1/check.sh.
 The standalone LLVM probe now uses a two-input ABI for every profile.
-The trusted broker still drives every turn synchronously.
+The serial counter still runs synchronously.
+
+## Spawning and supervision
+
+An actor may spawn another actor under an explicit supervisor. Spawning establishes a new actor identity with a private heap and mailbox. The spawning actor can retain an actor reference. It does not contain the new actor or gain access to its heap. This profile currently lowers spawns in main only.
+
+## Independent sibling receives
+
+In `independent.atto` both sends occur before either await. The trusted host admits both turns, copies each integer out of its mailbox, releases the loans and runs the receives on two scoped execution paths. One uses the calling thread and one uses a scoped worker. Only integer values and increments cross the thread boundary. The supervisor joins both handlers before releasing either admission and publishes replies in source order. Each actor still has its own admission policy. A serial actor can run alongside a different actor.
+
+The two replies are 31 and 18. The shared adapter checks the output and lifecycle events. The host test independently verifies overlapping handlers with a barrier and distinct thread IDs. A separate failure test checks retirement after a handler panic. Reply-dependent chains remain sequential. This bounded host path does not use the production scheduler and does not qualify untrusted execution.

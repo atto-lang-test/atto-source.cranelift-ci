@@ -81,6 +81,7 @@ pub struct Plan {
     stages: Vec<(bool, i64)>,
     input: i64,
     turns: Vec<i64>,
+    independent: Option<i64>,
 }
 pub fn parse(src: &str) -> Result<Plan> {
     let mut p = Tokens::lex(src)?;
@@ -212,6 +213,7 @@ pub fn parse(src: &str) -> Result<Plan> {
             stages,
             input,
             turns,
+            independent: None,
         });
     }
     let mut input = 0;
@@ -229,7 +231,46 @@ pub fn parse(src: &str) -> Result<Plan> {
             value = input;
         }
         value = value.checked_add(delta).ok_or("E_OVERFLOW")?;
-        p.require(") ; val")?;
+        p.require(") ;")?;
+        // Independent literal sends precede both awaits. Never parallelize a reply dependency.
+        if replies.is_empty() && workers.len() == 2 && p.accept(workers[1]) {
+            p.require(". send (")?;
+            let second = p.number()?;
+            second.checked_add(stages[1].1).ok_or("E_OVERFLOW")?;
+            p.require(") ;")?;
+            for &name in &workers {
+                p.require("val")?;
+                let reply = p.name()?;
+                if workers.contains(&reply) || replies.contains(&reply) {
+                    return Err("E_DUPLICATE");
+                }
+                replies.push(reply);
+                p.require("= ( await")?;
+                p.require(name)?;
+                p.require(". outputs . next ( ) ) . value . unwrap ( ) ;")?;
+            }
+            for reply in replies {
+                p.require("stdio . stdout . write (")?;
+                p.require(reply)?;
+                p.require(". value ) ;")?;
+            }
+            for name in workers {
+                p.require("await")?;
+                p.require(name)?;
+                p.require(". get_done ( ) ;")?;
+            }
+            p.require("return ; }")?;
+            if !p.0.is_empty() {
+                return Err("E_TRAILING");
+            }
+            return Ok(Plan {
+                stages,
+                input,
+                turns: Vec::new(),
+                independent: Some(second),
+            });
+        }
+        p.require("val")?;
         let reply = p.name()?;
         if workers.contains(&reply) || replies.contains(&reply) {
             return Err("E_DUPLICATE");
@@ -255,6 +296,7 @@ pub fn parse(src: &str) -> Result<Plan> {
         stages,
         input,
         turns: Vec::new(),
+        independent: None,
     })
 }
 
@@ -270,11 +312,12 @@ impl Plan {
     }
     pub fn entry(&self) -> String {
         format!(
-            "const STAGES:usize={}; const SPECS:[(bool,i64);STAGES]={:?}; const INPUT:i64={}; const TURNS:&[i64]=&{:?};",
+            "const STAGES:usize={}; const SPECS:[(bool,i64);STAGES]={:?}; const INPUT:i64={}; const TURNS:&[i64]=&{:?}; const SECOND:Option<i64>={:?};",
             self.stages.len(),
             self.stages,
             self.input,
-            self.turns
+            self.turns,
+            self.independent
         )
     }
 }
@@ -417,5 +460,21 @@ fn mixed_actor_types_are_bound_by_name() {
         ("28", "9223372036854775800", "E_OVERFLOW"),
     ] {
         assert_eq!(parse(&src.replace(before, after)).unwrap_err(), code);
+    }
+}
+
+#[test]
+fn independent_pair_requires_two_distinct_bound_sends() {
+    let src = include_str!("independent.atto");
+    assert_eq!(parse(src).unwrap().independent, Some(7));
+    assert_eq!(parse(include_str!("mixed.atto")).unwrap().independent, None);
+    for (old, new) in [
+        ("second.send(7)", "first.send(7)"),
+        ("second.send(7)", "second.send(intermediate.value)"),
+        ("second.send(7)", "second.send(9223372036854775807)"),
+        ("second.outputs", "first.outputs"),
+        ("write(result.value)", "write(intermediate.value)"),
+    ] {
+        assert!(parse(&src.replace(old, new)).is_err());
     }
 }

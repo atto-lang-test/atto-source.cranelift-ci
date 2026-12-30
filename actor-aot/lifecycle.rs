@@ -10,7 +10,7 @@ pub mod receive_admission_v1;
 use actor_placement::{Actor, Broker, Dispatch, Grant, Placement, Trust};
 use actor_slab_heap::{Config, ScopedHandle32};
 use actor_slab_temporal_heap::Mode as Loan;
-use receive_admission_v1::{Invocation, Kind, Mode};
+use receive_admission_v1::{Invocation, Kind, Mode, Turn};
 use std::io::Write;
 include!(env!("ATTO_ENTRY"));
 #[cfg(native_object)]
@@ -126,7 +126,7 @@ impl Supervisor {
         w.pending = Some(self.broker.enqueue(w.grant, Kind::Data).unwrap());
         eprintln!("sent");
     }
-    fn dispatch(&mut self, index: usize) -> i64 {
+    fn admit(&mut self, index: usize) -> (Invocation, Turn, i64) {
         let w = &mut self.children[index];
         let id = w.pending.take().unwrap();
         let turn = self.broker.begin(w.grant, id).unwrap();
@@ -136,6 +136,17 @@ impl Supervisor {
                 i64::from_le_bytes(std::array::from_fn(|i| cell.read(i).unwrap()))
             })
             .unwrap();
+        (id, turn, value)
+    }
+    fn finish(&mut self, index: usize, id: Invocation, turn: Turn) {
+        let w = &self.children[index];
+        self.broker.returned(w.grant, turn).unwrap();
+        let cleanup = self.broker.cleanup(w.grant, id).unwrap();
+        self.broker.cleaned(w.grant, id, cleanup, true).unwrap();
+    }
+    fn dispatch(&mut self, index: usize) -> i64 {
+        let (id, turn, value) = self.admit(index);
+        let w = &self.children[index];
         let reply = if let Some(handle) = &w.state {
             self.broker
                 .with_loan(w.actor, handle, Loan::Write, |mut cell| {
@@ -150,11 +161,37 @@ impl Supervisor {
         } else {
             receive(value, w.delta)
         };
-        self.broker.returned(w.grant, turn).unwrap();
-        let cleanup = self.broker.cleanup(w.grant, id).unwrap();
-
-        self.broker.cleaned(w.grant, id, cleanup, true).unwrap();
+        self.finish(index, id, turn);
         reply
+    }
+    fn dispatch_pair(
+        &mut self,
+        handler: impl Fn(i64, i64) -> i64 + Sync,
+    ) -> std::io::Result<[i64; 2]> {
+        assert_eq!(self.children.len(), 2);
+        assert!(
+            self.children
+                .iter()
+                .all(|w| w.state.is_none() && w.pending.is_some())
+        );
+        let (a, ta, x) = self.admit(0);
+        let (b, tb, y) = self.admit(1);
+        let dx = self.children[0].delta;
+        let dy = self.children[1].delta;
+        // Only copied scalars cross the thread boundary. The broker owns all grants and loans.
+        let result = std::thread::scope(|scope| {
+            let first = std::thread::Builder::new().spawn_scoped(scope, || handler(x, dx))?;
+            let right = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(y, dy)));
+            let left = first.join();
+            match (left, right) {
+                (Ok(l), Ok(r)) => Ok([l, r]),
+                _ => Err(std::io::Error::other("E_ACTOR_RECEIVE")),
+            }
+        });
+        // Join before either turn is released, including the error path.
+        self.finish(0, a, ta);
+        self.finish(1, b, tb);
+        result
     }
     fn stop(&mut self, completed: bool) {
         for w in self.children.drain(..) {
@@ -199,7 +236,13 @@ fn main() -> std::io::Result<()> {
             eprintln!("output");
             Ok(())
         };
-        if TURNS.is_empty() {
+        if let Some(second) = SECOND {
+            workers.send(0, INPUT);
+            workers.send(1, second);
+            for output in workers.dispatch_pair(receive)? {
+                publish(output)?;
+            }
+        } else if TURNS.is_empty() {
             let mut output = INPUT;
             for stage in 0..STAGES {
                 workers.send(stage, output);
@@ -361,4 +404,55 @@ fn stage_replies_match_their_own_declarations() {
         payload = actual;
     }
     host.stop(true);
+}
+
+#[test]
+fn independent_siblings_overlap_and_drain() {
+    if !TURNS.is_empty() {
+        return;
+    }
+    let mut host = Supervisor {
+        broker: Broker::new(2 * CAP),
+        children: Vec::new(),
+    };
+    for i in 0..2 {
+        host.spawn_spec(Dispatch::Shared, SPECS[i % STAGES]);
+        host.send(i, 0);
+    }
+    let barrier = std::sync::Barrier::new(2);
+    let ids = std::sync::Mutex::new(Vec::new());
+    let outputs = host
+        .dispatch_pair(|x, d| {
+            ids.lock().unwrap().push(std::thread::current().id());
+            barrier.wait();
+            receive(x, d)
+        })
+        .unwrap();
+    let ids = ids.into_inner().unwrap();
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(outputs, [SPECS[0].1, SPECS[1 % STAGES].1]);
+    host.stop(true);
+}
+
+#[test]
+fn failed_pair_does_not_leave_an_admitted_turn() {
+    if !TURNS.is_empty() {
+        return;
+    }
+    let mut host = Supervisor {
+        broker: Broker::new(2 * CAP),
+        children: Vec::new(),
+    };
+    for i in 0..2 {
+        host.spawn();
+        host.send(i, i as i64);
+    }
+    assert!(
+        host.dispatch_pair(|x, _| {
+            assert_eq!(x, 0);
+            x
+        })
+        .is_err()
+    );
+    host.stop(false);
 }
