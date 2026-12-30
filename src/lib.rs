@@ -9,6 +9,8 @@ pub mod actor_slab_heap;
 pub mod actor_slab_temporal_heap;
 /// Trusted host terminal drain gate; not guest scheduling or release authority.
 pub mod actor_terminal_drain;
+/// Host-only quota accounting shared with atto-source.rs.
+pub mod actor_spawn_reservation;
 pub mod backend;
 pub mod compiler_artifact_receipt;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

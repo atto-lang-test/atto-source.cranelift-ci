@@ -1066,8 +1066,19 @@ fn portable_jsonl(args: &[std::ffi::OsString]) -> i32 {
     }
 }
 
+#[cfg(feature = "native-session-v1")]
+mod native_session;
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(feature = "native-session-v1")]
+    if args.first().is_some_and(|a| a == "--native-session-v1") {
+        if let Err(error) = native_session::run(&args[1..]) {
+            eprintln!("orescranelift: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args
         .first()
         .is_some_and(|a| a == "--diagnostic-format=jsonl")
