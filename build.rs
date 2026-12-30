@@ -10,15 +10,15 @@ fn verify_counter_sources() {
         ),
         (
             "stdlib/std/sharded_counter.atto",
-            "bdc66a4e768803b3ee3ec66923ab76fcc72e7de09bbeb195208cb5f704a00339",
+            "dd56ff922794d58832f8530839503e93798816f767d79142ff19fed1a5d3cbf2",
         ),
         (
             "shared/counter_v1/mod.rs",
-            "da4334f551bb2fc23de31ed3f040ff998791dc64ef4c82a04a9b55d8a7e2af35",
+            "50442aa3ef33a603eb9b16ba7d5dbaf7a879f3a47421737831b08f9e69111f32",
         ),
         (
             "shared/counter_v1/runtime.rs",
-            "321d5a99680b4944bd3ed3babef4484f778dfa8df66c15e6e974c67ee3eec12c",
+            "b51dc561e689e843a16c51fa1fdf159d6afca17b4a286617fc19534aaf8bb747",
         ),
     ] {
         println!("cargo:rerun-if-changed={path}");

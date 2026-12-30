@@ -158,8 +158,17 @@ pub fn command(program: &Program, mode: &str) -> R<()> {
             let (dst, value) = match *op {
                 Op::Const(dst, x) => (dst, b.ins().iconst(types::I64, x)),
                 Op::Copy(dst, src) => (dst, b.use_var(regs[src])),
+                Op::WrappingAdd(dst, l, h) => {
+                    let lhs = b.use_var(regs[l]);
+                    let rhs = b.use_var(regs[h]);
+                    (dst, b.ins().iadd(lhs, rhs))
+                }
                 Op::Compare(dst, op, l, h) => {
                     let cc = match op {
+                        Compare::Ult => IntCC::UnsignedLessThan,
+                        Compare::Ugt => IntCC::UnsignedGreaterThan,
+                        Compare::Ule => IntCC::UnsignedLessThanOrEqual,
+                        Compare::Uge => IntCC::UnsignedGreaterThanOrEqual,
                         Compare::Lt => IntCC::SignedLessThan,
                         Compare::Gt => IntCC::SignedGreaterThan,
                         Compare::Eq => IntCC::Equal,
