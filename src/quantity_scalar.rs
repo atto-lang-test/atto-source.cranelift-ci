@@ -279,6 +279,7 @@ struct Quantities<'a> {
     strict: bool,
     plain_helpers: bool,
     guarded: bool,
+    return_proof: (Vec<Contract>, Vec<Refinement>),
     locals: Vec<Expr>,
     helpers: Vec<(String, Helper)>,
     arrays: Vec<(String, Vec<String>)>,
@@ -1624,13 +1625,28 @@ impl<'a> Quantities<'a> {
         }
         let mut yes = incoming.to_vec();
         let mut no = incoming.to_vec();
-        if let Expr::Local(slot) = &left.expr
-            && right.range.lo == right.range.hi
-            && let Some(i) = incoming.iter().position(|(_, b)| b.slot == *slot)
-        {
+        // Project only direct locals, using the original peer range.
+        for (expr, peer, cmp) in [
+            (&left.expr, right.range, op),
+            (&right.expr, left.range, [0, 1, 4, 5, 2, 3][op as usize]),
+        ] {
+            let Expr::Local(slot) = expr else { continue };
+            let Some(i) = incoming.iter().position(|(_, b)| b.slot == *slot) else {
+                continue;
+            };
             let r = incoming[i].1.range;
-            let n = right.range.lo;
             let edge = |cmp| {
+                if cmp == 0 {
+                    return r.restrict(5, peer.lo).restrict(3, peer.hi);
+                }
+                if cmp == 1 && peer.lo != peer.hi {
+                    return r;
+                }
+                let n = if matches!(cmp, 2 | 3) {
+                    peer.hi
+                } else {
+                    peer.lo
+                };
                 if cmp == 1 && Range::bit(n) != 0 && r.lo == n && r.hi == n {
                     let (lo, hi) = if incoming[i].1.width == Width::I32 {
                         (I32_LO, I32_HI)
@@ -1645,8 +1661,8 @@ impl<'a> Quantities<'a> {
                 }
                 r.restrict(cmp, n)
             };
-            yes[i].1.range = edge(op);
-            no[i].1.range = edge([1, 0, 5, 4, 3, 2][op as usize]);
+            yes[i].1.range = edge(cmp);
+            no[i].1.range = edge([1, 0, 5, 4, 3, 2][cmp as usize]);
         }
         Ok((
             self.p
@@ -2095,6 +2111,21 @@ impl<'a> Quantities<'a> {
         }
         self.p.expect(Token::Word("return"))?;
         let value = self.expr(0, 0)?;
+        let (checks, signature) = &self.return_proof;
+        if !checks.is_empty() {
+            // Parameters occupy the immutable prefix of every branch frame.
+            // Never propagate a branch constraint back into the signature.
+            let mut params = signature.clone();
+            for (i, param) in params.iter_mut().enumerate() {
+                let binding = self.bindings.get(i).ok_or("missing parameter")?.1;
+                if binding.slot != i {
+                    return Err("E_VERIFY_UNSUPPORTED: parameter remapping".into());
+                }
+                param.lo = binding.range.lo;
+                param.hi = binding.range.hi;
+            }
+            self.prove_contracts(checks, &value, &params)?;
+        }
         self.p.expect(Token::Punct(b';'))?;
         Ok(value)
     }
@@ -2211,6 +2242,7 @@ fn parse_mode_inner(p: Parser<'_>, strict: bool, plain_helpers: bool) -> Result<
         strict,
         plain_helpers,
         guarded: false,
+        return_proof: (Vec::new(), Vec::new()),
         locals: Vec::new(),
         helpers: Vec::new(),
         arrays: Vec::new(),
@@ -2301,12 +2333,12 @@ fn parse_mode_inner(p: Parser<'_>, strict: bool, plain_helpers: bool) -> Result<
         if !strict && q.p.current == Token::Word("let") {
             return Err("E_REFINEMENT_BODY: mutable binding not admitted".into());
         }
+        q.return_proof = (contracts, params.clone());
         let value = q.sequence(Vec::new(), 0, None)?;
         if main {
             Quantities::scalar(&value)?;
         }
         Quantities::boundary(result, &value, "E_REFINEMENT_RETURN")?;
-        q.prove_contracts(&contracts, &value, &params)?;
         q.p.expect(if end_delimited {
             Token::Word("end")
         } else {

@@ -12,6 +12,8 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
+#[allow(dead_code)] // used by the CLI and tests, not the library build
+pub(crate) mod regex_guest;
 mod telemetry;
 pub use crate::frontend::native_readonly::Plan as ReadonlyPlan;
 pub use crate::frontend::point_placement::Plan as PlacementPlan;
@@ -2856,17 +2858,35 @@ pub fn emit_hosted_stdio_object(source: &str) -> Result<Vec<u8>, String> {
         .declare_function("atto_host_stdout_record", Linkage::Import, &sink_sig)
         .map_err(|e| e.to_string())?;
     let stderr = if plan.endpoint_mode {
-        Some(module.declare_function("atto_host_stderr_record", Linkage::Import, &sink_sig).map_err(|e| e.to_string())?)
-    } else { None };
+        Some(
+            module
+                .declare_function("atto_host_stderr_record", Linkage::Import, &sink_sig)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     let metadata = if plan.records.iter().any(|(_, sink)| *sink == 2) {
-        Some(module.declare_function("atto_host_stdmeta_record", Linkage::Import, &sink_sig).map_err(|e| e.to_string())?)
-    } else { None };
+        Some(
+            module
+                .declare_function("atto_host_stdmeta_record", Linkage::Import, &sink_sig)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     let shutdown = if plan.endpoint_mode {
         let mut shutdown_sig = module.make_signature();
         shutdown_sig.params.push(AbiParam::new(types::I32));
         shutdown_sig.returns.push(AbiParam::new(types::I32));
-        Some(module.declare_function("atto_host_stdio_shutdown", Linkage::Import, &shutdown_sig).map_err(|e| e.to_string())?)
-    } else { None };
+        Some(
+            module
+                .declare_function("atto_host_stdio_shutdown", Linkage::Import, &shutdown_sig)
+                .map_err(|e| e.to_string())?,
+        )
+    } else {
+        None
+    };
     let mut sig = module.make_signature();
     sig.returns.push(AbiParam::new(types::I64));
     let id = module
@@ -2887,7 +2907,11 @@ pub fn emit_hosted_stdio_object(source: &str) -> Result<Vec<u8>, String> {
         let mut data = DataDescription::new();
         data.define(bytes.into_boxed_slice());
         module.define_data(id, &data).map_err(|e| e.to_string())?;
-        data_refs.push((module.declare_data_in_func(id, &mut ctx.func), len, sink_index));
+        data_refs.push((
+            module.declare_data_in_func(id, &mut ctx.func),
+            len,
+            sink_index,
+        ));
     }
     let mut fb = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb);
@@ -2896,7 +2920,14 @@ pub fn emit_hosted_stdio_object(source: &str) -> Result<Vec<u8>, String> {
     for (data, len, sink_index) in data_refs {
         let address = b.ins().symbol_value(ptr, data);
         let n = b.ins().iconst(ptr, len as i64);
-        let call = b.ins().call(match sink_index { 2 => metadata.expect("metadata plan has host import"), 1 => stderr.expect("stderr plan has endpoint mode"), _ => sink }, &[address, n]);
+        let call = b.ins().call(
+            match sink_index {
+                2 => metadata.expect("metadata plan has host import"),
+                1 => stderr.expect("stderr plan has endpoint mode"),
+                _ => sink,
+            },
+            &[address, n],
+        );
         let status = b.inst_results(call)[0];
         let failed = b.ins().icmp_imm_s(IntCC::NotEqual, status, 0);
         let reject = b.create_block();
@@ -2908,7 +2939,9 @@ pub fn emit_hosted_stdio_object(source: &str) -> Result<Vec<u8>, String> {
             let call = b.ins().call(shutdown, &[intended]);
             let status = b.inst_results(call)[0];
             b.ins().sextend(types::I64, status)
-        } else { b.ins().iconst(types::I64, 74) };
+        } else {
+            b.ins().iconst(types::I64, 74)
+        };
         b.ins().return_(&[error]);
         b.switch_to_block(next);
     }
@@ -2917,7 +2950,9 @@ pub fn emit_hosted_stdio_object(source: &str) -> Result<Vec<u8>, String> {
         let call = b.ins().call(shutdown, &[intended]);
         let status = b.inst_results(call)[0];
         b.ins().sextend(types::I64, status)
-    } else { b.ins().iconst(types::I64, plan.result) };
+    } else {
+        b.ins().iconst(types::I64, plan.result)
+    };
     b.ins().return_(&[value]);
     b.seal_all_blocks();
     b.finalize(module.target_config());

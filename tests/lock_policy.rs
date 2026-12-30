@@ -232,7 +232,11 @@ fn parse_manifest(text: &str) -> Result<(String, String, BTreeMap<String, String
         }
     }
     if saw_features
-        && features != BTreeMap::from([("sqlite-native-host-v1".to_owned(), "[]".to_owned())])
+        && features
+            != BTreeMap::from([
+                ("native-session-v1".to_owned(), "[]".to_owned()),
+                ("sqlite-native-host-v1".to_owned(), "[]".to_owned()),
+            ])
     {
         return Err("unapproved feature declaration".into());
     }
@@ -627,10 +631,24 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(feature, valu
 }
 
 #[test]
-fn sqlite_feature_is_exactly_opt_in_and_dependency_free() {
-    let canonical = format!("{FIXTURE_MANIFEST}\n[features]\nsqlite-native-host-v1 = []\n");
+fn native_features_are_exactly_opt_in_and_dependency_free() {
+    let canonical = format!(
+        "{FIXTURE_MANIFEST}\n[features]\nnative-session-v1 = []\nsqlite-native-host-v1 = []\n"
+    );
     assert_eq!(validate(FIXTURE_LOCK, &canonical), Ok(3));
     for bad in [
+        canonical.replace("native-session-v1 = []", ""),
+        canonical.replace("native-session-v1 = []", "unreviewed = []"),
+        canonical.replace(
+            "native-session-v1 = []",
+            "native-session-v1 = [\"dep:libc\"]",
+        ),
+        canonical.replace(
+            "native-session-v1 = []",
+            "native-session-v1 = [\"sqlite-native-host-v1\"]",
+        ),
+        format!("{canonical}native-session-v1 = []\n"),
+        format!("{canonical}default = [\"native-session-v1\"]\n"),
         canonical.replace(
             "sqlite-native-host-v1 = []",
             "default = [\"sqlite-native-host-v1\"]",
