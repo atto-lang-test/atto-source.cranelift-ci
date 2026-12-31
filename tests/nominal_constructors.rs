@@ -2,7 +2,7 @@
 //! `self.field = value` in methods, run as native code.
 #[path = "support/nominal_guest.rs"]
 mod nominal_guest;
-use nominal_guest::{compile, run};
+use nominal_guest::{compile, compile_package, run, run_package};
 
 const TANK: &str = "
 define class Tank as
@@ -180,5 +180,41 @@ fn a_constructor_may_replace_the_default_of_a_let_field() {
         assert!(error.contains("initialized twice"), "{fields}\n{error}");
         let nested = compile(&class(fields, "if n > 1 do self.a = n; fi")).expect_err(fields);
         assert!(nested.contains("constructor-only"), "{fields}\n{nested}");
+    }
+}
+
+#[test]
+fn a_constructor_without_pub_belongs_to_its_module() {
+    let ticket = |visibility: &str| {
+        format!(
+            "define pub module tickets as
+              pub define class Ticket as
+                pub val int id;
+                {visibility}constructor(int id) {{ self.id = id; }}
+                pub static fnc first(): Ticket {{ return new Ticket(1); }}
+              end
+              pub fnc issue(int id): Ticket {{ return new Ticket(id); }}
+            end"
+        )
+    };
+    let main = |body: &str| {
+        format!("import module tickets from \"./tickets.atto\";\npub fnc main(): int {{ {body} }}")
+    };
+    let issue = main("val tickets.Ticket made = tickets.issue(41); return made.id + 1;");
+    let direct = main("val tickets.Ticket made = new tickets.Ticket(41); return made.id + 1;");
+    for visibility in ["", "pub "] {
+        assert_eq!(
+            run_package(&issue, &[("tickets.atto", &ticket(visibility))]),
+            Some(42)
+        );
+    }
+    assert_eq!(
+        run_package(&direct, &[("tickets.atto", &ticket("pub "))]),
+        Some(42)
+    );
+    for (program, visibility) in [(&direct, ""), (&direct, "private "), (&issue, "private ")] {
+        let error = compile_package(program, &[("tickets.atto", &ticket(visibility))])
+            .expect_err("private constructor");
+        assert!(error.contains("private explicit constructor"), "{error}");
     }
 }

@@ -94,11 +94,12 @@ impl Parser {
     pub(super) fn outside_method(&mut self, public: bool) -> Result<OutsideMethod, String> {
         self.need("(")?;
         let receiver_mut = self.eat("mut");
-        let (owner, named) = if self.eat("self") {
+        let targets = self.targets.len();
+        let (owner, type_parameters, named) = if self.eat("self") {
             self.need(":")?;
-            (self.name()?, true)
+            (self.name()?, self.type_parameters()?, true)
         } else {
-            (self.name()?, self.eat("self"))
+            (self.name()?, self.type_parameters()?, self.eat("self"))
         };
         let receiver = match (receiver_mut, named) {
             (true, true) => ReceiverMode::Write,
@@ -128,8 +129,12 @@ impl Parser {
         self.need("{")?;
         let body = self.statements(&["}"], 0)?;
         self.need("}")?;
+        if !type_parameters.is_empty() {
+            self.no_targets_since(targets)?;
+        }
         Ok(OutsideMethod {
             owner,
+            type_parameters,
             public,
             receiver,
             effects,
@@ -172,6 +177,8 @@ pub(super) fn actor_function(
     RawFunction {
         name,
         type_parameter: None,
+        type_parameters: Vec::new(),
+        copy: false,
         lifetimes: Vec::new(),
         public: false,
         receiver: Receiver::implicit(),
@@ -201,6 +208,7 @@ pub(super) fn add_actor_field(fields: &mut Vec<RawField>, field: RawField) -> Re
 /// `using state...` clause, which only an actor can have.
 pub(super) struct OutsideMethod {
     pub(super) owner: String,
+    type_parameters: Vec<String>,
     public: bool,
     receiver: ReceiverMode,
     effects: Option<(bool, bool)>,
@@ -208,6 +216,9 @@ pub(super) struct OutsideMethod {
 }
 impl OutsideMethod {
     pub(super) fn add_to_actor(self, actor: &mut RawActor) -> Result<(), String> {
+        if !self.type_parameters.is_empty() {
+            return Err(error("E_GENERIC: actors have no type parameters"));
+        }
         let effects = self
             .effects
             .unwrap_or((true, self.receiver == ReceiverMode::Write));
@@ -216,6 +227,12 @@ impl OutsideMethod {
     pub(super) fn add_to_class(self, class: &mut RawClass) -> Result<(), String> {
         if self.effects.is_some() {
             return Err(error("E_STATE: a class method has no `using state` clause"));
+        }
+        if self.type_parameters != class.type_parameters {
+            return Err(error(format!(
+                "E_GENERIC: the receiver must repeat the type parameters of class {}",
+                class.name
+            )));
         }
         let mut method = self.function;
         if class
@@ -685,7 +702,7 @@ impl Checker<'_> {
                 body.as_slice(),
             ));
         }
-        self.exclusive_arms(scope, vec![], lowered)
+        self.exclusive_arms(scope, vec![], lowered, None)
     }
     /// `do match result over on Ok(v) -> {...} on Err(e) -> {...} end`.
     pub(super) fn result_match(
@@ -696,9 +713,9 @@ impl Checker<'_> {
     ) -> Result<(Vec<Instruction>, bool), String> {
         let receipt = match target {
             Expr::Name(name)
-                if !scope
-                    .get(name)
-                    .is_some_and(|binding| self.declarations.copy_sum(binding.ty)) =>
+                if !scope.get(name).is_some_and(|binding| {
+                    binding.access == Access::Read || self.declarations.copy_sum(binding.ty)
+                }) =>
             {
                 self.consume(scope, name)?
             }
@@ -711,7 +728,10 @@ impl Checker<'_> {
         let [(first, _, _), (second, _, _)] = arms else {
             return Err(error("result match requires one Ok arm and one Err arm"));
         };
-        if !matches!(receipt.ty, Ty::Result(_)) || receipt.access != Access::Own || first == second
+        let lender = self.match_lender(&receipt);
+        if !matches!(receipt.ty, Ty::Result(_))
+            || (receipt.access != Access::Own && lender.is_none())
+            || first == second
         {
             return Err(error("result match requires an owned Result"));
         }
@@ -720,9 +740,9 @@ impl Checker<'_> {
             &mut scope.clone(),
             format!("$result{}", self.locals),
             receipt.ty,
-            Access::Own,
+            receipt.access,
             BindingFlavor::Read,
-            None,
+            lender,
         )?;
         let mut lowered = Vec::new();
         for (tag, name, body) in arms {
@@ -737,7 +757,12 @@ impl Checker<'_> {
                 body.as_slice(),
             ));
         }
-        self.exclusive_arms(scope, vec![Instruction::Let(local, receipt.value)], lowered)
+        self.exclusive_arms(
+            scope,
+            vec![Instruction::Let(local, receipt.value)],
+            lowered,
+            lender,
+        )
     }
     /// Lowers arms of which exactly one runs, joining ownership after them.
     #[allow(clippy::type_complexity)]
@@ -746,6 +771,7 @@ impl Checker<'_> {
         scope: &mut Scope,
         mut code: Vec<Instruction>,
         arms: Vec<(Value, Vec<(Ty, &str, Value)>, &[Stmt])>,
+        lender: Option<usize>,
     ) -> Result<(Vec<Instruction>, bool), String> {
         self.uses_text = true;
         let mut chain = vec![Instruction::Panic(Value::Text("invalid match tag".into()))];
@@ -769,7 +795,7 @@ impl Checker<'_> {
                         Access::Copy
                     },
                     BindingFlavor::Read,
-                    None,
+                    lender.filter(|_| ty.owner()),
                 )?;
                 selected.push(Instruction::Let(index, value));
             }

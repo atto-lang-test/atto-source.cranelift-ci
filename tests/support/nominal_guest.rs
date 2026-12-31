@@ -14,6 +14,7 @@ const HOST: &str = r#"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 typedef struct { int64_t schema, fields, values[32]; uint64_t writable; } Record;
 static Record records[4096];
 static int64_t count;
@@ -52,22 +53,35 @@ int64_t ores_record_set(int64_t handle, int64_t schema, int64_t field, int64_t v
 int64_t ores_string_region_begin(int64_t console) { (void)console; return 0; }
 int64_t ores_string_region_end(void) { return 0; }
 int32_t ores_string_region_is_healthy(void) { return 1; }
-static const char *texts[64];
+static struct { const char *data; int64_t size; } texts[256];
 int64_t ores_string_literal(const char *data, int64_t size) {
-    static int64_t used; (void)size;
-    if (used == 64) abort();
-    texts[used] = data; return ++used;
+    static int64_t used;
+    if (used == 256) abort();
+    texts[used].data = data; texts[used].size = size; return ++used;
 }
-int64_t ores_string_scalar_length(int64_t text) { (void)text; abort(); }
+/* ASCII only, so bytes and scalars agree. */
+int64_t ores_string_scalar_length(int64_t text) { return texts[text - 1].size; }
+static int64_t find_text(int64_t text, int64_t part, int64_t from) {
+    int64_t size = texts[part - 1].size;
+    for (int64_t at = from; at + size <= texts[text - 1].size; ++at)
+        if (!memcmp(texts[text - 1].data + at, texts[part - 1].data, (size_t)size)) return at;
+    return -1;
+}
+int32_t ores_string_region_view(int64_t text, const char **data, int64_t *size) {
+    *data = texts[text - 1].data; *size = texts[text - 1].size; return 1;
+}
+int64_t ores_string_contains_literal(int64_t text, int64_t part) { return find_text(text, part, 0) >= 0; }
 int64_t ores_string_from_i64(void) { abort(); }
 int64_t ores_string_from_bool(void) { abort(); }
 int64_t ores_string_concat(void) { abort(); }
-int64_t ores_string_equal(int64_t left, int64_t right) { return texts[left - 1][0] == texts[right - 1][0]; }
+int64_t ores_string_equal(int64_t left, int64_t right) {
+    return texts[left - 1].size == texts[right - 1].size && find_text(left, right, 0) == 0;
+}
 int64_t ores_string_starts_with(void) { abort(); }
 int64_t ores_string_replace_literal(void) { abort(); }
-static int64_t arrays[64][64], sizes[64], arrays_used;
+static int64_t arrays[64][64], sizes[64], dropped[64], arrays_used;
 static int64_t array(int64_t handle) {
-    if (handle < 1 || handle > arrays_used) abort();
+    if (handle < 1 || handle > arrays_used || dropped[handle - 1]) abort();
     return handle - 1;
 }
 int32_t oreslang_int_array_try_region_open(void **region) { static int one; *region = &one; return 0; }
@@ -93,7 +107,17 @@ void oreslang_int_array_set(void *region, int64_t handle, int64_t index, int64_t
     if (index < 0 || index >= sizes[at]) abort();
     arrays[at][index] = value;
 }
-void oreslang_int_array_drop(void *region, int64_t handle) { (void)region; array(handle); }
+void oreslang_int_array_drop(void *region, int64_t handle) { (void)region; dropped[array(handle)] = 1; }
+int32_t ores_string_split_literal(void *region, int64_t handle, int64_t text, int64_t separator) {
+    int64_t from = 0, at, size = texts[separator - 1].size;
+    if (size == 0 || sizes[array(handle)] != 0) abort();
+    while ((at = find_text(text, separator, from)) >= 0) {
+        oreslang_int_array_try_add(region, handle, ores_string_literal(texts[text - 1].data + from, at - from));
+        from = at + size;
+    }
+    return oreslang_int_array_try_add(region, handle,
+        ores_string_literal(texts[text - 1].data + from, texts[text - 1].size - from));
+}
 int32_t oreslang_nominal_entry_v1(int64_t *);
 int main(void) {
     int64_t value = -77;
@@ -128,7 +152,9 @@ pub fn compile_package(source: &str, others: &[(&str, &str)]) -> Result<Vec<u8>,
         fs::write(directory.join(".atto.pkg.toml"), manifest).unwrap();
     }
     for (name, text) in others {
-        fs::write(directory.join(name), text).unwrap();
+        let file = directory.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
     }
     let out = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
         .arg("emit-hosted-nominal-object-v1")
@@ -150,6 +176,16 @@ pub fn run(source: &str) -> Option<i64> {
 
 /// `None` is a checked guest failure.
 pub fn run_package(source: &str, others: &[(&str, &str)]) -> Option<i64> {
+    let printed = print(source, others)?;
+    Some(printed.trim().parse().unwrap())
+}
+
+/// Everything the program prints, ending with the value of `main`.
+pub fn output(source: &str) -> String {
+    print(source, &[]).expect("checked guest failure")
+}
+
+fn print(source: &str, others: &[(&str, &str)]) -> Option<String> {
     let object =
         compile_package(source, others).unwrap_or_else(|error| panic!("{source}\n{error}"));
     let directory = scratch();
@@ -173,6 +209,5 @@ pub fn run_package(source: &str, others: &[(&str, &str)]) -> Option<i64> {
         return None;
     }
     assert!(out.status.success(), "{source}\n{out:?}");
-    let printed = String::from_utf8(out.stdout).unwrap();
-    Some(printed.trim().parse().unwrap())
+    Some(String::from_utf8(out.stdout).unwrap())
 }

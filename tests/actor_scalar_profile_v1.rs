@@ -20,12 +20,12 @@ const V1: &str = "
 define actor Counter as
   let int count;
   on_start(): void {
-    self.count = 5;
+    self.handle_state(critical-write |s| -> { s.count = 5; });
     return;
   }
   receive(ActorMail<int> mail): void {
-    self.count = self.count + mail.value;
-    self.send(self.count);
+    self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+    self.send(self.handle_state(critical-read |s| -> s.count));
     return;
   }
 end
@@ -36,12 +36,12 @@ const V2: &str = "
 define actor Counter as
   let int count;
   on_start(): void {
-    self.count = 999;
+    self.handle_state(critical-write |s| -> { s.count = 999; });
     return;
   }
   receive(ActorMail<int> mail): void {
-    self.count = self.count + mail.value + 100;
-    self.send(self.count);
+    self.handle_state(critical-write |s| -> { s.count = s.count + mail.value + 100; });
+    self.send(self.handle_state(critical-read |s| -> s.count));
     return;
   }
 end
@@ -52,8 +52,8 @@ define actor Counter as
   let int count;
   let int bonus = 1000;
   receive(ActorMail<int> mail): void {
-    self.count = self.count + mail.value;
-    self.send(self.count + self.bonus);
+    self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+    self.send(self.handle_state(critical-read |s| -> s.count + s.bonus));
     return;
   }
 end
@@ -115,19 +115,26 @@ fn constant_new_field_migrates_and_carries_state(build: Build) {
 }
 
 fn refused_upgrades_leave_v1_serving(build: Build) {
-    let cases: [(&str, &str, UpgradeStatus, &str); 5] = [
+    let cases: [(&str, &str, UpgradeStatus, &str); 6] = [
         ("new field without initializer", "
 define actor Counter as
   let int count;
   let int seen;
-  on_start(): void { self.seen = 0; return; }
-  receive(ActorMail<int> mail): void { self.count = self.count + mail.value; self.send(self.count); return; }
+  on_start(): void { self.handle_state(critical-write |s| -> { s.seen = 0; }); return; }
+  receive(ActorMail<int> mail): void { self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; }); self.send(self.handle_state(critical-read |s| -> s.count)); return; }
 end", UpgradeStatus::Shape, "has no compile-time constant initializer"),
+        ("new field whose literal on_start replaces", "
+define actor Counter as
+  let int count;
+  let int seen = 3;
+  on_start(): void { self.handle_state(critical-write |s| -> { s.seen = 0; }); return; }
+  receive(ActorMail<int> mail): void { self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; }); self.send(self.handle_state(critical-read |s| -> s.count)); return; }
+end", UpgradeStatus::Shape, "is set by on_start"),
         ("rename reports the removed field", "
 define actor Counter as
   let int total;
-  on_start(): void { self.total = 0; return; }
-  receive(ActorMail<int> mail): void { self.total = self.total + mail.value; self.send(self.total); return; }
+  on_start(): void { self.handle_state(critical-write |s| -> { s.total = 0; }); return; }
+  receive(ActorMail<int> mail): void { self.handle_state(critical-write |s| -> { s.total = s.total + mail.value; }); self.send(self.handle_state(critical-read |s| -> s.total)); return; }
 end", UpgradeStatus::Shape, "removed field count"),
         ("actor type change", "
 define actor Gauge as
@@ -138,8 +145,8 @@ end", UpgradeStatus::Identity, "actor type changed"),
         ("let -> val flip carries", "
 define actor Counter as
   val int count;
-  on_start(): void { self.count = 0; return; }
-  receive(ActorMail<int> mail): void { self.send(self.count + mail.value); return; }
+  on_start(): void { self.handle_state(critical-write |s| -> { s.count = 0; }); return; }
+  receive(ActorMail<int> mail): void { self.send(self.handle_state(critical-read |s| -> s.count + mail.value)); return; }
 end", UpgradeStatus::Ok, ""),
     ];
     for (label, source, expected, needle) in cases {
@@ -202,7 +209,7 @@ fn the_profile_stays_closed(build: Build) {
         ),
         (
             "val reassigned",
-            "define actor C as val int a = 0; receive(ActorMail<int> mail): void { self.a = 1; return; } end",
+            "define actor C as val int a = 0; receive(ActorMail<int> mail): void { self.handle_state(critical-write |s| -> { s.a = 1; }); return; } end",
         ),
         (
             "comment",
@@ -210,11 +217,11 @@ fn the_profile_stays_closed(build: Build) {
         ),
         (
             "unknown field",
-            "define actor C as let int a = 0; receive(ActorMail<int> mail): void { self.b = 1; return; } end",
+            "define actor C as let int a = 0; receive(ActorMail<int> mail): void { self.handle_state(critical-write |s| -> { s.b = 1; }); return; } end",
         ),
         (
             "block in expression",
-            "define actor C as let int a = 0; receive(ActorMail<int> mail): void { self.a = { 1 }; return; } end",
+            "define actor C as let int a = 0; receive(ActorMail<int> mail): void { self.handle_state(critical-write |s| -> { s.a = { 1 }; }); return; } end",
         ),
         (
             "colliding field name",
@@ -226,7 +233,7 @@ fn the_profile_stays_closed(build: Build) {
     // An uninitialized field is legal for an upgrade-only candidate (it is
     // carried), but a fresh incarnation must initialize every field.
     let carried_only =
-        build("define actor C as let int a; receive(ActorMail<int> mail): void { self.send(self.a); return; } end")
+        build("define actor C as let int a; receive(ActorMail<int> mail): void { self.send(self.handle_state(critical-read |s| -> s.a)); return; } end")
             .unwrap();
     assert!(
         ScalarActorV1::spawn(carried_only).is_err(),
@@ -253,8 +260,8 @@ define actor Counter as
   let int bonus;
   let int count;
   receive(ActorMail<int> mail): void {
-    self.count = self.count + mail.value;
-    self.send(self.count + self.bonus + self.extra);
+    self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+    self.send(self.handle_state(critical-read |s| -> s.count + s.bonus + s.extra));
     return;
   }
 end";
@@ -365,6 +372,10 @@ in_both_modes!(
     a_chain_of_upgrades_and_a_code_only_downgrade_keep_state,
     a_retired_actor_runs_nothing_and_drops_pending_mail,
     overflow_fails_the_turn_and_stores_nothing,
+    migration_blocks_match_a_model_and_go_back,
+    a_failed_migration_block_changes_nothing,
+    a_block_supplies_what_on_start_would_and_skips_versions,
+    migration_blocks_are_refused_with_the_shared_diagnostics,
 );
 
 fn overflow_fails_the_turn_and_stores_nothing(build: Build) {
@@ -492,7 +503,7 @@ fn the_build_time_upgrade_verdict_equals_the_live_one() {
         let start: String = ["a", "b"]
             .iter()
             .filter(|name| source.contains(&format!("int {name}")))
-            .map(|name| format!("self.{name} = 3; "))
+            .map(|name| format!("self.handle_state(critical-write |s| -> {{ s.{name} = 3; }}); "))
             .collect();
         let on_start = format!("on_start(): void {{ {start}return; }} receive(");
         jit(&source.replace("receive(", &on_start))
@@ -564,5 +575,356 @@ fn a_refused_version_lists_every_reason() {
     ] {
         let why = emit_upgrade_image(V2_BONUS, bad).err().unwrap();
         assert!(why.starts_with("E_UPGRADE_MANIFEST_INVALID: "), "{why}");
+    }
+}
+
+/// Sources shared with the other backends. Comments are outside this profile.
+fn shared(name: &str) -> String {
+    let path = format!(
+        "{}/tests/fixtures/atto-actor-migration/{name}.atto",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    text.lines()
+        .filter(|line| !line.starts_with("//"))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+/// What a shared Counter replies: its total, count and third field in one word.
+fn reply(total: i64, count: i64, third: i64) -> i64 {
+    total * 1000 + count * 10 + third
+}
+
+/// Every pair of messages sent to a fresh v1 actor before it is migrated.
+fn histories() -> Vec<Vec<i64>> {
+    let amounts = [0, 1, -1, 6, 7, -8, 1_000_003, -999_999];
+    let mut all = vec![vec![]];
+    for a in amounts {
+        all.push(vec![a]);
+        all.extend(amounts.map(|b| vec![a, b]));
+    }
+    all
+}
+
+fn started(v1: &Rc<ActorGenerationV1>, history: &[i64]) -> (ScalarActorV1, i64, i64) {
+    let mut actor = ScalarActorV1::spawn(Rc::clone(v1)).unwrap();
+    for amount in history {
+        deliver(&mut actor, *amount);
+    }
+    (actor, history.iter().sum(), history.len() as i64)
+}
+
+/// atto-cbc21 HU02, HU08: rename, compute, drop and carry, then the way back.
+fn migration_blocks_match_a_model_and_go_back(build: Build) {
+    let (v1, v2) = (build(&shared("v1")).unwrap(), build(&shared("v2")).unwrap());
+    for history in histories() {
+        let (mut actor, total, count) = started(&v1, &history);
+        actor.send(1).unwrap(); // already queued when the version changes
+        let average = if count == 0 { 0 } else { total / count };
+        assert!(actor.upgrade(Rc::clone(&v2)).unwrap().migrated);
+        assert!(actor.dispatch_next().unwrap());
+        assert_eq!(
+            actor.take_output(),
+            Some(reply(total + 1, count + 1, average))
+        );
+        assert!(actor.upgrade(Rc::clone(&v1)).unwrap().migrated);
+        assert_eq!(deliver(&mut actor, 2), reply(total + 3, count + 2, 5));
+    }
+}
+
+/// HU07: the block divides by zero when total is 13.
+fn a_failed_migration_block_changes_nothing(build: Build) {
+    let (v1, v3) = (
+        build(&shared("v1")).unwrap(),
+        build(&shared("v3-one-way")).unwrap(),
+    );
+    let mut failed = 0;
+    for history in histories() {
+        let (mut actor, total, count) = started(&v1, &history);
+        match actor.upgrade(Rc::clone(&v3)) {
+            Ok(_) => {
+                assert_ne!(total, 13);
+                assert_eq!(deliver(&mut actor, 1), reply(total + 1, count + 1, 1));
+                let (status, why) = actor.upgrade(Rc::clone(&v1)).unwrap_err();
+                assert_eq!(status, UpgradeStatus::Shape, "no way back: {why}");
+                assert_eq!(deliver(&mut actor, 1), reply(total + 2, count + 2, 1));
+            }
+            Err((status, why)) => {
+                assert_eq!((status, total), (UpgradeStatus::Declined, 13), "{why}");
+                assert_eq!(deliver(&mut actor, 1), reply(total + 1, count + 1, 7));
+                // The total is no longer 13, so the same upgrade now succeeds.
+                actor.upgrade(Rc::clone(&v3)).unwrap();
+                assert_eq!(deliver(&mut actor, 1), reply(total + 2, count + 2, 1));
+                failed += 1;
+            }
+        }
+    }
+    assert_eq!(failed, 2, "6 + 7 and 7 + 6");
+}
+
+fn a_block_supplies_what_on_start_would_and_skips_versions(build: Build) {
+    let [v1, v2, v5] = ["v1", "v2", "v5-on-start"].map(|name| build(&shared(name)).unwrap());
+    for history in histories() {
+        let (mut actor, total, count) = started(&v1, &history);
+        actor.upgrade(Rc::clone(&v5)).unwrap();
+        assert_eq!(deliver(&mut actor, 1), reply(total + 1, count + 1, 7));
+        let (mut actor, total, count) = started(&v1, &history);
+        actor.upgrade(Rc::clone(&v2)).unwrap();
+        actor.upgrade(Rc::clone(&v5)).unwrap();
+        let average = if count == 0 { 0 } else { total / count };
+        assert_eq!(
+            deliver(&mut actor, 1),
+            reply(total + 1, count + 1, -average)
+        );
+    }
+}
+
+fn migration_blocks_are_refused_with_the_shared_diagnostics(build: Build) {
+    let dir = format!(
+        "{}/tests/fixtures/atto-actor-migration/refused",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let mut files = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let expected = text
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("// expect: "))
+            .unwrap();
+        let name = path.file_stem().unwrap().to_str().unwrap();
+        let why = build(&shared(&format!("refused/{name}")))
+            .err()
+            .unwrap_or_else(|| panic!("{name} compiled"));
+        assert!(why.contains(expected), "{name}: {why}");
+        files += 1;
+    }
+    assert_eq!(files, 18);
+}
+
+#[test]
+fn the_build_time_check_follows_migration_blocks() {
+    let manifest = |name: &str| emit_image(&shared(name)).unwrap().manifest;
+    for (older, newer) in [
+        ("v1", "v2"),
+        ("v1", "v3-one-way"),
+        ("v1", "v5-on-start"),
+        ("v2", "v5-on-start"),
+    ] {
+        let image = emit_upgrade_image(&shared(newer), &manifest(older))
+            .unwrap_or_else(|why| panic!("{older} -> {newer}: {why}"));
+        assert_eq!(image.manifest, manifest(newer));
+    }
+    for (older, newer) in [
+        ("v2", "v3-one-way"),
+        ("v3-one-way", "v2"),
+        ("v5-on-start", "v2"),
+    ] {
+        let why = emit_upgrade_image(&shared(newer), &manifest(older))
+            .err()
+            .unwrap();
+        assert!(why.starts_with("E_UPGRADE_MIGRATE_MISSING: "), "{why}");
+        assert!(
+            why.contains("no 'upgrade from' block names exactly the previous fields"),
+            "{why}"
+        );
+    }
+    let why = emit_upgrade_image(&shared("v1"), &manifest("v2"))
+        .err()
+        .unwrap();
+    assert!(why.contains("needs an explicit migrator"), "{why}");
+}
+
+#[test]
+fn damaged_migration_manifests_are_refused() {
+    let image = emit_image(&shared("v2")).unwrap();
+    let library = link(&image);
+    assert!(load(&image.manifest, &library).is_ok());
+    let m = &image.manifest;
+    let without = |line: &str| m.replacen(line, "", 1);
+    for (label, bad) in [
+        ("missing step", without("step\tcarry\t1\n")),
+        (
+            "extra step",
+            m.replacen("end\n", "step\tcarry\t0\nend\n", 1),
+        ),
+        (
+            "unknown source field",
+            m.replacen("step\tcarry\t1", "step\tcarry\t3", 1),
+        ),
+        (
+            "step before a block",
+            m.replacen("migration\tupgrade\tscratch,count,total\n", "", 1),
+        ),
+        (
+            "repeated name",
+            m.replacen("scratch,count,total", "scratch,count,count", 1),
+        ),
+        (
+            "empty name",
+            m.replacen("scratch,count,total", "scratch,,total", 1),
+        ),
+        (
+            "too many names",
+            m.replacen("scratch,count,total", "scratch,count,total,more", 1),
+        ),
+        (
+            "unknown direction",
+            m.replacen("migration\tupgrade", "migration\tsideways", 1),
+        ),
+        ("unknown step", m.replacen("step\tcarry", "step\tguess", 1)),
+        (
+            "handler after a block",
+            m.replacen(
+                "end\n",
+                &format!("handler\tsend\t-\t{}\nend\n", "0".repeat(64)),
+                1,
+            ),
+        ),
+    ] {
+        assert_ne!(&bad, m, "{label}: the case changes nothing");
+        assert!(load(&bad, &library).is_err(), "{label} must be refused");
+    }
+}
+
+/// Every actor, serial ones included, reaches its state through a guard.
+#[test]
+fn state_is_reached_only_through_guards() {
+    let actor = |kind: &str, start: &str, receive: &str| {
+        format!(
+            "define {kind}actor C as let int a = 0; let int b = 0; on_start(): void {{ {start} return; }} \
+             receive(ActorMail<int> mail): void {{ {receive} return; }} end"
+        )
+    };
+    const WRITE: &str =
+        "self.handle_state(critical-write |s| -> { s.a = s.a + mail.value; s.b = s.a * 2; });";
+    const READ: &str = "self.handle_state(critical-read |s| -> s.a * 100 + s.b)";
+    for kind in ["", "serial "] {
+        for (receive, reply) in [
+            (format!("{WRITE} self.send({READ});"), 306),
+            (
+                format!("{WRITE} self.send(1 - {READ} * (2 + mail.value));"),
+                1 - 306 * 5,
+            ),
+        ] {
+            let code = ActorGenerationV1::compile_jit(&actor(kind, "", &receive)).unwrap();
+            assert_eq!(deliver(&mut ScalarActorV1::spawn(code).unwrap(), 3), reply);
+        }
+        for (start, receive, needle) in [
+            ("self.a = 1;", "", "E_SEALED: actor state 'a'"),
+            ("", "self.b = 1;", "E_SEALED: actor state 'b'"),
+            ("", "self.send(self.a);", "E_SEALED: actor state 'a'"),
+            (
+                "",
+                "self.send(1 + self.handle_state(critical-read |s| -> s.a) + self.b);",
+                "E_SEALED: actor state 'b'",
+            ),
+            (
+                "",
+                "self.handle_state(critical-write |s| -> { s.a = self.b; });",
+                "may not use self",
+            ),
+            (
+                "",
+                "self.handle_state(critical-write |s| -> { s.a = self.handle_state(critical-read |t| -> t.b); });",
+                "may not use self",
+            ),
+            (
+                "",
+                "self.handle_state(critical-write |s| -> { s.a = s; });",
+                "may only name a field",
+            ),
+            (
+                "",
+                "self.handle_state(critical-write |s| -> { s.c = 1; });",
+                "unknown field c",
+            ),
+            (
+                "",
+                "self.handle_state(critical-write |s| -> { s.a = 1; }); self.send(s.a);",
+                "",
+            ),
+            (
+                "",
+                "self.handle_state(critical-read |s| -> { s.a = 1; });",
+                "expected `critical-write`",
+            ),
+            (
+                "",
+                "self.send(self.handle_state(critical-write |s| -> s.a));",
+                "expected `critical-read`",
+            ),
+            (
+                "",
+                "self.handle_state(critical - write |s| -> { s.a = 1; });",
+                "expected `critical-write`",
+            ),
+            (
+                "",
+                "self.handle_state(critical |s| -> { s.a = 1; });",
+                "expected `critical-write`",
+            ),
+            (
+                "",
+                "self.send(self.handle_state(critical-read |s| -> ));",
+                "malformed expression",
+            ),
+        ] {
+            let source = actor(kind, start, receive);
+            match ActorGenerationV1::compile_jit(&source) {
+                Err(why) => assert!(why.contains(needle), "{source}: {why}"),
+                Ok(_) => panic!("compiled: {source}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_hook_that_declares_state_effects_declares_every_guard_it_uses() {
+    let actor = |start: &str, receive: &str| {
+        format!(
+            "define serial actor C as let int a = 0; \
+             on_start(): void {start} {{ self.handle_state(critical-write |s| -> {{ s.a = 4; }}); return; }} \
+             receive(ActorMail<int> mail): void {receive} {{ \
+             self.handle_state(critical-write |s| -> {{ s.a = s.a + mail.value; }}); \
+             self.send(self.handle_state(critical-read |s| -> s.a)); return; }} end"
+        )
+    };
+    for (start, receive) in [
+        ("", ""),
+        ("using state.write", ""),
+        (
+            "using state.read, state.write",
+            "using state.write, state.read",
+        ),
+    ] {
+        let code = ActorGenerationV1::compile_jit(&actor(start, receive)).unwrap();
+        assert_eq!(deliver(&mut ScalarActorV1::spawn(code).unwrap(), 3), 7);
+    }
+    for (start, receive, needle) in [
+        (
+            "using state.read",
+            "",
+            "E_STATE_EFFECT: on_start uses critical-write and must declare 'using state.write'",
+        ),
+        (
+            "",
+            "using state.write",
+            "E_STATE_EFFECT: receive uses critical-read and must declare 'using state.read'",
+        ),
+        (
+            "using state.write, state.write",
+            "",
+            "duplicate function effect 'state.write'",
+        ),
+        ("using state.own", "", "unknown function effect 'state.own'"),
+        ("using", "", "expected `state`"),
+    ] {
+        let error = ActorGenerationV1::compile_jit(&actor(start, receive))
+            .err()
+            .unwrap();
+        assert!(error.contains(needle), "{start} / {receive}: {error}");
     }
 }
