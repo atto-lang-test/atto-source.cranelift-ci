@@ -119,6 +119,7 @@ fn matches_count_as_in_the_reference_compiler() {
         "option-match",
         "int-match",
         "returned-match",
+        "returned-blocks",
         "early-return",
     ]
     .into_iter()

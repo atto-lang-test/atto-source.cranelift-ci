@@ -9,10 +9,15 @@ mod backend;
 mod callable_metadata_plan_v1;
 mod closed_metadata_scalar_v1;
 mod counted_static_ready;
+#[cfg(target_has_atomic = "64")]
+#[path = "../shared/counter_v1/mod.rs"]
+mod counter;
 mod coverage_v1;
 pub mod critical_gate;
 mod frontend;
 mod guarded_i32;
+#[cfg(target_has_atomic = "64")]
+mod hosted_counter;
 #[path = "frontend/sequence_native.rs"]
 mod sequence_frontend;
 mod sequence_native;
@@ -692,6 +697,20 @@ fn run() -> Result<(), String> {
             .lock()
             .write_all(&object)
             .map_err(|error| error.to_string());
+    }
+    // Explicit hosted profile. Only a closed counter graph may use its
+    // bounded stdout and worker operations. Other imports still go through
+    // the scalar envelope and package-authorized linker below.
+    #[cfg(target_has_atomic = "64")]
+    if matches!(mode.as_str(), "check" | "run" | "ir")
+        && path.extension().and_then(|x| x.to_str()) == Some("atto")
+        && (source.contains("sharded_counter") || source.contains("counter_math"))
+        && let Some(program) = counter::compile(source)?
+    {
+        if !values.is_empty() {
+            return Err("counter main takes no arguments".into());
+        }
+        return hosted_counter::command(&program, &mode);
     }
     if mode == "emit-growing-array-host-backed-v1" {
         if !values.is_empty() || path.extension().and_then(|x| x.to_str()) != Some("atto") {
