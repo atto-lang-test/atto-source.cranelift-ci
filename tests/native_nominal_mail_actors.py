@@ -23,6 +23,7 @@ EXPECTED = {
     "enum-messages": (0, ("1", "fire 7", "2", "clear", "idle", "hall", "4", "urgent")),
     "failed-turn-send": (0, ["room for 512", "sink got 5", "sink got 6", "sink got 7", "seen 3"]),
     "array-state": (0, ["100021", "300105", "600314", "rows 3"]),
+    "array-state-columns-wait": (0, ["20: 3 1040 21240", "100: 23260 1200 22200", "200: 24300 1400 23400"]),
     "array-state-in-place": (0, ["0 71234", "2 71234", "4 71234", "6 71234", "7 71268", "9 71369"]),
     "array-state-interleaved": (0, ["20: 300 150 20 200", "150: 301 151 21 201 1500",
                                     "300: 301 151 21 201 1500 3000"]),
