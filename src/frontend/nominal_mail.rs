@@ -686,7 +686,7 @@ impl Checker<'_> {
                 body.as_slice(),
             ));
         }
-        self.exclusive_arms(scope, vec![], lowered)
+        self.exclusive_arms(scope, vec![], lowered, None)
     }
     /// `do match result over on Ok(v) -> {...} on Err(e) -> {...} end`.
     pub(super) fn result_match(
@@ -697,9 +697,9 @@ impl Checker<'_> {
     ) -> Result<(Vec<Instruction>, bool), String> {
         let receipt = match target {
             Expr::Name(name)
-                if !scope
-                    .get(name)
-                    .is_some_and(|binding| self.declarations.copy_sum(binding.ty)) =>
+                if !scope.get(name).is_some_and(|binding| {
+                    binding.access == Access::Read || self.declarations.copy_sum(binding.ty)
+                }) =>
             {
                 self.consume(scope, name)?
             }
@@ -712,7 +712,10 @@ impl Checker<'_> {
         let [(first, _, _), (second, _, _)] = arms else {
             return Err(error("result match requires one Ok arm and one Err arm"));
         };
-        if !matches!(receipt.ty, Ty::Result(_)) || receipt.access != Access::Own || first == second
+        let lender = self.match_lender(&receipt);
+        if !matches!(receipt.ty, Ty::Result(_))
+            || (receipt.access != Access::Own && lender.is_none())
+            || first == second
         {
             return Err(error("result match requires an owned Result"));
         }
@@ -721,9 +724,9 @@ impl Checker<'_> {
             &mut scope.clone(),
             format!("$result{}", self.locals),
             receipt.ty,
-            Access::Own,
+            receipt.access,
             BindingFlavor::Read,
-            None,
+            lender,
         )?;
         let mut lowered = Vec::new();
         for (tag, name, body) in arms {
@@ -738,7 +741,12 @@ impl Checker<'_> {
                 body.as_slice(),
             ));
         }
-        self.exclusive_arms(scope, vec![Instruction::Let(local, receipt.value)], lowered)
+        self.exclusive_arms(
+            scope,
+            vec![Instruction::Let(local, receipt.value)],
+            lowered,
+            lender,
+        )
     }
     /// Lowers arms of which exactly one runs, joining ownership after them.
     #[allow(clippy::type_complexity)]
@@ -747,6 +755,7 @@ impl Checker<'_> {
         scope: &mut Scope,
         mut code: Vec<Instruction>,
         arms: Vec<(Value, Vec<(Ty, &str, Value)>, &[Stmt])>,
+        lender: Option<usize>,
     ) -> Result<(Vec<Instruction>, bool), String> {
         self.uses_text = true;
         let mut chain = vec![Instruction::Panic(Value::Text("invalid match tag".into()))];
@@ -770,7 +779,7 @@ impl Checker<'_> {
                         Access::Copy
                     },
                     BindingFlavor::Read,
-                    None,
+                    lender.filter(|_| ty.owner()),
                 )?;
                 selected.push(Instruction::Let(index, value));
             }

@@ -2881,14 +2881,14 @@ impl Declarations {
             _ => Err(error("sum payload type does not match variant")),
         }
     }
-    /// An `Option` or `Result` holding only plain values. Its record never
+    /// An `Option` or `Result` holding only plain values, at any depth. Its record never
     /// changes after construction, so any number of names may share it.
     fn copy_sum(&self, ty: Ty) -> bool {
         let copy = |ty: Ty| {
             matches!(
                 ty,
                 Ty::Int | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_)
-            )
+            ) || self.copy_sum(ty)
         };
         match ty {
             Ty::Option(index) => copy(self.option_types.borrow()[index]),
