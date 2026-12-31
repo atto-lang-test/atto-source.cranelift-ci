@@ -36,6 +36,8 @@ mod actor_v2;
 use crate::nominal_frontend::ActorValueLayout;
 #[path = "nominal_mail_native.rs"]
 mod mail;
+#[path = "nominal_mail_schema_native.rs"]
+mod mail_schema;
 use actor_v2::{AccessIds, ChannelProbeImports, LayoutData, PipeImports, V2Imports};
 use mail::MailImports;
 
@@ -169,6 +171,8 @@ struct Imports<T> {
     new_mutable: T,
     check: T,
     check_shape: T,
+    /// The schema of a live record, for a call with several implementations.
+    schema: Option<T>,
     get: T,
     set: T,
     text: Option<TextImports<T>>,
@@ -199,6 +203,7 @@ impl Imports<FuncId> {
             uses_pop,
             uses_codepoints,
             uses_split,
+            uses_dispatch,
             uses_array_set,
             uses_cli,
             ..
@@ -368,6 +373,9 @@ impl Imports<FuncId> {
             new_mutable: import("ores_record_new_mutable", 4, I64)?,
             check: import("ores_record_check", 2, I64)?,
             check_shape: import("ores_record_check_shape", 3, I64)?,
+            schema: uses_dispatch
+                .then(|| import("ores_record_schema", 1, I64))
+                .transpose()?,
             get: import("ores_record_get", 3, I64)?,
             set: import("ores_record_set", 4, I64)?,
             text,
@@ -421,6 +429,7 @@ impl Imports<FuncId> {
             new_mutable: reference(self.new_mutable),
             check: reference(self.check),
             check_shape: reference(self.check_shape),
+            schema: self.schema.map(&mut reference),
             get: reference(self.get),
             set: reference(self.set),
             process: self.process.as_ref().map(|process| ProcessImports {
@@ -575,6 +584,17 @@ fn v2_refs(
     let access = graph.array_access.map(|ids| ids.references(module, ctx));
     (prepare, layouts, access)
 }
+/// What a function does with `Instruction::Cover`.
+#[derive(Clone, Copy)]
+enum Counters<'a, T> {
+    /// Fails, so that no lane can drop a counter silently.
+    Refused,
+    /// Emits nothing: used to prove that counters are the only difference.
+    Skipped,
+    /// The counter block, and the counter of each site.
+    At(T, &'a [u32]),
+}
+
 struct Lower<'a, 'b> {
     builder: &'a mut FunctionBuilder<'b>,
     imports: Imports<FuncRef>,
@@ -589,6 +609,7 @@ struct Lower<'a, 'b> {
     locals: LocalStorage,
     array_context: Option<Value>,
     actor_heap: Option<[Value; 3]>,
+    counters: Counters<'a, cranelift_codegen::ir::GlobalValue>,
     depth: Value,
     breaks: Vec<Block>,
     continues: Vec<Block>,
@@ -1178,37 +1199,14 @@ impl Lower<'_, '_> {
                 let field = constant(self.builder, 1);
                 call(self.builder, self.imports.get, &[sum, schema, field])
             }
-            Guest::InterfaceCast(interface, class, object) => {
-                let object = self.expression(object)?;
-                let class = constant(self.builder, *class as i64);
-                self.allocate_record((1 << 22) + *interface as i64, 0, &[class, object])?
-            }
-            Guest::InterfaceCall(interface, targets, receiver, arguments) => {
-                let receiver = self.expression(receiver)?;
+            // The object's own schema names its class; no wrapper is needed.
+            Guest::InterfaceCast(object) => self.expression(object)?,
+            Guest::InterfaceCall(targets, receiver, arguments) => {
+                let object = self.expression(receiver)?;
                 let mut args = Vec::new();
                 for argument in arguments {
                     args.push(self.expression(argument)?);
                 }
-                let schema = constant(self.builder, (1 << 22) + *interface as i64);
-                let fields = constant(self.builder, 2);
-                let status = call(
-                    self.builder,
-                    self.imports.check_shape,
-                    &[receiver, schema, fields],
-                );
-                zero_guard(self.builder, status, self.fail);
-                let class_index = constant(self.builder, 0);
-                let object_index = constant(self.builder, 1);
-                let class_id = call(
-                    self.builder,
-                    self.imports.get,
-                    &[receiver, schema, class_index],
-                );
-                let object = call(
-                    self.builder,
-                    self.imports.get,
-                    &[receiver, schema, object_index],
-                );
                 if targets.is_empty() {
                     // No concrete class in this closed graph can produce an
                     // interface owner. Any attempted call fails closed.
@@ -1218,19 +1216,27 @@ impl Lower<'_, '_> {
                 } else {
                     let join = self.builder.create_block();
                     self.builder.append_block_param(join, I64);
+                    // A failed `check` ends the program, so it cannot be used to try
+                    // one class after another.
+                    let found = if let [(class, _)] = targets.as_slice() {
+                        let schema = constant(self.builder, *class as i64 + 1);
+                        let status = call(self.builder, self.imports.check, &[object, schema]);
+                        zero_guard(self.builder, status, self.fail);
+                        schema
+                    } else {
+                        let schema = self.imports.schema.ok_or("E_NOMINAL_DISPATCH_ABI")?;
+                        call(self.builder, schema, &[object])
+                    };
                     for (class, function) in targets {
                         let selected =
                             self.builder
                                 .ins()
-                                .icmp_imm_s(IntCC::Equal, class_id, *class as i64);
+                                .icmp_imm_s(IntCC::Equal, found, *class as i64 + 1);
                         let target = self.builder.create_block();
                         let next = self.builder.create_block();
                         self.builder.ins().brif(selected, target, &[], next, &[]);
                         self.builder.switch_to_block(target);
                         self.builder.seal_block(target);
-                        let schema = constant(self.builder, *class as i64 + 1);
-                        let status = call(self.builder, self.imports.check, &[object, schema]);
-                        zero_guard(self.builder, status, self.fail);
                         let depth = self.builder.ins().iadd_imm_s(self.depth, 1);
                         let mut actuals = vec![depth];
                         actuals.extend(self.array_context);
@@ -1668,6 +1674,15 @@ impl Lower<'_, '_> {
     fn statements(&mut self, code: &[Instruction]) -> Result<bool, String> {
         for (position, instr) in code.iter().enumerate() {
             match instr {
+                Instruction::Cover(site) => match self.counters {
+                    Counters::Refused => return Err("E_COVERAGE_UNSUPPORTED".into()),
+                    Counters::Skipped => {}
+                    Counters::At(block, order) => {
+                        let base = self.builder.ins().symbol_value(I64, block);
+                        let counter = order[*site as usize];
+                        crate::linked_native::count_hit(self.builder, base, counter);
+                    }
+                },
                 Instruction::Let(index, expr) | Instruction::Set(index, expr) => {
                     let value = self.expression(expr)?;
                     self.store_local(*index, value)?;
@@ -1941,7 +1956,7 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
         | Guest::SumUnwrap(_, _, value)
         | Guest::Print(_, _, _, value)
         | Guest::ToText(_, value)
-        | Guest::InterfaceCast(_, _, value)
+        | Guest::InterfaceCast(value)
         | Guest::Await(_, value)
         | Guest::ArrayPop(_, value) => collect_expr(value, texts, calls),
         Guest::Binary(_, left, right)
@@ -2030,7 +2045,7 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
                 collect_expr(arg, texts, calls);
             }
         }
-        Guest::InterfaceCall(_, targets, receiver, args) => {
+        Guest::InterfaceCall(targets, receiver, args) => {
             calls.extend(targets.iter().map(|(_, function)| *function));
             collect_expr(receiver, texts, calls);
             for arg in args {
@@ -2071,7 +2086,7 @@ fn collect_code(code: &[Instruction], texts: &mut BTreeMap<String, ()>, calls: &
                 collect_code(no, texts, calls);
             }
             Instruction::Loop(body, _) => collect_code(body, texts, calls),
-            Instruction::Break | Instruction::Continue => {}
+            Instruction::Break | Instruction::Continue | Instruction::Cover(_) => {}
             Instruction::Try(body, _failure_slot, catch) => {
                 collect_code(body, texts, calls);
                 collect_code(catch, texts, calls);
@@ -2122,6 +2137,7 @@ fn emit_function(
     index: usize,
     function: &Function,
     texts: &BTreeMap<String, cranelift_module::DataId>,
+    counters: Counters<'_, cranelift_module::DataId>,
 ) -> Result<(), String> {
     let function_id = graph.ids[index].ok_or("E_NOMINAL_MISSING_FUNCTION")?;
     let mut ctx = module.make_context();
@@ -2148,6 +2164,13 @@ fn emit_function(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = match counters {
+        Counters::Refused => Counters::Refused,
+        Counters::Skipped => Counters::Skipped,
+        Counters::At(data, order) => {
+            Counters::At(module.declare_data_in_func(data, &mut ctx.func), order)
+        }
+    };
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
     let entry = builder.create_block();
@@ -2189,6 +2212,7 @@ fn emit_function(
         locals: LocalStorage::Ssa(locals),
         array_context,
         actor_heap: None,
+        counters,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -2443,6 +2467,28 @@ fn object_module() -> Result<ObjectModule, String> {
 }
 
 pub(crate) fn emit(program: &Program) -> Result<Vec<u8>, String> {
+    emit_with(program, |_| Ok(Counters::Refused))
+}
+
+/// The object of a program from `parse_covered`. Site `i` is counter `order[i]`.
+#[allow(dead_code)] // used by the CLI, not the library build
+pub(crate) fn emit_covered(program: &Program, order: &[u32]) -> Result<Vec<u8>, String> {
+    emit_with(program, |module| {
+        let block = crate::linked_native::counter_block(module, order.len())?;
+        Ok(Counters::At(block, order))
+    })
+}
+
+/// The same object without its counters: exactly the bytes of the plain program.
+#[allow(dead_code)] // used by the CLI, not the library build
+pub(crate) fn emit_uncounted(program: &Program) -> Result<Vec<u8>, String> {
+    emit_with(program, |_| Ok(Counters::Skipped))
+}
+
+fn emit_with<'a>(
+    program: &Program,
+    counters: impl FnOnce(&mut ObjectModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
+) -> Result<Vec<u8>, String> {
     let mut module = object_module()?;
     if module.target_config().pointer_type() != I64 {
         return Err("E_NOMINAL_TARGET: 64-bit hosted target required".into());
@@ -2481,6 +2527,10 @@ pub(crate) fn emit(program: &Program) -> Result<Vec<u8>, String> {
                     .serve_callbacks
                     .iter()
                     .any(|index| reachable[*index])));
+    let counters = counters(&mut module)?;
+    if hosted && !matches!(counters, Counters::Refused) {
+        return Err("E_COVERAGE_UNSUPPORTED: hosted programs".into());
+    }
     if hosted && !program.uses_cli && program.actors.is_empty() {
         return Err("E_HTTP_SOURCE_GRAPH: native HTTP actor descriptors required".into());
     }
@@ -2677,8 +2727,16 @@ pub(crate) fn emit(program: &Program) -> Result<Vec<u8>, String> {
     };
     for (index, function) in program.functions.iter().enumerate() {
         if ids[index].is_some() {
-            emit_function(&mut module, &imports, &graph, index, function, &texts)
-                .map_err(|error| format!("{error} in native callable {index}"))?;
+            emit_function(
+                &mut module,
+                &imports,
+                &graph,
+                index,
+                function,
+                &texts,
+                counters,
+            )
+            .map_err(|error| format!("{error} in native callable {index}"))?;
         }
     }
     if hosted {
