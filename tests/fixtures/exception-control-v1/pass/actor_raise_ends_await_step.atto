@@ -24,7 +24,7 @@ pub susp fnc main(): int {
   for (let int kind = 1; kind < 4; kind = kind + 1) {
     val b = await spawn Bank();
     b.send(kind); b.send(10 + kind);
-    await sleep(100ms);
+    await process.sleep_async(100);
   }
   return 0;
 }
