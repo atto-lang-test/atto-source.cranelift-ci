@@ -1236,8 +1236,8 @@ impl Parser {
         self.need(end)?;
         Ok(body)
     }
-    /// A conditional statement after its first word: `if c { ... }`, `if c do ... fi` or
-    /// `do if c then ... fi`. `marker` is the word that opens the arms, once known.
+    /// A conditional statement after its first word: `if c { ... }`, `if c do ... fi`,
+    /// `if c then ... fi` or `do if c then ... fi`. `marker` is the word that opens the arms, once known.
     fn branch(
         &mut self,
         negated: bool,
@@ -1254,6 +1254,8 @@ impl Parser {
                 "then"
             }
             _ if self.block_do()? => "do",
+            // The older `if c then ... fi` stays valid as a statement.
+            _ if self.eat("then") => "then",
             Some(word) => return Err(self.need(word).unwrap_err()),
             None => {
                 self.need("{")?;
