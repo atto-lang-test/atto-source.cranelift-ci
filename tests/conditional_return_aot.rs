@@ -54,7 +54,7 @@ fn conditional_aot_terminal_value_fault_and_atomic_output() {
             } else if i == terminal {
                 "^? 42; "
             } else {
-                "^? 1/0; "
+                "^? Integer.div_trunc(1, 0); "
             });
         }
         body.push_str("return 7;");

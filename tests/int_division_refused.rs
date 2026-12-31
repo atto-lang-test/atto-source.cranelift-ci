@@ -45,6 +45,8 @@ fn every_front_end_refuses_int_by_int() {
         // linked functions, also in code that never runs
         "pub fnc half(int a): int { return a / 2; } pub fnc main(): int { return half(84); }",
         "pub fnc main(): int { if false then return 1 / 2; fi return 42; }",
+        // inside an Option, which another front end reads
+        "pub fnc main(int n) -> int { val Option<int> x = n eq 0 ? None : Some(42 / n); return trap! x.unwrap() |> match<int> over on Ok(v): int -> v, on Err(): int -> 7, end; }",
         // units are declared, but these two values have none
         "define dimension Length; define unit Meter: Length; fnc main():int{return 7 / 2;}",
     ] {

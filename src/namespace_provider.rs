@@ -141,11 +141,15 @@ fn compile_selected(
         .strip_prefix(": int { return ")
         .and_then(|s| s.strip_suffix("; }\n"))
         .ok_or_else(|| deny("closed expression body required"))?;
+    // The one call an integer expression needs. A comma is only its separator;
+    // `closed` below still decides what the parsed expression may contain.
+    let plain = expr.replace("Integer.div_trunc(", "(");
+    let calls = plain.len() != expr.len();
     if expr.is_empty()
         || expr.len() > 1024
-        || !expr
+        || !plain
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_+*/() -".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"_+*/() -".contains(&b) || (calls && b == b','))
         || expr.contains("//")
         || expr.contains("/*")
         || expr.contains("*/")
@@ -420,16 +424,21 @@ int main(void) {{
             "x/*y*/",
             "x*/y",
             "Integer.div_trunc(x, y); return 0",
-            "x/z",
-            "x/",
+            "x/y",
+            "Integer.div_trunc(x, z)",
+            "Integer.div_trunc(x, )",
+            "Integer.div_trunc(x, y), 1",
+            "Integer.rem(x, y)",
+            "Integer.div_trunc(Integer.rem(x, y), y)",
         ] {
-            let invalid = source.replace("x/y", expression);
+            let invalid = source.replace("Integer.div_trunc(x, y)", expression);
+            assert_ne!(invalid, source, "{expression}");
             assert!(
                 compile_qualified(&invalid, "pkg", "1.0.0", "billing", "value", 2).is_err(),
                 "{expression}"
             );
         }
-        println!("QUALIFIED_DIVISION_ADMISSION_PASS negatives=6");
+        println!("QUALIFIED_DIVISION_ADMISSION_PASS negatives=10");
     }
     #[test]
     fn exact_admission_and_native_object() {

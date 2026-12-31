@@ -177,7 +177,12 @@ fn native_object_boundary_matrix_matches_independent_checked_i64_oracle() {
     let mut counts = [0usize; 3];
     for op in ["+", "-", "*", "/"] {
         // Runtime arguments prevent constant-folding the boundary cases.
-        let source = format!("pub fnc main(int a, int b): int {{ return a {op} b; }}\n");
+        let value = if op == "/" {
+            "Integer.div_trunc(a, b)".to_owned()
+        } else {
+            format!("a {op} b")
+        };
+        let source = format!("pub fnc main(int a, int b): int {{ return {value}; }}\n");
         fs::write(&src, &source).unwrap();
         let artifact = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
             .arg("emit-object")

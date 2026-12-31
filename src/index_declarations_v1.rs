@@ -339,11 +339,7 @@ mod tests {
             ("subtract/2#param0", "relay/2#y@0", "PASSED_AS"),
             ("subtract/2#param1", "relay/2#x@0", "PASSED_DERIVED"),
             ("subtract/2#param1", "relay/2#y@0", "PASSED_DERIVED"),
-            (
-                "Integer.div_trunc(relay, 2)#return",
-                "Integer.div_trunc(subtract, 2)#return",
-                "RETURNED_FROM",
-            ),
+            ("relay/2#return", "subtract/2#return", "RETURNED_FROM"),
         ] {
             let edge = format!(r#""dst":"{dst}","src":"{src}","rel":"{rel}""#);
             assert_eq!(rows.iter().filter(|r| r.contains(&edge)).count(), 1);

@@ -6295,9 +6295,13 @@ pub fn parse(text: &str) -> Result<Program, String> {
             || (text.contains("trap")
                 && text.contains("Option")
                 && (text.contains("is_ok") || text.contains("is_err"))))
-        && let Ok(program) = closed_option::parse(text)
     {
-        return Ok(program);
+        match closed_option::parse(text) {
+            Ok(program) => return Ok(program),
+            // Say why, instead of blaming the Option that surrounds it.
+            Err(reason) if reason == INT_DIVISION => return Err(reason),
+            Err(_) => {}
+        }
     }
     // Preserve authoritative declaration/effect/export diagnostics. Refine
     // only generic grammar denials (or the specific unsupported Struct case).

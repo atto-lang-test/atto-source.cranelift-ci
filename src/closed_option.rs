@@ -474,7 +474,13 @@ mod status_projection_tests {
 
     #[test]
     fn initializer_and_selected_arm_faults_remain_terminal() {
-        let conditional = source("n eq 0 ? None : Some(42 / n)", "trap!", "is_ok", "42", "7");
+        let conditional = source(
+            "n eq 0 ? None : Some(Integer.div_trunc(42, n))",
+            "trap!",
+            "is_ok",
+            "42",
+            "7",
+        );
         let compiled =
             crate::backend::compile(&crate::frontend::parse(&conditional).unwrap()).unwrap();
         assert_eq!(compiled.run(&[0]), Ok(7));
