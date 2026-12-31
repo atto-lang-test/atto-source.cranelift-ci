@@ -10,7 +10,7 @@ use std::{
 /// A record store that aborts on a wrong handle, type, shape or field, a small
 /// array store, and the text calls that a program without text still opens and
 /// closes.
-const HOST: &str = r#"
+pub const HOST: &str = r#"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -123,12 +123,24 @@ int32_t ores_string_split_literal(void *region, int64_t handle, int64_t text, in
         ores_string_literal(texts[text - 1].data + from, texts[text - 1].size - from));
 }
 int32_t oreslang_nominal_entry_v1(int64_t *);
+#ifdef COVERAGE_SITES
+/* Exits normally after a checked failure, to show the counts before it. */
+extern int64_t atto_cov_counters_v1[COVERAGE_SITES];
+int main(void) {
+    int64_t value = -77;
+    if (oreslang_nominal_entry_v1(&value) != 0) puts("checked failure");
+    else printf("%lld\n", (long long)value);
+    for (int i = 0; i < COVERAGE_SITES; ++i) printf("%lld\n", (long long)atto_cov_counters_v1[i]);
+    return 0;
+}
+#else
 int main(void) {
     int64_t value = -77;
     if (oreslang_nominal_entry_v1(&value) != 0) return 9;
     printf("%lld\n", (long long)value);
     return 0;
 }
+#endif
 "#;
 
 fn scratch() -> std::path::PathBuf {
@@ -192,6 +204,15 @@ pub fn output(source: &str) -> String {
 fn print(source: &str, others: &[(&str, &str)]) -> Option<String> {
     let object =
         compile_package(source, others).unwrap_or_else(|error| panic!("{source}\n{error}"));
+    print_object(object)
+}
+
+/// `None` is a checked guest failure.
+pub fn run_object(object: Vec<u8>) -> Option<i64> {
+    Some(print_object(object)?.trim().parse().unwrap())
+}
+
+fn print_object(object: Vec<u8>) -> Option<String> {
     let directory = scratch();
     let file = |name: &str| directory.join(name);
     fs::write(file("host.c"), HOST).unwrap();
@@ -212,6 +233,6 @@ fn print(source: &str, others: &[(&str, &str)]) -> Option<String> {
     if out.status.code() == Some(9) {
         return None;
     }
-    assert!(out.status.success(), "{source}\n{out:?}");
+    assert!(out.status.success(), "{out:?}");
     Some(String::from_utf8(out.stdout).unwrap())
 }

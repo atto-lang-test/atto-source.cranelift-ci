@@ -29,5 +29,26 @@ positions, so every site is at line 0, column 0, which means "unknown".
 Imports, `try`, `match`, conditional returns, tuples, structs, text and actors
 fail with `E_COVERAGE_UNSUPPORTED`, and nothing is written.
 
+## Nominal programs
+
+`orescranelift emit-coverage-nominal-object-v1 SOURCE.atto UNIT MAP.json > OBJECT`
+does the same for `emit-hosted-nominal-object-v1`: one file with classes, enums,
+`Option`, `Result`, arrays, text, loops, `guard` and `match`. The entry point is
+`int32_t oreslang_nominal_entry_v1(int64_t *)`, and the counters, their limit and
+the map are as above. The map target ends in `-nominal-object`.
+
+- Methods are `<Class>.<name>/<arity>`; the arity leaves out `self`.
+- Sites have the line and column that atto-source.rs reports.
+- The arms of a returned `match` are statements. Other `match` arms have no site
+  of their own; the statements in them do.
+- Each build also compiles the program without its counters and requires the
+  bytes of the ordinary object.
+
+These fail with `E_COVERAGE_UNSUPPORTED`: imports, modules and namespaces;
+actors, tasks, channels and hosted programs; `try`, `throw`, `raise`, `panic`,
+`trap`, `defer` and `recover` (`throw!` is counted); `match` inside a larger
+expression; generic declarations; and `mtd` methods outside a class. The last two
+have no agreed site key yet.
+
 `orescranelift --instrument-capabilities` prints the capability manifest.
 Coverage is level L1: the backend has no error or cleanup hooks, which L2 needs.
