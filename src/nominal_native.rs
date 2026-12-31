@@ -45,7 +45,8 @@ const I64: cranelift_codegen::ir::Type = types::I64;
 const I32: cranelift_codegen::ir::Type = types::I32;
 // Each shared ABI region admits 64 live array owners. The invocation
 // owns a bounded table of regions and nonrecycled logical array indices.
-const ARRAYS_PER_REGION: i64 = 64;
+const ARRAYS_PER_REGION: i64 = 1 << ARRAY_REGION_BITS;
+const ARRAY_REGION_BITS: i64 = 6;
 const ROOT_REGION_LIMIT: i64 = 64;
 const MAX_NATIVE_CALL_DEPTH: i64 = 512;
 const ROOT_ARRAY_LIMIT: i64 = ARRAYS_PER_REGION * ROOT_REGION_LIMIT;
@@ -588,12 +589,6 @@ fn v2_refs(
     let access = graph.array_access.map(|ids| ids.references(module, ctx));
     (prepare, layouts, access)
 }
-/// The array slots in use at one point of the program.
-#[derive(Clone, Copy)]
-struct ArrayMark {
-    arrays: Value,
-    regions: Value,
-}
 /// How one function gives back the array slots it used.
 #[derive(Clone, Copy)]
 struct ArrayFrame<'a> {
@@ -748,18 +743,23 @@ impl Lower<'_, '_> {
                 .icmp_imm_s(IntCC::UnsignedLessThan, count, ROOT_ARRAY_LIMIT);
         guard(self.builder, admitted, self.fail);
         let region_slot = region_address(self.builder, context, count);
-        let in_region = self.builder.ins().band_imm_s(count, ARRAYS_PER_REGION - 1);
-        let ready = self.builder.create_block();
-        let create = self.builder.create_block();
-        self.builder.ins().brif(in_region, ready, &[], create, &[]);
-        self.builder.switch_to_block(create);
-        self.builder.seal_block(create);
-        let status = call(self.builder, arrays.begin, &[region_slot]);
-        zero_guard(self.builder, status, self.fail);
+        // Regions stay open when their arrays are freed, so this one may be open.
+        let region_index = self.builder.ins().ushr_imm_s(count, ARRAY_REGION_BITS);
         let opened = self
             .builder
             .ins()
             .load(I64, MemFlagsData::new(), context, REGION_COUNT);
+        let is_open = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, region_index, opened);
+        let ready = self.builder.create_block();
+        let create = self.builder.create_block();
+        self.builder.ins().brif(is_open, ready, &[], create, &[]);
+        self.builder.switch_to_block(create);
+        self.builder.seal_block(create);
+        let status = call(self.builder, arrays.begin, &[region_slot]);
+        zero_guard(self.builder, status, self.fail);
         let opened = self.builder.ins().iadd_imm_s(opened, 1);
         self.builder
             .ins()
@@ -1682,7 +1682,7 @@ impl Lower<'_, '_> {
         condition: &Guest,
         step: &[Instruction],
         body: &[Instruction],
-    ) -> Option<ArrayMark> {
+    ) -> Option<Value> {
         let frame = self.array_frame?;
         let context = self.array_context?;
         frame
@@ -1690,7 +1690,7 @@ impl Lower<'_, '_> {
             .round_frees(frame.program, frame.function, condition, step, body)
             .then(|| array_mark(self.builder, context))
     }
-    fn end_round(&mut self, mark: Option<ArrayMark>) -> Result<(), String> {
+    fn end_round(&mut self, mark: Option<Value>) -> Result<(), String> {
         if let Some(mark) = mark {
             let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
             let arrays = self.imports.arrays.as_ref().ok_or("E_NOMINAL_ARRAY_ABI")?;
@@ -2300,16 +2300,16 @@ fn emit_function(
         .map_err(|e| e.to_string())
 }
 
-fn retire_arrays_to(
+/// Drops every array made since the mark. Its regions stay open for the next.
+fn drop_arrays_to(
     builder: &mut FunctionBuilder<'_>,
     arrays: &ArrayImports<FuncRef>,
     context: Value,
     array_mark: Value,
-    region_mark: Value,
 ) {
     let header = builder.create_block();
     let drop_block = builder.create_block();
-    let regions = builder.create_block();
+    let dropped = builder.create_block();
     builder.ins().jump(header, &[]);
     builder.switch_to_block(header);
     let count = builder
@@ -2318,7 +2318,7 @@ fn retire_arrays_to(
     let pending = builder
         .ins()
         .icmp(IntCC::UnsignedGreaterThan, count, array_mark);
-    builder.ins().brif(pending, drop_block, &[], regions, &[]);
+    builder.ins().brif(pending, drop_block, &[], dropped, &[]);
     builder.switch_to_block(drop_block);
     builder.seal_block(drop_block);
     let next = builder.ins().iadd_imm_s(count, -1);
@@ -2340,10 +2340,23 @@ fn retire_arrays_to(
         .store(MemFlagsData::new(), next, context, ARRAY_COUNT);
     builder.ins().jump(header, &[]);
     builder.seal_block(header);
+    builder.switch_to_block(dropped);
+    builder.seal_block(dropped);
+}
+fn retire_arrays_to(
+    builder: &mut FunctionBuilder<'_>,
+    arrays: &ArrayImports<FuncRef>,
+    context: Value,
+    array_mark: Value,
+    region_mark: Value,
+) {
+    drop_arrays_to(builder, arrays, context, array_mark);
     // Free every opened native region, including an empty last region
     // whose subsequent array allocation failed.
+    let regions = builder.create_block();
     let close = builder.create_block();
     let end = builder.create_block();
+    builder.ins().jump(regions, &[]);
     builder.switch_to_block(regions);
     let opened = builder
         .ins()
@@ -2367,16 +2380,11 @@ fn retire_arrays_to(
     builder.seal_block(end);
 }
 
-fn array_mark(builder: &mut FunctionBuilder<'_>, context: Value) -> ArrayMark {
-    let load = |builder: &mut FunctionBuilder<'_>, offset| {
-        builder
-            .ins()
-            .load(I64, MemFlagsData::new(), context, offset)
-    };
-    ArrayMark {
-        arrays: load(builder, ARRAY_COUNT),
-        regions: load(builder, REGION_COUNT),
-    }
+/// The number of array slots in use.
+fn array_mark(builder: &mut FunctionBuilder<'_>, context: Value) -> Value {
+    builder
+        .ins()
+        .load(I64, MemFlagsData::new(), context, ARRAY_COUNT)
 }
 /// Frees every array made since the mark. The caller has shown that none can be
 /// reached any more. The next arrays get a new generation, so a handle that
@@ -2385,7 +2393,7 @@ fn release_arrays_to(
     builder: &mut FunctionBuilder<'_>,
     arrays: &ArrayImports<FuncRef>,
     context: Value,
-    mark: ArrayMark,
+    mark: Value,
 ) {
     let release = builder.create_block();
     let done = builder.create_block();
@@ -2395,9 +2403,7 @@ fn release_arrays_to(
     let generation = builder
         .ins()
         .load(I64, MemFlagsData::new(), context, ARRAY_GENERATION);
-    let grown = builder
-        .ins()
-        .icmp(IntCC::UnsignedGreaterThan, count, mark.arrays);
+    let grown = builder.ins().icmp(IntCC::UnsignedGreaterThan, count, mark);
     // Without a generation left to hand out, the arrays stay until the end.
     let renewable =
         builder
@@ -2407,7 +2413,7 @@ fn release_arrays_to(
     builder.ins().brif(release_now, release, &[], done, &[]);
     builder.switch_to_block(release);
     builder.seal_block(release);
-    retire_arrays_to(builder, arrays, context, mark.arrays, mark.regions);
+    drop_arrays_to(builder, arrays, context, mark);
     let next = builder.ins().iadd_imm_s(generation, 1);
     builder
         .ins()
