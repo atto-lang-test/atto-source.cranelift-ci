@@ -97,7 +97,7 @@ fn scalar(p: &mut Parser<'_>, min: u8, depth: usize) -> Result<Expr, String> {
             b'+' => Expr::Add(a, b),
             b'-' => Expr::Sub(a, b),
             b'*' => Expr::Mul(a, b),
-            b'/' => Expr::Div(a, b),
+            b'/' => return Err(crate::frontend::INT_DIVISION.into()),
             _ => unreachable!(),
         })?;
     }
