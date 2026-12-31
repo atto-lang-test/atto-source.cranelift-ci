@@ -172,6 +172,38 @@ fn erase_swap_moves_the_last_row() {
 }
 
 #[test]
+fn generic_classes_and_structs() {
+    check(
+        "define inverted class Pair<T, U> as
+           pub let T first;
+           pub let U second;
+           pub constructor(T first, U second) { self.first = first; self.second = second; }
+           pub replace(mut self)(T first): void { self.first = first; return; }
+           pub unused(T a, T b): T { return a + b; }
+         end
+         impl Pair<T, U> as pub mtd get(): T { return self.first; } end
+         pub fnc main(): int {
+           const mut ints = new InvertedArray<Pair<int, bool>>();
+           const mut flags = new InvertedArray<Pair<bool, int>>();
+           for (let int i = 0; i < 4; i++) {
+             ints.push(new Pair<int, bool>(i, i > 1));
+             flags.push(new Pair<bool, int>(i == 3, i * 10));
+           }
+           for (borrow! mut p of ints) { if (p.second) { const int next = p.first + 100; p.replace(next); } }
+           let int sum = 0;
+           for (const p of ints) { sum = sum + p.first; }
+           for (const p of flags) { if (p.first) { sum = sum + p.second * 1000; } }
+           return sum + ints[1].get() * 100000;
+         }",
+        130_206,
+    );
+    rejects(
+        "define struct Cell<T> as let value: T; end pub fnc main(): int { return 0; }",
+        "E_GENERIC",
+    );
+}
+
+#[test]
 fn a_missing_row_fails() {
     for main in [
         "return ps[1].x;",
