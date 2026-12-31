@@ -51,7 +51,7 @@ const MAX_LOCALS: usize = 64;
 // Git blob bba9e091c0ad1c9b75e0c61e9dd173fcc18a236a.
 // This only rejects reserved names in the narrow scalar parameter grammar.
 // It does not claim parity of native lexer tokens, parser, or guest runtime.
-const JAVA_V1_RESERVED_PARAMETER_NAMES: [&str; 93] = [
+const JAVA_V1_RESERVED_PARAMETER_NAMES: [&str; 92] = [
     "abstract",
     "actor",
     "arr",
@@ -125,7 +125,6 @@ const JAVA_V1_RESERVED_PARAMETER_NAMES: [&str; 93] = [
     "shared",
     "spawn",
     "static",
-    "stop",
     "struct",
     "super",
     "suspends",
@@ -962,10 +961,13 @@ impl<'a> Parser<'a> {
             if matches!(
                 self.current,
                 Token::Word("proxy")
-                    | Token::Word("stop")
                     | Token::Word("ActorRef")
                     | Token::Word("ActorId" | "Supervisor" | "SupervisorId" | "SupervisorRef")
             ) || (!self.protocol_client && self.current == Token::Word("spawn"))
+                // Only the bang spelling is the stop operation. Bare `stop` is a name.
+                || (self.current == Token::Word("stop")
+                    && b.get(self.pos) == Some(&b'!')
+                    && !comparison)
             {
                 return Err(
                     "actor and supervisor capabilities are unsupported in Cranelift stage-0".into(),
@@ -3658,7 +3660,6 @@ impl<'a> Parser<'a> {
                             | "recover"
                             | "defer"
                             | "spawn"
-                            | "stop"
                             | "select"
                             | "match"
                             | "switch"
@@ -6816,7 +6817,7 @@ end"#;
 
     #[test]
     fn pinned_java_v1_reserved_parameter_identifiers_fail_closed() {
-        assert_eq!(JAVA_V1_RESERVED_PARAMETER_NAMES.len(), 93);
+        assert_eq!(JAVA_V1_RESERVED_PARAMETER_NAMES.len(), 92);
         assert!(
             JAVA_V1_RESERVED_PARAMETER_NAMES
                 .windows(2)
@@ -7198,9 +7199,9 @@ end"#;
     #[test]
     fn actor_control_ownership_keywords_are_not_scalar_parameters() {
         for keyword in [
-            "rt", "panic", "raise", "throw", "recover", "defer", "spawn", "stop", "select",
-            "match", "switch", "suspend", "share", "borrow", "take", "copy", "gpu", "cpu",
-            "isoactor", "let", "val", "const", "final",
+            "rt", "panic", "raise", "throw", "recover", "defer", "spawn", "select", "match",
+            "switch", "suspend", "share", "borrow", "take", "copy", "gpu", "cpu", "isoactor",
+            "let", "val", "const", "final",
         ] {
             let source = format!("fnc main({keyword}:int):int{{return {keyword};}}");
             assert!(
@@ -7209,10 +7210,26 @@ end"#;
             );
         }
         // Valid snake_case identifiers containing reserved substrings remain legal.
-        for name in ["rt_count", "panic_count", "spawn_count", "gpu_cycles"] {
+        for name in [
+            "rt_count",
+            "panic_count",
+            "spawn_count",
+            "gpu_cycles",
+            "stop",
+        ] {
             let source = format!("fnc main({name}:int):int{{return {name};}}");
             let parsed = parse(&source).unwrap();
             assert_eq!(eval(&parsed.result, &[42]), Ok(42));
+        }
+        for source in [
+            "fnc main():int{return stop! worker;}",
+            "fnc main(stop:int):int{return stop;} stop! worker;",
+        ] {
+            let error = parse(source).unwrap_err();
+            assert!(
+                error.contains("actor and supervisor capabilities are unsupported"),
+                "{error}"
+            );
         }
         let ownership = parse("fnc main():int{return rt mut share;}").unwrap_err();
         assert!(ownership.contains("SharedMutex"), "{ownership}");

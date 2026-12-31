@@ -175,8 +175,8 @@ impl Parser {
                 ));
             }
             let name = self.name()?;
-            let (params, receiver_mut) = self.parameters(true)?;
-            methods.push(self.method_tail(owner.clone(), public, receiver_mut, name, params)?);
+            let (params, receiver) = self.parameters(true)?;
+            methods.push(self.method_tail(owner.clone(), public, receiver, name, params)?);
         }
         if methods.is_empty() {
             return Err(error("E_IMPL: an impl block needs at least one method"));
@@ -250,7 +250,10 @@ fn store_class(class: &RawClass) -> RawClass {
         copy: false,
         lifetimes: Vec::new(),
         public: true,
-        receiver_mut: true,
+        receiver: Receiver {
+            mode: ReceiverMode::Write,
+            ..Receiver::implicit()
+        },
         routine: false,
         suspends: false,
         static_method: false,
@@ -506,6 +509,7 @@ impl Declarations {
             signature: Rc::new(Signature {
                 copy: signature.copy,
                 checked_on_call: false,
+                implicit_receiver: false,
                 name: format!("{} on stored rows", signature.name),
                 unit: signature.unit,
                 owner: signature.owner,

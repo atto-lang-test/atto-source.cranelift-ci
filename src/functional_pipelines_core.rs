@@ -1721,7 +1721,8 @@ impl ScalarGraph {
                 )?;
                 read_namespace(&mut parser, expected_namespace.as_deref())?;
                 parser.need("define")?;
-                if !parser.eat("pub") && !compiler_owned {
+                // Only another package needs the module to be `pub`.
+                if !parser.eat("pub") && !compiler_owned && expected_namespace.is_some() {
                     return Err("E_LINK_EXPORT_NOT_PUBLIC_OR_MISSING".into());
                 }
                 parser.need("module")?;

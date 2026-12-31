@@ -172,6 +172,52 @@ fn erase_swap_moves_the_last_row() {
 }
 
 #[test]
+fn a_method_body_decides_whether_a_row_is_written() {
+    let source = |main: &str| {
+        format!(
+            "define inverted class Ball as
+               pub let int x;
+               pub constructor(int x) {{ self.x = x; }}
+               pub twice(): int {{ return self.x * 2; }}
+               pub move(int by): void {{ self.x = self.x + by; return; }}
+               pub jump(): void {{ self.move(100); return; }}
+             end
+             impl Ball as pub mtd shrink(mut me)(int by): void {{ me.x = me.x - by; return; }} end
+             define class World as
+               val mut InvertedArray<Ball> balls;
+               pub constructor() {{ self.balls = new InvertedArray<Ball>(); }}
+               pub add(int x): void {{ self.balls.push(new Ball(x)); return; }}
+               pub tick(): void {{
+                 for (borrow! mut b of self.balls) {{ b.jump(); }}
+                 self.balls[0].shrink(1);
+                 return;
+               }}
+               pub sum(): int {{
+                 let int total = 0;
+                 for (const b of self.balls) {{ total = total + b.twice(); }}
+                 return total;
+               }}
+             end
+             pub fnc main(): int {{ {main} }}"
+        )
+    };
+    check(
+        &source("const mut w = new World(); w.add(1); w.add(2); w.tick(); return w.sum();"),
+        404,
+    );
+    rejects(
+        &source("const w = new World(); w.tick(); return w.sum();"),
+        "E_MUTABILITY",
+    );
+    rejects(
+        &source(
+            "const mut bs = new InvertedArray<Ball>(); for (const b of bs) { b.jump(); } return 0;",
+        ),
+        "E_BORROW",
+    );
+}
+
+#[test]
 fn generic_classes_and_structs() {
     check(
         "define inverted class Pair<T, U> as
