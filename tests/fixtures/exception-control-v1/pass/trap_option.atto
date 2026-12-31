@@ -27,14 +27,14 @@ fnc words(): Option<String> { return Some("hi"); }
 fnc nested(): Option<Option<int>> { return Some(None); }
 fnc nested_result(): Option<Result<int, Error>> { return Some(Err(new Error("inner"))); }
 fnc inside(): Result<Option<int>, Error> { return Ok(None); }
-fnc show(String name, take! Result<int, Error> r): void {
+fnc show(String name, rebind Result<int, Error> r): void {
   do match r over
     on Ok(v) -> { stdio.println(name + " ok " + to_string(v)); }
     on Err(e) -> { stdio.println(name + " err " + e.message); }
   end
   return;
 }
-fnc kept(take! Result<Option<int>, Error> r): void {
+fnc kept(rebind Result<Option<int>, Error> r): void {
   do match r over
     on Ok(o) -> {
       if o.is_none() { stdio.println("kept none"); }
@@ -88,7 +88,7 @@ pub susp fnc main(): int {
   show2(pass_on());
   return 0;
 }
-fnc show2(take! Result<int, Error> r): void {
+fnc show2(rebind Result<int, Error> r): void {
   do match r over
     on Ok(v) -> { stdio.println("WRONG"); }
     on Err(e) -> { stdio.println("passed on: " + e.message); }

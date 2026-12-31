@@ -25,7 +25,7 @@ susp fnc inside(int n): Result<Option<int>, Error> {
   if n eq 0 do return Ok(None); fi
   return Ok(Some(n));
 }
-fnc show(String name, take! Result<int, Error> r): void {
+fnc show(String name, rebind Result<int, Error> r): void {
   do match r over
     on Ok(v) -> { stdio.println(name + "ok " + to_string(v)); }
     on Err(e) -> { stdio.println(name + "err " + e.message); }
