@@ -2470,7 +2470,8 @@ pub(crate) enum Value {
     SumUnwrapOr(i64, Box<Value>, Box<Value>),
     InterfaceCast(usize, usize, Box<Value>),
     InterfaceCall(usize, Vec<(usize, usize)>, Box<Value>, Vec<Value>),
-    Print(Ty, bool, Box<Value>),
+    /// Writes a value: whether to stderr, and whether to end the line.
+    Print(Ty, bool, bool, Box<Value>),
     ToText(Ty, Box<Value>),
     Process(ProcessOp),
     Http(HttpOp, Vec<Value>),
@@ -6445,7 +6446,7 @@ impl Checker<'_> {
                     return self.actor_member_call(scope, name, args);
                 }
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "stdio")
-                    && matches!(name.as_str(), "println" | "log")
+                    && matches!(name.as_str(), "print" | "println" | "log")
                 {
                     if self.state_guard.is_some() {
                         return Err(error("stdio output cannot park while holding a state loan"));
@@ -6461,7 +6462,7 @@ impl Checker<'_> {
                     self.uses_text = true;
                     return Ok(TypedValue::plain(
                         Ty::Void,
-                        Value::Print(value.ty, false, Box::new(value.value)),
+                        Value::Print(value.ty, false, name != "print", Box::new(value.value)),
                     ));
                 }
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "String")
