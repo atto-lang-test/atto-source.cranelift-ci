@@ -4870,6 +4870,44 @@ impl Checker<'_> {
         result.push(Instruction::Protect(body, pending[0], pending[1], cleanup));
         Ok(body_returns || cleanup_ends)
     }
+    /// `return p` of a local that owns its value means `return take! p`, also
+    /// inside `Some`, `Ok` or `Err` and in the arms of a conditional or `match`. The
+    /// local ends here, so the caller can only receive ownership. A borrowed
+    /// name stays as it is and is rejected by the owned result.
+    fn returned(scope: &Scope, value: &Expr) -> Expr {
+        match value {
+            Expr::Name(name)
+                if scope
+                    .get(name)
+                    .is_some_and(|local| local.ty.owner() && local.access == Access::Own) =>
+            {
+                Expr::Prefix("take!".into(), Box::new(value.clone()))
+            }
+            Expr::Call(callee, args) if matches!(callee.as_ref(), Expr::Name(name) if matches!(name.as_str(), "Some" | "Ok" | "Err")) => {
+                Expr::Call(
+                    callee.clone(),
+                    args.iter().map(|arg| Self::returned(scope, arg)).collect(),
+                )
+            }
+            Expr::Choose(condition, yes, no) => Expr::Choose(
+                condition.clone(),
+                Box::new(Self::returned(scope, yes)),
+                Box::new(Self::returned(scope, no)),
+            ),
+            // An arm binds names of its own, so its scope decides.
+            Expr::Match(result, subject, arms) => Expr::Match(
+                result.clone(),
+                subject.clone(),
+                arms.iter()
+                    .map(|(pattern, arm)| {
+                        let arm = Expr::Prefix("return".into(), Box::new(arm.clone()));
+                        (pattern.clone(), arm)
+                    })
+                    .collect(),
+            ),
+            _ => value.clone(),
+        }
+    }
     fn consume(&mut self, scope: &mut Scope, name: &str) -> Result<TypedValue, String> {
         if let (Some(audit), Some(binding)) = (&mut self.audit, scope.get(name)) {
             audit.take(binding);
@@ -5012,6 +5050,12 @@ impl Checker<'_> {
         expr: &Expr,
         expected: Option<Ty>,
     ) -> Result<TypedValue, String> {
+        if let Expr::Prefix(marker, value) = expr
+            && marker == "return"
+        {
+            let value = Self::returned(scope, value);
+            return self.expression_expected(scope, &value, expected);
+        }
         if matches!(expr, Expr::Name(name) if name == "None") {
             let Some(ty @ Ty::Option(_)) = expected else {
                 return Err(error("None requires contextual Option type"));
@@ -6352,6 +6396,7 @@ impl Checker<'_> {
                 ));
             }
             prefix.append(&mut instructions);
+            let result = result.map(|value| Self::returned(&member_scope, &value));
             let value = match result {
                 Some(value) => self
                     .expression_expected(&mut member_scope, &value, Some(result_ty))?
@@ -7942,8 +7987,12 @@ impl Checker<'_> {
                             Some(self.named_lifetime_return(scope, value, contract)?)
                         }
                         Some(value) => Some(
-                            self.expression_expected(scope, value, Some(self.signature.result))?
-                                .expect(self.signature.result, true)?,
+                            self.expression_expected(
+                                scope,
+                                &Self::returned(scope, value),
+                                Some(self.signature.result),
+                            )?
+                            .expect(self.signature.result, true)?,
                         ),
                         None if self.signature.result == Ty::Void => None,
                         None => return Err(error("missing return value")),
