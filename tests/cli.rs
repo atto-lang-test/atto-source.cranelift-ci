@@ -148,7 +148,12 @@ fn native_execution_and_negative_controls() {
         true,
         "-9223372036854775808\n",
     );
-    fixture("fnc main():int{return 1/0;}", &[], false, "");
+    fixture(
+        "fnc main():int{return Integer.div_trunc(1, 0);}",
+        &[],
+        false,
+        "",
+    );
     fixture("fnc main():int{return 4;} // café", &[], true, "4\n");
     fixture("fnc main():int{return 1;} unsafe", &[], false, "");
 }
@@ -183,7 +188,12 @@ fn rate_limit_weighted_counter_scalar_native_execution() {
         false,
         "",
     );
-    fixture("fnc main():int{return 100/60;}", &[], true, "1\n");
+    fixture(
+        "fnc main():int{return Integer.div_trunc(100, 60);}",
+        &[],
+        true,
+        "1\n",
+    );
     fixture("fnc main():int{return 100>60;}", &[], false, "");
     fixture(
         "define module backpressure as pub fnc limit():int{return 42;} end",
@@ -826,7 +836,7 @@ fn canonical_infix_xor_matches_named_native_operation() {
     for expression in [
         "(9223372036854775807 + 1) ^^ 0",
         "0 ^^ (9223372036854775807 + 1)",
-        "(9223372036854775807 + 1) ^^ (1 / 0)",
+        "(9223372036854775807 + 1) ^^ Integer.div_trunc(1, 0)",
     ] {
         fixture_diagnostic(
             &format!("fnc main():int{{return {expression};}}"),
@@ -888,12 +898,12 @@ fn canonical_scalar_caret_return_and_infix_xor() {
         "6\n",
     );
     fixture_diagnostic(
-        "fnc main(x:int):int{^ (x+1) ^^ (1/0);}",
+        "fnc main(x:int):int{^ (x+1) ^^ Integer.div_trunc(1, 0);}",
         &["9223372036854775807"],
         "i64 arithmetic overflow",
     );
     fixture_diagnostic(
-        "fnc main(x:int):int{^ (1/0) ^^ (x+1);}",
+        "fnc main(x:int):int{^ Integer.div_trunc(1, 0) ^^ (x+1);}",
         &["9223372036854775807"],
         "integer divisor zero",
     );
@@ -2535,27 +2545,42 @@ fn checked_division_jit_cli_values_and_traps() {
         ("-7", "-2", "3\n"),
     ] {
         fixture(
-            "fnc main(a:int,b:int):int{return a/b;}",
+            "fnc main(a:int,b:int):int{return Integer.div_trunc(a, b);}",
             &[a, b],
             true,
             want,
         );
     }
     fixture(
-        "fnc main(a:int,b:int):int{return a/b;}",
+        "fnc main(a:int,b:int):int{return Integer.div_trunc(a, b);}",
         &["1", "0"],
         false,
         "",
     );
     fixture(
-        "fnc main(a:int,b:int):int{return a/b;}",
+        "fnc main(a:int,b:int):int{return Integer.div_trunc(a, b);}",
         &["-9223372036854775808", "-1"],
         false,
         "",
     );
-    fixture("fnc main():int{return 2+84/2*3;}", &[], true, "128\n");
-    fixture("fnc main():int{return 84/2/2;}", &[], true, "21\n");
-    fixture("fnc main():int{return seq(1/0,42);}", &[], false, "");
+    fixture(
+        "fnc main():int{return 2+Integer.div_trunc(84, 2)*3;}",
+        &[],
+        true,
+        "128\n",
+    );
+    fixture(
+        "fnc main():int{return Integer.div_trunc(Integer.div_trunc(84, 2), 2);}",
+        &[],
+        true,
+        "21\n",
+    );
+    fixture(
+        "fnc main():int{return seq(Integer.div_trunc(1, 0),42);}",
+        &[],
+        false,
+        "",
+    );
 }
 
 // Static effect safety regression, not a claim of marked-callable support.

@@ -6432,7 +6432,12 @@ mod tests {
     #[test]
     fn strict_refinement_admission() {
         let pre = "type Bounded = int where self >= 1 and self <= 42;";
-        for expr in ["40+2", "84/2", "Integer.div_trunc(84,2)", "42 as Bounded"] {
+        for expr in [
+            "40+2",
+            "Integer.div_trunc(84, 2)",
+            "Integer.div_trunc(84,2)",
+            "42 as Bounded",
+        ] {
             assert!(
                 super::parse_verified_strict_i64(&format!(
                     "{pre} pub fnc main()->int {{return {expr};}}"
@@ -6442,8 +6447,8 @@ mod tests {
             );
         }
         for expr in [
-            "42/0",
-            "-9223372036854775808 / -1",
+            "Integer.div_trunc(42, 0)",
+            "Integer.div_trunc(-9223372036854775808, -1)",
             "Integer.div_trunc(42,0)",
             "Integer.div_trunc(-9223372036854775808,-1)",
             "9223372036854775807+1",

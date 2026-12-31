@@ -6206,7 +6206,7 @@ impl Checker<'_> {
                     ("+", Ty::Int) => (Binary::Add, Ty::Int),
                     ("-", Ty::Int) => (Binary::Sub, Ty::Int),
                     ("*", Ty::Int) => (Binary::Mul, Ty::Int),
-                    ("/", Ty::Int) => return Err(error(super::INT_DIVISION)),
+                    ("/", Ty::Int) => return Err(error(crate::frontend::INT_DIVISION)),
                     ("&", Ty::Int) => (Binary::BitAnd, Ty::Int),
                     ("^^", Ty::Int) => (Binary::BitXor, Ty::Int),
                     ("<<<", Ty::Int) => (Binary::ShiftLeft, Ty::Int),
@@ -9792,7 +9792,10 @@ mod library_checks {
         let canonical = "use namespace nats.core; pub fnc main(): int { return 0; }";
         let alternate = "namespace nats.core; pub fnc main(): int { return 0; }";
         for source in [canonical, alternate] {
-            let unit = Parser::new(source, &[]).unwrap().unit(false, false).unwrap();
+            let unit = Parser::new(source, &[])
+                .unwrap()
+                .unit(false, false)
+                .unwrap();
             assert_eq!(unit.namespace.as_deref(), Some("nats.core"));
             assert!(check(source, &[]).is_ok());
         }

@@ -486,14 +486,14 @@ mod status_projection_tests {
             compiled.run(&[i64::MAX]),
             Err("i64 arithmetic overflow".into())
         );
-        let lazy = source("None", "trap", "is_ok", "1 / 0", "42");
+        let lazy = source("None", "trap", "is_ok", "Integer.div_trunc(1, 0)", "42");
         assert_eq!(
             crate::backend::compile(&crate::frontend::parse(&lazy).unwrap())
                 .unwrap()
                 .run(&[0]),
             Ok(42)
         );
-        let selected_fault = source("None", "trap!", "is_err", "1 / 0", "42");
+        let selected_fault = source("None", "trap!", "is_err", "Integer.div_trunc(1, 0)", "42");
         assert!(
             crate::backend::compile(&crate::frontend::parse(&selected_fault).unwrap())
                 .unwrap()

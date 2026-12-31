@@ -241,7 +241,8 @@ mod tests {
     }
     #[test]
     fn portable_provider_native_object() {
-        let source = "namespace billing;\npub fnc value(): int { return 42/3; }\n";
+        let source =
+            "namespace billing;\npub fnc value(): int { return Integer.div_trunc(42, 3); }\n";
         let portable = compile_portable(source, "pkg", "1.0.0", "billing", "value").unwrap();
         let legacy = compile_qualified(source, "pkg", "1.0.0", "billing", "value", 0).unwrap();
         assert_ne!(portable, legacy);
@@ -407,14 +408,21 @@ int main(void) {{
     }
     #[test]
     fn checked_division_provider_admission() {
-        let source = "namespace billing;\npub fnc value(int x, int y): int { return x/y; }\n";
+        let source = "namespace billing;\npub fnc value(int x, int y): int { return Integer.div_trunc(x, y); }\n";
         let object = compile_qualified(source, "pkg", "1.0.0", "billing", "value", 2).unwrap();
         assert!(object.starts_with(NATIVE_OBJECT_MAGIC));
         assert_eq!(
             object,
             compile_qualified(source, "pkg", "1.0.0", "billing", "value", 2).unwrap()
         );
-        for expression in ["x//y", "x/*y*/", "x*/y", "x/y; return 0", "x/z", "x/"] {
+        for expression in [
+            "x//y",
+            "x/*y*/",
+            "x*/y",
+            "Integer.div_trunc(x, y); return 0",
+            "x/z",
+            "x/",
+        ] {
             let invalid = source.replace("x/y", expression);
             assert!(
                 compile_qualified(&invalid, "pkg", "1.0.0", "billing", "value", 2).is_err(),

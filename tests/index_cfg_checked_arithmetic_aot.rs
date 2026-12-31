@@ -26,8 +26,8 @@ fn checked_cfg_and_native_object_agree_on_admitted_arithmetic() {
             1,
             1234567,
         ),
-        ("84 / 2", None, 0, 42),
-        ("42 / 0", None, 2, 1234567),
+        ("Integer.div_trunc(84, 2)", None, 0, 42),
+        ("Integer.div_trunc(42, 0)", None, 2, 1234567),
     ];
     for (expr, opcode, status, expected) in cases {
         let source = format!("pub fnc main(): int {{ return {expr}; }}\n");
