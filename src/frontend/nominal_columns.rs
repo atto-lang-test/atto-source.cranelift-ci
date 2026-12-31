@@ -28,7 +28,7 @@ fn operands(value: &mut Value) -> Option<Vec<&mut Value>> {
         | Value::SumTest(_, _, a)
         | Value::SumUnwrap(_, _, a)
         | Value::InterfaceCast(_, _, a)
-        | Value::Print(_, _, a)
+        | Value::Print(_, _, _, a)
         | Value::ToText(_, a)
         | Value::Block(_, a) => vec![a],
         Value::Binary(_, a, b)
@@ -100,7 +100,7 @@ impl Collector<'_> {
                     *self.uses.bound.entry(*local).or_default() += 2;
                     self.value(value)?;
                 }
-                Instruction::SetField(_, _, _, receiver, value) => {
+                Instruction::SetField(_, _, _, receiver, value, _) => {
                     self.value(receiver)?;
                     self.value(value)?;
                 }
@@ -223,7 +223,7 @@ impl Rewriter<'_> {
                     self.value(value);
                     *local = self.moved(*local);
                 }
-                Instruction::SetField(_, _, _, receiver, value) => {
+                Instruction::SetField(_, _, _, receiver, value, _) => {
                     self.value(receiver);
                     self.value(value);
                 }
