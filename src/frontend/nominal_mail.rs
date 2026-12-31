@@ -1163,12 +1163,7 @@ impl Declarations {
         };
         let fields = actor.fields.iter().map(|field| {
             let binding = if field.mutable { "let" } else { "val" };
-            // Moving arrays to another version of the actor is not possible yet.
-            let ty = match self.state_arrays(field.ty) {
-                Ok(0) => self.contract_type(field.ty),
-                _ => "?".into(),
-            };
-            format!("{binding} {}:{ty};", field.name)
+            format!("{binding} {}:{};", field.name, self.contract_type(field.ty))
         });
         MailActorContract {
             messages: list(&mail.messages),
@@ -1279,4 +1274,35 @@ pub(super) fn contains_return(body: &[Stmt]) -> bool {
         Stmt::EnumMatch(_, arms) => arms.iter().any(|(_, body)| contains_return(body)),
         _ => false,
     })
+}
+#[cfg(test)]
+mod tests {
+    use super::super::parse;
+
+    // A changed column must change the text: it is all that keeps an upgrade
+    // from reading the arrays of the old code as something else.
+    #[test]
+    fn the_contract_names_every_state_array() {
+        let source = "define enum Colour { Red, Blue }
+             define inverted class Item as
+               pub let int n; pub let Colour colour;
+               pub constructor(int n) { self.n = n; self.colour = Colour.Red; }
+             end
+             define actor Shelf as
+               state {
+                 let Array<bool> flags = new Array<bool>();
+                 let InvertedArray<Item> items = new InvertedArray<Item>();
+               }
+               receive(ActorMail<int> mail): void using state.write {
+                 self.handle_state(critical-write |s| -> { s.items.push(new Item(mail.value)); });
+               }
+             end
+             pub fnc main(): int { val s = spawn Shelf(); s.send(1); return 0; }";
+        let program = parse(source, &[]).unwrap();
+        assert_eq!(
+            program.mail_actors[0].contract.state,
+            "let flags:[bool];let items:class $InvertedArray.Item{val $n:[int];\
+             val $colour:[enum Colour{Red{},Blue{}}];};"
+        );
+    }
 }
