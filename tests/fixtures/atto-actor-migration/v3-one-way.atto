@@ -10,9 +10,11 @@ define serial actor Counter as
   }
 
   receive(ActorMail<int> mail): void {
-    self.sum = self.sum + mail.value;
-    self.count = self.count + 1;
-    self.send(self.sum * 1000 + self.count * 10 + self.spare);
+    self.handle_state(critical-write |s| -> {
+      s.sum = s.sum + mail.value;
+      s.count = s.count + 1;
+    });
+    self.send(self.handle_state(critical-read |s| -> s.sum * 1000 + s.count * 10 + s.spare));
     return;
   }
 end

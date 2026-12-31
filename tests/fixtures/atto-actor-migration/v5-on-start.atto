@@ -14,15 +14,17 @@ define serial actor Counter as
     s.origin = 0 - old.average;
   }
 
-  on_start(): void {
-    self.origin = 100;
+  on_start(): void using state.write {
+    self.handle_state(critical-write |s| -> { s.origin = 100; });
     return;
   }
 
   receive(ActorMail<int> mail): void {
-    self.total = self.total + mail.value;
-    self.count = self.count + 1;
-    self.send(self.total * 1000 + self.count * 10 + self.origin);
+    self.handle_state(critical-write |s| -> {
+      s.total = s.total + mail.value;
+      s.count = s.count + 1;
+    });
+    self.send(self.handle_state(critical-read |s| -> s.total * 1000 + s.count * 10 + s.origin));
     return;
   }
 end
