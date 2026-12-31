@@ -52,12 +52,13 @@ int64_t ores_string_region_begin(int64_t console) { (void)console; return 0; }
 int64_t ores_string_region_end(void) { return 0; }
 int32_t ores_string_region_is_healthy(void) { return 1; }
 static const char *texts[64];
+static int64_t text_sizes[64];
 int64_t ores_string_literal(const char *data, int64_t size) {
-    static int64_t used; (void)size;
+    static int64_t used;
     if (used == 64) abort();
-    texts[used] = data; return ++used;
+    text_sizes[used] = size; texts[used] = data; return ++used;
 }
-int64_t ores_string_scalar_length(int64_t text) { (void)text; abort(); }
+int64_t ores_string_scalar_length(int64_t text) { return text_sizes[text - 1]; }
 int64_t ores_string_from_i64(void) { abort(); }
 int64_t ores_string_from_bool(void) { abort(); }
 int64_t ores_string_concat(void) { abort(); }
@@ -91,6 +92,11 @@ void oreslang_int_array_set(void *region, int64_t handle, int64_t index, int64_t
     int64_t at = array(handle); (void)region;
     if (index < 0 || index >= sizes[at]) abort();
     arrays[at][index] = value;
+}
+int32_t oreslang_int_array_try_pop_owned(void *region, int64_t handle, int64_t owned, int64_t *out, int64_t size) {
+    int64_t at = array(handle); (void)region; (void)owned; (void)size;
+    if (sizes[at] == 0) return 0;
+    *out = arrays[at][--sizes[at]]; return 1;
 }
 void oreslang_int_array_drop(void *region, int64_t handle) { (void)region; array(handle); }
 int32_t oreslang_nominal_entry_v1(int64_t *);

@@ -98,6 +98,17 @@ impl Parser {
         self.need(")")?;
         let name = self.name()?;
         let (params, _) = self.parameters(false)?;
+        self.method_tail(owner, public, receiver_mut, name, params)
+    }
+    /// The result type, effects and body of a method declared outside its owner.
+    pub(super) fn method_tail(
+        &mut self,
+        owner: String,
+        public: bool,
+        receiver_mut: bool,
+        name: String,
+        params: Vec<Parameter>,
+    ) -> Result<OutsideMethod, String> {
         if !self.eat(":") {
             self.need("->")?;
         }
@@ -999,7 +1010,7 @@ pub(super) const RESULT_ERR: i64 = 12;
 pub(super) fn contains_return(body: &[Stmt]) -> bool {
     body.iter().any(|statement| match statement {
         Stmt::Return(_) => true,
-        Stmt::For(_, _, _, body) | Stmt::ForEach(_, _, body) | Stmt::Loop(body) => {
+        Stmt::For(_, _, _, body) | Stmt::ForEach(_, _, _, body) | Stmt::Loop(body) => {
             contains_return(body)
         }
         Stmt::If(_, yes, no) | Stmt::Try(yes, _, no) => contains_return(yes) || contains_return(no),

@@ -88,6 +88,7 @@ impl<'a> Effects<'a> {
             | Value::StartsWith(left, right)
             | Value::ProductIndex(_, _, left, right)
             | Value::ArrayGet(left, right)
+            | Value::Row(left, right)
             | Value::ArrayGetCopy(_, left, right)
             | Value::SumUnwrapOr(_, left, right) => {
                 self.value(left);
@@ -379,7 +380,7 @@ pub(super) fn check(
         for choice in &summary.conditionals {
             verify_choice(
                 choice,
-                &declarations.functions[index].name,
+                &declarations.callable(index).name,
                 &summaries,
                 declarations,
             )?;
