@@ -492,6 +492,8 @@ struct FunctionGraph<'a> {
     prepared: &'a [Option<PreparedOutput>],
     serve: &'a BTreeMap<usize, (FuncId, FuncId)>,
     inline: &'a BTreeSet<usize>,
+    /// Functions that can call themselves, directly or through others.
+    recursive: &'a BTreeSet<usize>,
     tasks: &'a BTreeMap<usize, (FuncId, FuncId, FuncId)>,
     task_v2_prepare: &'a BTreeMap<usize, FuncId>,
     layouts: &'a BTreeMap<ActorValueLayout, LayoutData>,
@@ -1985,6 +1987,44 @@ fn collect_code(code: &[Instruction], texts: &mut BTreeMap<String, ()>, calls: &
 }
 // Direct-call-only routines cannot participate in a recursive SCC. Ordinary
 // functions and class methods use the native depth guard before each frame.
+fn recursive_functions(edges: &[Vec<usize>]) -> BTreeSet<usize> {
+    // Drop functions until each one left still calls another one left. Most
+    // programs have none, so the search below only sees real candidates.
+    let mut callers = vec![Vec::new(); edges.len()];
+    let mut remaining = edges.iter().map(Vec::len).collect::<Vec<_>>();
+    for (caller, targets) in edges.iter().enumerate() {
+        for target in targets {
+            callers[*target].push(caller);
+        }
+    }
+    let mut ready = (0..edges.len())
+        .filter(|index| remaining[*index] == 0)
+        .collect::<Vec<_>>();
+    while let Some(index) = ready.pop() {
+        for caller in &callers[index] {
+            remaining[*caller] -= 1;
+            if remaining[*caller] == 0 {
+                ready.push(*caller);
+            }
+        }
+    }
+    (0..edges.len())
+        .filter(|index| {
+            let mut pending = edges[*index].clone();
+            let mut seen = BTreeSet::new();
+            while let Some(next) = pending.pop() {
+                if next == *index {
+                    return true;
+                }
+                if remaining[next] > 0 && seen.insert(next) {
+                    pending.extend(edges[next].iter().copied());
+                }
+            }
+            false
+        })
+        .collect()
+}
+
 fn validate_calls(edges: &[Vec<usize>], functions: &[Function]) -> Result<(), String> {
     for (node, function) in functions.iter().enumerate() {
         if !function.routine {
@@ -2564,11 +2604,13 @@ pub(crate) fn emit(program: &Program) -> Result<Vec<u8>, String> {
     } else {
         None
     };
+    let recursive = recursive_functions(&edges);
     let graph = FunctionGraph {
         ids: &ids,
         prepared: &prepared_outputs,
         serve: &serve_callbacks,
         inline: &inline_outputs,
+        recursive: &recursive,
         tasks: &task_ids,
         task_v2_prepare: &task_v2_prepare,
         layouts: &layouts,

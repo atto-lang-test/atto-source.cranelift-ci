@@ -21,6 +21,8 @@ cli_imports! {
     set_exit_code: "ores_source_root_set_exit_code", 1;
     scratch_begin: "ores_source_root_scratch_begin", 1;
     scratch_end: "ores_source_root_scratch_end", 1;
+    frame_push: "ores_source_cli_frame_push", 2;
+    frame_pop: "ores_source_cli_frame_pop", 2;
     args_count: "ores_source_cli_args_count", 1;
     arg: "ores_source_cli_arg", 2;
     stdin: "ores_source_cli_stdin", 1;

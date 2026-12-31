@@ -89,7 +89,7 @@ impl RootLayout {
             inline_offsets.insert(*index, locals);
             locals = locals
                 .checked_add(
-                    i32::try_from(program.functions[*index].locals * 8 + 16)
+                    i32::try_from((program.functions[*index].locals + FRAME_EXTRA_WORDS) * 8)
                         .map_err(|e| e.to_string())?,
                 )
                 .ok_or("E_HTTP_ROOT_INLINE_STORAGE")?;
@@ -178,6 +178,18 @@ pub(super) fn end_array_scratch(
     builder.seal_block(done);
 }
 
+/// A function whose body is being lowered into this frame.
+struct InlineFrame {
+    index: usize,
+    entry: Block,
+    offset: i32,
+    /// Where each recursive call continues, in the order of their numbers.
+    sites: Vec<Block>,
+}
+/// Slots behind a function's locals: its task scope, its result, and the
+/// number of the recursive call it returns to (zero for the first call).
+const FRAME_EXTRA_WORDS: usize = 3;
+
 struct RootLower<'a, 'b, 'p> {
     lower: Lower<'a, 'b>,
     context: Value,
@@ -186,7 +198,8 @@ struct RootLower<'a, 'b, 'p> {
     resumes: ResumeTable,
     program: &'p Program,
     inline_offsets: BTreeMap<usize, i32>,
-    inline_active: Vec<usize>,
+    inline_active: Vec<InlineFrame>,
+    recursive: BTreeSet<usize>,
     lane_callback: bool,
     pipe_stage: bool,
     task_result: Option<Value>,
@@ -889,10 +902,103 @@ impl RootLower<'_, '_, '_> {
             _ => self.lower.expression(value),
         }
     }
-    fn inline_suspend(&mut self, index: usize, args: &[Guest]) -> Result<Value, String> {
-        if self.inline_active.contains(&index) {
-            return Err("E_CLI_RECURSIVE_SUSPENDING_HELPER".into());
+    /// A recursive function keeps its temporaries across its own calls, so
+    /// its loops must not retire them between iterations.
+    fn may_scope_loop(&self) -> bool {
+        self.scratch_loop_depth == 0
+            && !self
+                .inline_active
+                .iter()
+                .any(|frame| self.recursive.contains(&frame.index))
+    }
+    fn frame_words(&self, frame: &InlineFrame) -> usize {
+        self.program.functions[frame.index].locals + FRAME_EXTRA_WORDS
+    }
+    fn frame_memory(&mut self, words: usize, push: bool) -> Result<Value, String> {
+        let cli = self
+            .lower
+            .imports
+            .cli
+            .as_ref()
+            .ok_or("E_CLI_RECURSIVE_SUSPENDING_HELPER")?;
+        let function = if push { cli.frame_push } else { cli.frame_pop };
+        let bytes = constant(self.lower.builder, (words * 8) as i64);
+        let out = self.lower.cli_stack(1);
+        let status = call(self.lower.builder, function, &[bytes, out]);
+        self.lower.cli_success(status);
+        Ok(self
+            .lower
+            .builder
+            .ins()
+            .load(I64, MemFlagsData::new(), out, 0))
+    }
+    /// Calls a function that is already active in this frame. Its slots move
+    /// to the task's frame stack on the heap, the function starts over in the
+    /// same slots, and the caller's come back when it is done. Recursion costs
+    /// heap memory only: neither the native stack nor another task.
+    fn recurse(&mut self, position: usize, values: Vec<Value>) -> Result<Value, String> {
+        let ranges = self.inline_active[position..]
+            .iter()
+            .map(|frame| (frame.offset, self.frame_words(frame)))
+            .collect::<Vec<_>>();
+        let words = ranges.iter().map(|(_, words)| words).sum::<usize>();
+        let saved = self.frame_memory(words, true)?;
+        self.copy_frames(&ranges, saved, true);
+        let arrive = self.lower.builder.create_block();
+        let status = self.lower.builder.append_block_param(arrive, I64);
+        let value = self.lower.builder.append_block_param(arrive, I64);
+        let frame = &mut self.inline_active[position];
+        frame.sites.push(arrive);
+        let (site, entry, offset) = (frame.sites.len(), frame.entry, frame.offset);
+        let site_offset = self.site_offset(position);
+        let site = constant(self.lower.builder, site as i64);
+        self.lower
+            .builder
+            .ins()
+            .store(MemFlagsData::new(), site, self.storage, site_offset);
+        for (index, value) in values.into_iter().enumerate() {
+            self.lower.builder.ins().store(
+                MemFlagsData::new(),
+                value,
+                self.storage,
+                offset + (index * 8) as i32,
+            );
         }
+        self.lower.builder.ins().jump(entry, &[]);
+        self.lower.builder.switch_to_block(arrive);
+        let saved = self.frame_memory(words, false)?;
+        self.copy_frames(&ranges, saved, false);
+        self.lower.checked_call_status(value, status);
+        Ok(value)
+    }
+    fn site_offset(&self, position: usize) -> i32 {
+        let frame = &self.inline_active[position];
+        frame.offset + ((self.frame_words(frame) - 1) * 8) as i32
+    }
+    fn copy_frames(&mut self, ranges: &[(i32, usize)], saved: Value, save: bool) {
+        let mut position = 0;
+        for (offset, words) in ranges {
+            for word in 0..*words {
+                let slot = offset + (word * 8) as i32;
+                let (from, to) = if save {
+                    ((self.storage, slot), (saved, position))
+                } else {
+                    ((saved, position), (self.storage, slot))
+                };
+                let word = self
+                    .lower
+                    .builder
+                    .ins()
+                    .load(I64, MemFlagsData::new(), from.0, from.1);
+                self.lower
+                    .builder
+                    .ins()
+                    .store(MemFlagsData::new(), word, to.0, to.1);
+                position += 8;
+            }
+        }
+    }
+    fn inline_suspend(&mut self, index: usize, args: &[Guest]) -> Result<Value, String> {
         let function = &self.program.functions[index];
         if args.len() != function.parameters {
             return Err("E_CLI_SUSPENDING_HELPER_SIGNATURE".into());
@@ -919,10 +1025,115 @@ impl RootLower<'_, '_, '_> {
             }
         }
         let values = values.into_iter().flatten().collect::<Vec<_>>();
+        if let Some(position) = self
+            .inline_active
+            .iter()
+            .position(|frame| frame.index == index)
+        {
+            return self.recurse(position, values);
+        }
         let offset = *self
             .inline_offsets
             .get(&index)
             .ok_or("E_CLI_SUSPENDING_HELPER_STORAGE")?;
+        for (position, value) in values.into_iter().enumerate() {
+            self.lower.builder.ins().store(
+                MemFlagsData::new(),
+                value,
+                self.storage,
+                offset + (position * 8) as i32,
+            );
+        }
+        let entry = self.lower.builder.create_block();
+        self.inline_active.push(InlineFrame {
+            index,
+            entry,
+            offset,
+            sites: Vec::new(),
+        });
+        if !self.recursive.contains(&index) {
+            self.lower.builder.ins().jump(entry, &[]);
+            self.lower.builder.switch_to_block(entry);
+            self.lower.builder.seal_block(entry);
+            let value = self.inline_body(function, offset)?;
+            self.inline_active.pop();
+            return Ok(value);
+        }
+        // Every way out of a recursive function meets in one block, which
+        // continues at the call this invocation came from.
+        let site_offset = self.site_offset(self.inline_active.len() - 1);
+        let first = constant(self.lower.builder, 0);
+        self.lower
+            .builder
+            .ins()
+            .store(MemFlagsData::new(), first, self.storage, site_offset);
+        self.lower.builder.ins().jump(entry, &[]);
+        self.lower.builder.switch_to_block(entry);
+        let leave = self.lower.builder.create_block();
+        let status = self.lower.builder.append_block_param(leave, I64);
+        let result = self.lower.builder.append_block_param(leave, I64);
+        let thrown = self.lower.error_block();
+        let raised = self.lower.error_block();
+        let failed = self.lower.builder.create_block();
+        let outer_exception = self.lower.exception.replace(thrown);
+        let outer_raised = self.lower.raised.replace(raised);
+        let outer_fail = std::mem::replace(&mut self.lower.fail, failed);
+        let value = self.inline_body(function, offset)?;
+        self.lower.exception = outer_exception;
+        self.lower.raised = outer_raised;
+        self.lower.fail = outer_fail;
+        let ok = constant(self.lower.builder, 0);
+        let exit = [BlockArg::Value(ok), BlockArg::Value(value)];
+        self.lower.builder.ins().jump(leave, &exit);
+        for (block, status) in [
+            (thrown, control::CALL_THROWN),
+            (raised, control::CALL_RAISED),
+            (failed, 1),
+        ] {
+            self.lower.builder.switch_to_block(block);
+            self.lower.builder.seal_block(block);
+            let status = constant(self.lower.builder, status);
+            let error = if block == failed {
+                constant(self.lower.builder, 0)
+            } else {
+                self.lower.builder.block_params(block)[0]
+            };
+            let exit = [BlockArg::Value(status), BlockArg::Value(error)];
+            self.lower.builder.ins().jump(leave, &exit);
+        }
+        let frame = self
+            .inline_active
+            .pop()
+            .ok_or("E_CLI_SUSPENDING_HELPER_STORAGE")?;
+        self.lower.builder.seal_block(entry);
+        self.lower.builder.switch_to_block(leave);
+        self.lower.builder.seal_block(leave);
+        let site =
+            self.lower
+                .builder
+                .ins()
+                .load(I64, MemFlagsData::new(), self.storage, site_offset);
+        for (number, arrive) in frame.sites.into_iter().enumerate() {
+            let next = self.lower.builder.create_block();
+            let here = self
+                .lower
+                .builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, site, number as i64 + 1);
+            let exit = [BlockArg::Value(status), BlockArg::Value(result)];
+            self.lower
+                .builder
+                .ins()
+                .brif(here, arrive, &exit, next, &[]);
+            self.lower.builder.seal_block(arrive);
+            self.lower.builder.switch_to_block(next);
+            self.lower.builder.seal_block(next);
+        }
+        self.lower.checked_call_status(result, status);
+        Ok(result)
+    }
+    /// One invocation of an inlined function, from its stored arguments.
+    fn inline_body(&mut self, function: &Function, offset: i32) -> Result<Value, String> {
         let scope_offset = offset + (function.locals * 8) as i32;
         let result_offset = scope_offset + 8;
         let scoped = function.spawns_tasks && self.lower.imports.v2.is_some();
@@ -947,20 +1158,14 @@ impl RootLower<'_, '_, '_> {
             &mut self.lower.locals,
             LocalStorage::Root(self.storage, offset),
         );
-        let join = self.lower.builder.create_block();
-        self.lower.builder.append_block_param(join, I64);
-        self.inline_active.push(index);
+        let join = self.lower.error_block();
         let protects = std::mem::take(&mut self.lower.protects);
         self.inline_returns.push(join);
         self.inline_scratch_bases.push(self.channel_scratch_depth);
-        for (i, value) in values.into_iter().enumerate() {
-            self.lower.store_local(i, value)?;
-        }
         let terminated = self.statements(&function.body)?;
         if !terminated {
             return Err("E_CLI_SUSPENDING_HELPER_RETURN".into());
         }
-        self.inline_active.pop();
         self.inline_returns.pop();
         self.inline_scratch_bases.pop();
         self.lower.locals = caller;
@@ -1609,7 +1814,7 @@ impl RootLower<'_, '_, '_> {
                     return Ok(true);
                 }
                 Instruction::Loop(body, scoped) => {
-                    let scoped = *scoped && self.scratch_loop_depth == 0;
+                    let scoped = *scoped && self.may_scope_loop();
                     let header = self.lower.builder.create_block();
                     let exit = self.lower.builder.create_block();
                     let next = if scoped {
@@ -1690,7 +1895,7 @@ impl RootLower<'_, '_, '_> {
                 }
                 Instruction::For(init, condition, step, body, scoped) => {
                     let channel_scope = *scoped == LoopScratch::Channel;
-                    let scoped = *scoped != LoopScratch::None && self.scratch_loop_depth == 0;
+                    let scoped = *scoped != LoopScratch::None && self.may_scope_loop();
                     self.statements(init)?;
                     let header = self.lower.builder.create_block();
                     let loop_body = self.lower.builder.create_block();
@@ -2009,6 +2214,7 @@ fn emit_root(
         program,
         inline_offsets,
         inline_active: Vec::new(),
+        recursive: graph.recursive.clone(),
         lane_callback: false,
         pipe_stage: false,
         task_result: None,
@@ -2207,6 +2413,7 @@ fn emit_serve_lane(
         program,
         inline_offsets,
         inline_active: Vec::new(),
+        recursive: graph.recursive.clone(),
         lane_callback: true,
         pipe_stage: false,
         task_result: None,
@@ -4100,6 +4307,7 @@ fn emit_task(
         program,
         inline_offsets,
         inline_active: Vec::new(),
+        recursive: graph.recursive.clone(),
         lane_callback: false,
         pipe_stage: false,
         task_result: Some(out),
@@ -4355,6 +4563,7 @@ pub(super) fn emit_pipe_receive(
         program,
         inline_offsets,
         inline_active: vec![],
+        recursive: graph.recursive.clone(),
         lane_callback: false,
         pipe_stage: true,
         task_result: None,
