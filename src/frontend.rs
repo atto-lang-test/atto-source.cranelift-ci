@@ -783,6 +783,16 @@ impl<'a> Parser<'a> {
             // Distinguish contextual bangs from comparisons.
             let suffix = &self.input[self.pos..];
             let comparison = is_comparison_bang(suffix);
+            if matches!(self.current, Token::Word("lt" | "lifetime"))
+                && suffix
+                    .strip_prefix('!')
+                    .is_some_and(|rest| rest.trim_ascii_start().starts_with('('))
+            {
+                *failure = Some(("E_LIFETIME_CONTEXT", start..self.pos + 1));
+                return Err(format!(
+                    "E_LIFETIME_CONTEXT: declare lt! a in the signature and use lt=a on borrowed types at byte {start}"
+                ));
+            }
             if self.current == Token::Word("seq") && !comparison && b.get(self.pos) == Some(&b'!') {
                 self.pos += 1;
                 self.current = Token::Word("seq!");
@@ -7103,6 +7113,17 @@ end"#;
         // Comments are non-executable text and can contain a percent sign.
         assert!(parse("fnc main():int{return 42;} // 100% comment").is_ok());
     }
+    #[test]
+    fn lifetime_calls_have_a_distinct_diagnostic() {
+        for keyword in ["lt!", "lifetime!"] {
+            for gap in ["", " ", "\n"] {
+                let src = format!("fnc main():int{{ {keyword}{gap}(x,result); return 42; }}");
+                assert!(parse(&src).unwrap_err().contains("E_LIFETIME_CONTEXT"));
+            }
+        }
+        assert!(parse("fnc main():int{return 42;} // lt!(x, result)").is_ok());
+    }
+
     #[test]
     fn exceptional_bang_keywords_fail_closed_before_clif() {
         for op in ["trap!", "throw!", "raise!", "panic!"] {
