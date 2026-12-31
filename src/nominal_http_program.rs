@@ -2472,7 +2472,7 @@ fn live_before(
                 live.clear();
                 local_reads(value, &mut live);
             }
-            Instruction::SetField(_, _, _, receiver, value) => {
+            Instruction::SetField(_, _, _, receiver, value, _) => {
                 local_reads(receiver, &mut live);
                 local_reads(value, &mut live);
             }
@@ -3849,7 +3849,7 @@ fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
             | Instruction::Return(Some(value))
             | Instruction::Panic(value)
             | Instruction::Throw(value) => http_expression_ops(value, ops),
-            Instruction::SetField(_, _, _, receiver, value) => {
+            Instruction::SetField(_, _, _, receiver, value, _) => {
                 http_expression_ops(receiver, ops);
                 http_expression_ops(value, ops);
             }

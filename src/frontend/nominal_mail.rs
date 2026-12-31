@@ -85,11 +85,12 @@ impl Parser {
     pub(super) fn outside_method(&mut self, public: bool) -> Result<OutsideMethod, String> {
         self.need("(")?;
         let receiver_mut = self.eat("mut");
-        let owner = if self.eat("self") {
+        let targets = self.targets.len();
+        let (owner, type_parameters) = if self.eat("self") {
             self.need(":")?;
-            self.name()?
+            (self.name()?, self.type_parameters()?)
         } else {
-            let owner = self.name()?;
+            let owner = (self.name()?, self.type_parameters()?);
             if !self.eat("self") && receiver_mut {
                 return Err(error("a mutable receiver is written `mut self: Owner`"));
             }
@@ -114,8 +115,12 @@ impl Parser {
         self.need("{")?;
         let body = self.statements(&["}"], 0)?;
         self.need("}")?;
+        if !type_parameters.is_empty() {
+            self.no_targets_since(targets)?;
+        }
         Ok(OutsideMethod {
             owner,
+            type_parameters,
             public,
             receiver_mut,
             effects,
@@ -158,6 +163,8 @@ pub(super) fn actor_function(
     RawFunction {
         name,
         type_parameter: None,
+        type_parameters: Vec::new(),
+        copy: false,
         lifetimes: Vec::new(),
         public: false,
         receiver_mut: false,
@@ -187,6 +194,7 @@ pub(super) fn add_actor_field(fields: &mut Vec<RawField>, field: RawField) -> Re
 /// `using state...` clause, which only an actor can have.
 pub(super) struct OutsideMethod {
     pub(super) owner: String,
+    type_parameters: Vec<String>,
     public: bool,
     receiver_mut: bool,
     effects: Option<(bool, bool)>,
@@ -194,12 +202,21 @@ pub(super) struct OutsideMethod {
 }
 impl OutsideMethod {
     pub(super) fn add_to_actor(self, actor: &mut RawActor) -> Result<(), String> {
+        if !self.type_parameters.is_empty() {
+            return Err(error("E_GENERIC: actors have no type parameters"));
+        }
         let effects = self.effects.unwrap_or((true, self.receiver_mut));
         add_actor_member(&mut actor.members, self.function, effects)
     }
     pub(super) fn add_to_class(self, class: &mut RawClass) -> Result<(), String> {
         if self.effects.is_some() {
             return Err(error("E_STATE: a class method has no `using state` clause"));
+        }
+        if self.type_parameters != class.type_parameters {
+            return Err(error(format!(
+                "E_GENERIC: the receiver must repeat the type parameters of class {}",
+                class.name
+            )));
         }
         let mut method = self.function;
         if class

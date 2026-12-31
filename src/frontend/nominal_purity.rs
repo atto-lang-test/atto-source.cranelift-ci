@@ -32,7 +32,7 @@ impl<'a> Effects<'a> {
                     self.mark("local assignment");
                     self.value(value);
                 }
-                Instruction::SetField(_, _, _, receiver, value) => {
+                Instruction::SetField(_, _, _, receiver, value, _) => {
                     self.mark("field mutation");
                     self.value(receiver);
                     self.value(value);

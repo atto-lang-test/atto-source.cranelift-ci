@@ -713,6 +713,8 @@ impl Checker<'_> {
         let shape = self.declarations.actor_value_shape(result).ok();
         let layout = self.declarations.actor_value_layout(result)?;
         let signature = Signature {
+            checked_on_call: false,
+            copy: false,
             name: "$task".into(),
             unit: self.signature.unit,
             owner: None,

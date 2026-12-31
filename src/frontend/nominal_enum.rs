@@ -17,6 +17,15 @@ pub(super) struct RawEnum {
     public: bool,
     variants: Vec<(String, Vec<(Option<String>, TypeSyntax)>)>,
 }
+impl RawEnum {
+    pub(super) fn export(&self) -> (&str, bool) {
+        (&self.name, self.public)
+    }
+    pub(super) fn types_mut(&mut self) -> impl Iterator<Item = &mut TypeSyntax> {
+        let fields = self.variants.iter_mut().flat_map(|(_, fields)| fields);
+        fields.map(|(_, ty)| ty)
+    }
+}
 struct Variant {
     name: String,
     /// Field name (none for `Count: int`), its type and its cells.
@@ -75,6 +84,9 @@ enum PatternPayload {
 type Arm<T> = (Pattern, T);
 
 impl Pattern {
+    pub(super) fn guard_mut(&mut self) -> Option<&mut Expr> {
+        self.guard.as_mut()
+    }
     /// The arms `Ok(v)` and `Full(v)` are also read for built-in outcomes.
     pub(super) fn single(name: &str, binding: Option<String>) -> Self {
         Self {

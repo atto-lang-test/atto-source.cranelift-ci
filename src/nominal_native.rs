@@ -1756,7 +1756,7 @@ impl Lower<'_, '_> {
                     self.builder.switch_to_block(join);
                     self.builder.seal_block(join);
                 }
-                Instruction::SetField(class, field, ty, receiver, rhs) => {
+                Instruction::SetField(class, field, ty, receiver, rhs, moved) => {
                     let receiver = self.expression(receiver)?;
                     let value = self.expression(rhs)?;
                     let schema = constant(self.builder, *class as i64 + 1);
@@ -1770,7 +1770,7 @@ impl Lower<'_, '_> {
                         // generation before the record can publish replacement.
                         self.writable_array(value)?;
                         let (region, token) = self.writable_array(current)?;
-                        Some((current, region, token))
+                        (!moved).then_some((current, region, token))
                     } else {
                         None
                     };
@@ -2015,7 +2015,7 @@ fn collect_code(code: &[Instruction], texts: &mut BTreeMap<String, ()>, calls: &
                 collect_expr(array, texts, calls);
                 collect_code(body, texts, calls);
             }
-            Instruction::SetField(_, _, _, receiver, value) => {
+            Instruction::SetField(_, _, _, receiver, value, _) => {
                 collect_expr(receiver, texts, calls);
                 collect_expr(value, texts, calls);
             }

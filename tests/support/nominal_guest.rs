@@ -65,9 +65,9 @@ int64_t ores_string_concat(void) { abort(); }
 int64_t ores_string_equal(int64_t left, int64_t right) { return texts[left - 1][0] == texts[right - 1][0]; }
 int64_t ores_string_starts_with(void) { abort(); }
 int64_t ores_string_replace_literal(void) { abort(); }
-static int64_t arrays[64][64], sizes[64], arrays_used;
+static int64_t arrays[64][64], sizes[64], dropped[64], arrays_used;
 static int64_t array(int64_t handle) {
-    if (handle < 1 || handle > arrays_used) abort();
+    if (handle < 1 || handle > arrays_used || dropped[handle - 1]) abort();
     return handle - 1;
 }
 int32_t oreslang_int_array_try_region_open(void **region) { static int one; *region = &one; return 0; }
@@ -93,7 +93,7 @@ void oreslang_int_array_set(void *region, int64_t handle, int64_t index, int64_t
     if (index < 0 || index >= sizes[at]) abort();
     arrays[at][index] = value;
 }
-void oreslang_int_array_drop(void *region, int64_t handle) { (void)region; array(handle); }
+void oreslang_int_array_drop(void *region, int64_t handle) { (void)region; dropped[array(handle)] = 1; }
 int32_t oreslang_nominal_entry_v1(int64_t *);
 int main(void) {
     int64_t value = -77;
