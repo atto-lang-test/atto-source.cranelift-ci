@@ -481,6 +481,7 @@ enum LocalStorage {
 struct PreparedOutput {
     ty: Ty,
     stderr: bool,
+    newline: bool,
 }
 
 fn tail_output(function: &Function) -> Option<PreparedOutput> {
@@ -492,11 +493,12 @@ fn tail_output(function: &Function) -> Option<PreparedOutput> {
     }
     match &function.body[function.body.len() - 2..] {
         [
-            Instruction::Eval(Guest::Print(ty, stderr, _)),
+            Instruction::Eval(Guest::Print(ty, stderr, newline, _)),
             Instruction::Return(None),
         ] => Some(PreparedOutput {
             ty: *ty,
             stderr: *stderr,
+            newline: *newline,
         }),
         _ => None,
     }
@@ -886,7 +888,13 @@ impl Lower<'_, '_> {
         self.builder.switch_to_block(done);
         self.builder.seal_block(done);
     }
-    fn print(&mut self, ty: Ty, stderr: bool, value: Value) -> Result<Value, String> {
+    fn print(
+        &mut self,
+        ty: Ty,
+        stderr: bool,
+        newline: bool,
+        value: Value,
+    ) -> Result<Value, String> {
         if self.imports.http.is_some() {
             return Err("E_HTTP_STDIO_CONTINUATION_UNIMPLEMENTED".into());
         }
@@ -919,6 +927,9 @@ impl Lower<'_, '_> {
             .ins()
             .load(I64, MemFlagsData::new(), length_slot, 0);
         self.write_all(write, fd, ptr, length);
+        if !newline {
+            return Ok(constant(self.builder, 0));
+        }
         let newline = self
             .texts
             .get("\n")
@@ -1477,9 +1488,9 @@ impl Lower<'_, '_> {
                 guard(self.builder, valid, self.fail);
                 result
             }
-            Guest::Print(ty, stderr, value) => {
+            Guest::Print(ty, stderr, newline, value) => {
                 let value = self.expression(value)?;
-                self.print(*ty, *stderr, value)?
+                self.print(*ty, *stderr, *newline, value)?
             }
             Guest::TextCodepoints(receiver) => {
                 let text = self.expression(receiver)?;
@@ -1910,7 +1921,7 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
         | Guest::TextCodepoints(value)
         | Guest::SumTest(_, _, value)
         | Guest::SumUnwrap(_, _, value)
-        | Guest::Print(_, _, value)
+        | Guest::Print(_, _, _, value)
         | Guest::ToText(_, value)
         | Guest::InterfaceCast(value)
         | Guest::Await(_, value)
@@ -2170,7 +2181,7 @@ fn emit_function(
         if lower.statements(&function.body[..split])? {
             return Err("E_HTTP_STDIO_PREPARE_EARLY_RETURN".into());
         }
-        let Instruction::Eval(Guest::Print(_, _, value)) = &function.body[split] else {
+        let Instruction::Eval(Guest::Print(_, _, _, value)) = &function.body[split] else {
             return Err("E_HTTP_STDIO_PREPARE".into());
         };
         let prepared = lower.expression(value)?;

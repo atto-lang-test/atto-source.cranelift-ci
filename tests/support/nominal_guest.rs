@@ -71,6 +71,9 @@ static int64_t find_text(int64_t text, int64_t part, int64_t from) {
         if (!memcmp(texts[text - 1].data + at, texts[part - 1].data, (size_t)size)) return at;
     return -1;
 }
+int32_t ores_string_region_view(int64_t text, const char **data, int64_t *size) {
+    *data = texts[text - 1].data; *size = texts[text - 1].size; return 1;
+}
 int64_t ores_string_contains_literal(int64_t text, int64_t part) { return find_text(text, part, 0) >= 0; }
 int64_t ores_string_from_i64(void) { abort(); }
 int64_t ores_string_from_bool(void) { abort(); }
@@ -175,6 +178,16 @@ pub fn run(source: &str) -> Option<i64> {
 
 /// `None` is a checked guest failure.
 pub fn run_package(source: &str, others: &[(&str, &str)]) -> Option<i64> {
+    let printed = print(source, others)?;
+    Some(printed.trim().parse().unwrap())
+}
+
+/// Everything the program prints, ending with the value of `main`.
+pub fn output(source: &str) -> String {
+    print(source, &[]).expect("checked guest failure")
+}
+
+fn print(source: &str, others: &[(&str, &str)]) -> Option<String> {
     let object =
         compile_package(source, others).unwrap_or_else(|error| panic!("{source}\n{error}"));
     let directory = scratch();
@@ -198,6 +211,5 @@ pub fn run_package(source: &str, others: &[(&str, &str)]) -> Option<i64> {
         return None;
     }
     assert!(out.status.success(), "{source}\n{out:?}");
-    let printed = String::from_utf8(out.stdout).unwrap();
-    Some(printed.trim().parse().unwrap())
+    Some(String::from_utf8(out.stdout).unwrap())
 }

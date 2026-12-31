@@ -144,7 +144,7 @@ impl<'a> Effects<'a> {
                     self.value(payload);
                 }
             }
-            Value::Print(_, _, operand) => {
+            Value::Print(_, _, _, operand) => {
                 self.mark("stdio output");
                 self.value(operand);
             }

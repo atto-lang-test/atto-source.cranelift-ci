@@ -207,6 +207,8 @@ struct RawInterfaceMethod {
 #[derive(Clone)]
 struct RawConstructor {
     public: bool,
+    /// Written `private`: only the class itself may call it.
+    class_only: bool,
     params: Vec<Parameter>,
     body: Vec<Stmt>,
 }
@@ -339,6 +341,32 @@ enum Stmt {
     Eval(Expr),
 }
 
+/// Whether every path through a guard failure block leaves the guard. A jump that
+/// ends the block acts on a loop around the guard; an inner loop keeps its own.
+fn leaves_guard(body: &[Stmt]) -> bool {
+    match body.last() {
+        Some(Stmt::Return(_) | Stmt::Break | Stmt::Continue) => true,
+        Some(Stmt::If(_, yes, no)) => leaves_guard(yes) && leaves_guard(no),
+        _ => false,
+    }
+}
+/// Whether a statement can leave the block by failing, which is not a guard exit.
+fn fails(statement: &Stmt) -> bool {
+    match statement {
+        Stmt::Throw(_) | Stmt::Panic(_) => true,
+        Stmt::If(_, yes, no) => yes.iter().chain(no).any(fails),
+        Stmt::Loop(body) | Stmt::For(_, _, _, body) | Stmt::ForEach(_, _, body) => {
+            body.iter().any(fails)
+        }
+        Stmt::ActorMatch(_, arms) => arms.iter().any(|arm| arm.2.iter().any(fails)),
+        Stmt::TryWriteMatch(_, arms) => arms.iter().any(|arm| arm.2.iter().any(fails)),
+        Stmt::EnumMatch(_, arms) => arms.iter().any(|arm| arm.1.iter().any(fails)),
+        // The body's own `throw!` is caught.
+        Stmt::Try(_, _, catch) => catch.iter().any(fails),
+        _ => false,
+    }
+}
+
 struct RawUnit {
     namespace: Option<String>,
     module: Option<(String, bool)>,
@@ -383,9 +411,10 @@ struct Parser {
     in_constructor: bool,
 }
 impl Parser {
-    fn new(source: &str) -> Result<Self, String> {
+    fn new(source: &str, imports: &[LinkedUnit]) -> Result<Self, String> {
+        let modules = imports.iter().map(|unit| unit.local_name.as_str());
         Ok(Self {
-            tokens: lex(source)?,
+            tokens: crate::module_names::normalize(lex(source)?, modules).map_err(error)?,
             at: 0,
             guard_binding: None,
             targets: Vec::new(),
@@ -428,7 +457,7 @@ impl Parser {
             .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
             || !value
                 .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
             || matches!(
                 value,
                 "define"
@@ -443,6 +472,7 @@ impl Parser {
                     | "return"
                     | "if"
                     | "do"
+                    | "guard"
                     | "else"
                     | "elif"
                     | "fi"
@@ -1156,6 +1186,32 @@ impl Parser {
             Ok(Stmt::If(condition, yes, no))
         }
     }
+    /// `guard test, test { ... }` or `guard test, test else ... end`: an `if` on the
+    /// failed tests whose block leaves on every path (atto-spec 29).
+    fn guard_statement(&mut self, depth: usize) -> Result<Stmt, String> {
+        let mut test = self.expr(0, 0)?;
+        while self.eat(",") {
+            test = Expr::Binary("&&".into(), Box::new(test), Box::new(self.expr(0, 0)?));
+        }
+        let end = if self.eat("else") {
+            "end"
+        } else {
+            self.need("{")?;
+            "}"
+        };
+        let failure = self.statements(&[end], depth + 1)?;
+        self.need(end)?;
+        if !leaves_guard(&failure) || failure.iter().any(fails) {
+            return Err(error(
+                "E_GUARD: every path of a guard failure block must end with return, or with break or continue for a loop around the guard",
+            ));
+        }
+        Ok(Stmt::If(
+            Expr::Prefix("!".into(), Box::new(test)),
+            failure,
+            Vec::new(),
+        ))
+    }
     fn binding_decl(&mut self) -> Result<Stmt, String> {
         let flavor = if self.eat("let") {
             if self.eat("mut") {
@@ -1359,18 +1415,24 @@ impl Parser {
                 self.need(";")?;
                 Stmt::Panic(failure)
             } else if self.eat("return") || self.eat("^") {
-                let value = if self.peek() == ";" {
+                let void = self.eat("void");
+                let value = if void || self.peek() == ";" {
                     None
                 } else {
                     Some(self.expr(0, 0)?)
                 };
                 // `return match ... end` is closed by its own `end`.
-                if !matches!(value, Some(Expr::Match(..))) || self.peek() == ";" {
+                if !self.eat(";")
+                    && !matches!(value, Some(Expr::Match(..)))
+                    && !(void && terminators.contains(&self.peek()))
+                {
                     self.need(";")?;
                 }
                 Stmt::Return(value)
             } else if self.eat("if") {
                 self.branch(depth)?
+            } else if self.eat("guard") {
+                self.guard_statement(depth)?
             } else {
                 let expr = self.expr(0, 0)?;
                 self.need(";")?;
@@ -1585,9 +1647,7 @@ impl Parser {
         let mut constructor = None;
         while !self.eat("end") {
             let member_public = self.eat("pub");
-            if !member_public {
-                self.eat("private");
-            }
+            let class_only = !member_public && self.eat("private");
             if matches!(self.peek(), "val" | "final" | "let") {
                 let mutable = self.eat("let");
                 let permits_mut = mutable || self.eat("val");
@@ -1631,6 +1691,7 @@ impl Parser {
                 self.need("}")?;
                 constructor = Some(RawConstructor {
                     public: member_public,
+                    class_only,
                     params,
                     body,
                 });
@@ -2130,7 +2191,7 @@ impl ModuleGraph {
             if let Some(index) = self.libraries.get(&unit.exported_name).copied() {
                 return Ok(index);
             }
-            let mut parsed = Parser::new(&unit.source)?.unit(true, false)?;
+            let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(true, false)?;
             parsed.provider = match unit.exported_name.as_str() {
                 "fs" => Some(cli::Provider::Fs),
                 "http" => Some(cli::Provider::HttpClient),
@@ -2156,7 +2217,7 @@ impl ModuleGraph {
             return Ok(index);
         }
         let module = unit.kind == LinkedImportKind::Module;
-        let mut parsed = Parser::new(&unit.source)?.unit(module, false)?;
+        let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(module, false)?;
         Self::validate_export(&parsed, unit)?;
         parsed.imports = self.imports(&unit.imports)?;
         let index = self.units.len();
@@ -2489,7 +2550,8 @@ pub(crate) enum Value {
     InterfaceCast(Box<Value>),
     /// The class and function of each implementation, the receiver, arguments.
     InterfaceCall(Vec<(usize, usize)>, Box<Value>, Vec<Value>),
-    Print(Ty, bool, Box<Value>),
+    /// Writes a value: whether to stderr, and whether to end the line.
+    Print(Ty, bool, bool, Box<Value>),
     ToText(Ty, Box<Value>),
     Process(ProcessOp),
     Http(HttpOp, Vec<Value>),
@@ -2795,6 +2857,7 @@ struct Declarations {
     called_copies: RefCell<BTreeSet<usize>>,
     static_names: HashMap<(usize, String, usize), usize>,
     constructors: HashMap<usize, usize>,
+    class_only_constructors: HashSet<usize>,
     array_types: RefCell<Vec<Ty>>,
     product_types: RefCell<Vec<(Ty, usize)>>,
     option_types: RefCell<Vec<Ty>>,
@@ -3802,6 +3865,7 @@ impl Declarations {
             called_copies: RefCell::new(BTreeSet::new()),
             static_names: HashMap::new(),
             constructors: HashMap::new(),
+            class_only_constructors: HashSet::new(),
             array_types: RefCell::new(Vec::new()),
             product_types: RefCell::new(Vec::new()),
             option_types: RefCell::new(Vec::new()),
@@ -4029,6 +4093,9 @@ impl Declarations {
                     )?;
                     result.functions[index].constructor = Some(id);
                     result.constructors.insert(id, index);
+                    if constructor.class_only {
+                        result.class_only_constructors.insert(id);
+                    }
                 }
                 // An interface call may reach every method.
                 let on_call = class.copy && class.implements.is_empty();
@@ -5850,7 +5917,10 @@ impl Checker<'_> {
                 };
                 if let Some(constructor) = self.declarations.constructors.get(&class).copied() {
                     let signature = &self.declarations.functions[constructor];
-                    if !signature.public && self.signature.owner != Some(class) {
+                    // Like a function, a constructor without `pub` belongs to its module.
+                    let own_module = signature.unit == self.signature.unit
+                        && !self.declarations.class_only_constructors.contains(&class);
+                    if !signature.public && !own_module && self.signature.owner != Some(class) {
                         return Err(error("private explicit constructor"));
                     }
                     if arguments.len() != signature.params.len() {
@@ -6552,7 +6622,7 @@ impl Checker<'_> {
                     return self.actor_member_call(scope, name, args);
                 }
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "stdio")
-                    && matches!(name.as_str(), "println" | "log")
+                    && matches!(name.as_str(), "print" | "println" | "log")
                 {
                     if self.state_guard.is_some() {
                         return Err(error("stdio output cannot park while holding a state loan"));
@@ -6568,7 +6638,7 @@ impl Checker<'_> {
                     self.uses_text = true;
                     return Ok(TypedValue::plain(
                         Ty::Void,
-                        Value::Print(value.ty, false, Box::new(value.value)),
+                        Value::Print(value.ty, false, name != "print", Box::new(value.value)),
                     ));
                 }
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "String")
@@ -8523,7 +8593,7 @@ fn checked(
     mut report: Option<&mut BorrowReport<'_>>,
 ) -> Result<Option<Program>, String> {
     let mut graph = ModuleGraph::default();
-    let mut root = Parser::new(source)?.unit(false, !require_entry)?;
+    let mut root = Parser::new(source, imports)?.unit(false, !require_entry)?;
     let library_module = root.module.is_some();
     if !require_entry
         && !library_module
@@ -9779,7 +9849,7 @@ mod library_checks {
         let canonical = "use namespace nats.core; pub fnc main(): int { return 0; }";
         let alternate = "namespace nats.core; pub fnc main(): int { return 0; }";
         for source in [canonical, alternate] {
-            let unit = Parser::new(source).unwrap().unit(false, false).unwrap();
+            let unit = Parser::new(source, &[]).unwrap().unit(false, false).unwrap();
             assert_eq!(unit.namespace.as_deref(), Some("nats.core"));
             assert!(check(source, &[]).is_ok());
         }
