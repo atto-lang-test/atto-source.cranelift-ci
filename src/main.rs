@@ -692,6 +692,7 @@ fn run() -> Result<(), String> {
             .lock()
             .write_all(&object)
             .map_err(|error| error.to_string());
+    }
     // Explicit hosted profile. Only a closed counter graph may use its
     // bounded stdout and worker operations. Other imports still go through
     // the scalar envelope and package-authorized linker below.
