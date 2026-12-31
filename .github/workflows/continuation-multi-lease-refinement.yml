@@ -6,6 +6,11 @@ on:
     paths: ['verification/continuation_multi_lease_refinement.rs', 'src/select_continuation_fence.rs', '.github/workflows/continuation-multi-lease-refinement.yml']
 permissions:
   contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: continuation-multi-lease-refinement-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   refinement:
     runs-on: ubuntu-24.04
