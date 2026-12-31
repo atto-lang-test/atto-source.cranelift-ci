@@ -1,7 +1,7 @@
 //! `atto_source_mail_schema_table_v1`: the state fields and migration blocks of
 //! every general actor, in descriptor order. A runtime that loads another
 //! version of an actor reads it to decide how old state becomes new state
-//! (NativeSourceMailMigrationV1.h). Every word is 8 bytes unless noted.
+//! (AttoSourceActorUpgradeV1.h). Every word is 8 bytes unless noted.
 use super::actor_v2::{data, put32, put64};
 use super::mail::export;
 use super::*;
