@@ -35,6 +35,8 @@ fn invoke(source: &str, mode: &str) -> std::process::Output {
 fn canonical_and_legacy_library_imports_are_rejected_before_ir() {
     for spec in [
         "atto.core/numeric",
+        "atto.core/counter_math",
+        "atto.std/sharded_counter",
         "atto.core/numeric.atto",
         "atto.alloc/byte_region",
         "atto.std/fs",
