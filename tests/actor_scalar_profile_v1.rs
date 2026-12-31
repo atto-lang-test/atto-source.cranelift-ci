@@ -20,12 +20,12 @@ const V1: &str = "
 define actor Counter as
   let int count;
   on_start(): void {
-    self.count = 5;
+    self.handle_state(critical-write |s| -> { s.count = 5; });
     return;
   }
   receive(ActorMail<int> mail): void {
-    self.count = self.count + mail.value;
-    self.send(self.count);
+    self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+    self.send(self.handle_state(critical-read |s| -> s.count));
     return;
   }
 end
@@ -36,12 +36,12 @@ const V2: &str = "
 define actor Counter as
   let int count;
   on_start(): void {
-    self.count = 999;
+    self.handle_state(critical-write |s| -> { s.count = 999; });
     return;
   }
   receive(ActorMail<int> mail): void {
-    self.count = self.count + mail.value + 100;
-    self.send(self.count);
+    self.handle_state(critical-write |s| -> { s.count = s.count + mail.value + 100; });
+    self.send(self.handle_state(critical-read |s| -> s.count));
     return;
   }
 end
@@ -52,8 +52,8 @@ define actor Counter as
   let int count;
   let int bonus = 1000;
   receive(ActorMail<int> mail): void {
-    self.count = self.count + mail.value;
-    self.send(self.count + self.bonus);
+    self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+    self.send(self.handle_state(critical-read |s| -> s.count + s.bonus));
     return;
   }
 end
@@ -120,21 +120,21 @@ fn refused_upgrades_leave_v1_serving(build: Build) {
 define actor Counter as
   let int count;
   let int seen;
-  on_start(): void { self.seen = 0; return; }
-  receive(ActorMail<int> mail): void { self.count = self.count + mail.value; self.send(self.count); return; }
+  on_start(): void { self.handle_state(critical-write |s| -> { s.seen = 0; }); return; }
+  receive(ActorMail<int> mail): void { self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; }); self.send(self.handle_state(critical-read |s| -> s.count)); return; }
 end", UpgradeStatus::Shape, "has no compile-time constant initializer"),
         ("new field whose literal on_start replaces", "
 define actor Counter as
   let int count;
   let int seen = 3;
-  on_start(): void { self.seen = 0; return; }
-  receive(ActorMail<int> mail): void { self.count = self.count + mail.value; self.send(self.count); return; }
+  on_start(): void { self.handle_state(critical-write |s| -> { s.seen = 0; }); return; }
+  receive(ActorMail<int> mail): void { self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; }); self.send(self.handle_state(critical-read |s| -> s.count)); return; }
 end", UpgradeStatus::Shape, "is set by on_start"),
         ("rename reports the removed field", "
 define actor Counter as
   let int total;
-  on_start(): void { self.total = 0; return; }
-  receive(ActorMail<int> mail): void { self.total = self.total + mail.value; self.send(self.total); return; }
+  on_start(): void { self.handle_state(critical-write |s| -> { s.total = 0; }); return; }
+  receive(ActorMail<int> mail): void { self.handle_state(critical-write |s| -> { s.total = s.total + mail.value; }); self.send(self.handle_state(critical-read |s| -> s.total)); return; }
 end", UpgradeStatus::Shape, "removed field count"),
         ("actor type change", "
 define actor Gauge as
@@ -145,8 +145,8 @@ end", UpgradeStatus::Identity, "actor type changed"),
         ("let -> val flip carries", "
 define actor Counter as
   val int count;
-  on_start(): void { self.count = 0; return; }
-  receive(ActorMail<int> mail): void { self.send(self.count + mail.value); return; }
+  on_start(): void { self.handle_state(critical-write |s| -> { s.count = 0; }); return; }
+  receive(ActorMail<int> mail): void { self.send(self.handle_state(critical-read |s| -> s.count + mail.value)); return; }
 end", UpgradeStatus::Ok, ""),
     ];
     for (label, source, expected, needle) in cases {
@@ -209,7 +209,7 @@ fn the_profile_stays_closed(build: Build) {
         ),
         (
             "val reassigned",
-            "define actor C as val int a = 0; receive(ActorMail<int> mail): void { self.a = 1; return; } end",
+            "define actor C as val int a = 0; receive(ActorMail<int> mail): void { self.handle_state(critical-write |s| -> { s.a = 1; }); return; } end",
         ),
         (
             "comment",
@@ -217,11 +217,11 @@ fn the_profile_stays_closed(build: Build) {
         ),
         (
             "unknown field",
-            "define actor C as let int a = 0; receive(ActorMail<int> mail): void { self.b = 1; return; } end",
+            "define actor C as let int a = 0; receive(ActorMail<int> mail): void { self.handle_state(critical-write |s| -> { s.b = 1; }); return; } end",
         ),
         (
             "block in expression",
-            "define actor C as let int a = 0; receive(ActorMail<int> mail): void { self.a = { 1 }; return; } end",
+            "define actor C as let int a = 0; receive(ActorMail<int> mail): void { self.handle_state(critical-write |s| -> { s.a = { 1 }; }); return; } end",
         ),
         (
             "colliding field name",
@@ -233,7 +233,7 @@ fn the_profile_stays_closed(build: Build) {
     // An uninitialized field is legal for an upgrade-only candidate (it is
     // carried), but a fresh incarnation must initialize every field.
     let carried_only =
-        build("define actor C as let int a; receive(ActorMail<int> mail): void { self.send(self.a); return; } end")
+        build("define actor C as let int a; receive(ActorMail<int> mail): void { self.send(self.handle_state(critical-read |s| -> s.a)); return; } end")
             .unwrap();
     assert!(
         ScalarActorV1::spawn(carried_only).is_err(),
@@ -260,8 +260,8 @@ define actor Counter as
   let int bonus;
   let int count;
   receive(ActorMail<int> mail): void {
-    self.count = self.count + mail.value;
-    self.send(self.count + self.bonus + self.extra);
+    self.handle_state(critical-write |s| -> { s.count = s.count + mail.value; });
+    self.send(self.handle_state(critical-read |s| -> s.count + s.bonus + s.extra));
     return;
   }
 end";
@@ -503,7 +503,7 @@ fn the_build_time_upgrade_verdict_equals_the_live_one() {
         let start: String = ["a", "b"]
             .iter()
             .filter(|name| source.contains(&format!("int {name}")))
-            .map(|name| format!("self.{name} = 3; "))
+            .map(|name| format!("self.handle_state(critical-write |s| -> {{ s.{name} = 3; }}); "))
             .collect();
         let on_start = format!("on_start(): void {{ {start}return; }} receive(");
         jit(&source.replace("receive(", &on_start))
@@ -786,5 +786,97 @@ fn damaged_migration_manifests_are_refused() {
     ] {
         assert_ne!(&bad, m, "{label}: the case changes nothing");
         assert!(load(&bad, &library).is_err(), "{label} must be refused");
+    }
+}
+
+/// Every actor, serial ones included, reaches its state through a guard.
+#[test]
+fn state_is_reached_only_through_guards() {
+    let actor = |kind: &str, start: &str, receive: &str| {
+        format!(
+            "define {kind}actor C as let int a = 0; let int b = 0; on_start(): void {{ {start} return; }} \
+             receive(ActorMail<int> mail): void {{ {receive} return; }} end"
+        )
+    };
+    const WRITE: &str =
+        "self.handle_state(critical-write |s| -> { s.a = s.a + mail.value; s.b = s.a * 2; });";
+    const READ: &str = "self.handle_state(critical-read |s| -> s.a * 100 + s.b)";
+    for kind in ["", "serial "] {
+        for (receive, reply) in [
+            (format!("{WRITE} self.send({READ});"), 306),
+            (
+                format!("{WRITE} self.send(1 - {READ} * (2 + mail.value));"),
+                1 - 306 * 5,
+            ),
+        ] {
+            let code = ActorGenerationV1::compile_jit(&actor(kind, "", &receive)).unwrap();
+            assert_eq!(deliver(&mut ScalarActorV1::spawn(code).unwrap(), 3), reply);
+        }
+        for (start, receive, needle) in [
+            ("self.a = 1;", "", "E_SEALED: actor state 'a'"),
+            ("", "self.b = 1;", "E_SEALED: actor state 'b'"),
+            ("", "self.send(self.a);", "E_SEALED: actor state 'a'"),
+            (
+                "",
+                "self.send(1 + self.handle_state(critical-read |s| -> s.a) + self.b);",
+                "E_SEALED: actor state 'b'",
+            ),
+            (
+                "",
+                "self.handle_state(critical-write |s| -> { s.a = self.b; });",
+                "may not use self",
+            ),
+            (
+                "",
+                "self.handle_state(critical-write |s| -> { s.a = self.handle_state(critical-read |t| -> t.b); });",
+                "may not use self",
+            ),
+            (
+                "",
+                "self.handle_state(critical-write |s| -> { s.a = s; });",
+                "may only name a field",
+            ),
+            (
+                "",
+                "self.handle_state(critical-write |s| -> { s.c = 1; });",
+                "unknown field c",
+            ),
+            (
+                "",
+                "self.handle_state(critical-write |s| -> { s.a = 1; }); self.send(s.a);",
+                "",
+            ),
+            (
+                "",
+                "self.handle_state(critical-read |s| -> { s.a = 1; });",
+                "expected `critical-write`",
+            ),
+            (
+                "",
+                "self.send(self.handle_state(critical-write |s| -> s.a));",
+                "expected `critical-read`",
+            ),
+            (
+                "",
+                "self.handle_state(critical - write |s| -> { s.a = 1; });",
+                "expected `critical-write`",
+            ),
+            (
+                "",
+                "self.handle_state(critical |s| -> { s.a = 1; });",
+                "expected `critical-write`",
+            ),
+            (
+                "",
+                "self.send(self.handle_state(critical-read |s| -> ));",
+                "malformed expression",
+            ),
+        ] {
+            let source = actor(kind, start, receive);
+            match ActorGenerationV1::compile_jit(&source) {
+                Err(why) => assert!(why.contains(needle), "{source}: {why}"),
+                Ok(_) => panic!("compiled: {source}"),
+            }
+        }
     }
 }
