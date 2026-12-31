@@ -4491,6 +4491,27 @@ mod tests {
         let program = nominal_frontend::parse(&source, &[]).expect("typed actor source");
         let object = super::super::emit(&program).expect("native actor object");
         assert!(object.len() > 1000);
+
+        // A bare handle_state is the same intrinsic, also when the file has a
+        // function of that name; it never reaches that function or an import.
+        let bare = source.replace("self.handle_state(", "handle_state(");
+        assert_ne!(bare, source);
+        let outside = "fnc handle_state(int x): int { return x; }\n";
+        for text in [bare.clone(), format!("{outside}{bare}")] {
+            let program = nominal_frontend::parse(&text, &[]).expect("bare handle_state");
+            let bare_object = super::super::emit(&program).expect("native actor object");
+            assert!(bare_object.len() > 1000);
+        }
+        for wrong in [
+            "handle_state(1)",
+            "imports::handle_state(critical-read |s| -> s.count)",
+        ] {
+            let text = format!(
+                "{outside}{}",
+                bare.replace("await sleep(1ms);", &format!("val z = {wrong};"))
+            );
+            assert!(nominal_frontend::parse(&text, &[]).is_err(), "{wrong}");
+        }
     }
 
     #[test]
