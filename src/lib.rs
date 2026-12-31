@@ -144,3 +144,15 @@ pub mod stdin_byte_framer;
 pub mod stdin_descriptor_broker;
 /// Trusted owner-lane stdin descriptor lease; not native guest lowering.
 pub mod stdin_lease_host;
+
+/// Fixed-capacity trusted native host ready queues; not guest lowering.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ready_lanes_host;
+
+/// Trusted host pending index; caller owns synchronization and admission.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pending_index_host;
+
+/// Trusted native wake admission; not guest lowering or scheduler integration.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod wake_lanes_host;
