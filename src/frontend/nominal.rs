@@ -340,6 +340,9 @@ pub(crate) enum SupervisorSelection {
     Workers,
 }
 
+/// One arm of a channel write or `Result` match: tag, binding and body.
+type OutcomeArm = (i64, Option<String>, Vec<Stmt>);
+
 #[derive(Clone, Debug)]
 struct SelectArmSyntax {
     future: bool,
@@ -377,7 +380,7 @@ enum Stmt {
     Panic(Expr),
     Throw(Expr),
     ActorMatch(Expr, Vec<(TypeSyntax, String, Vec<Stmt>)>),
-    TryWriteMatch(Expr, Vec<(i64, Option<String>, Vec<Stmt>)>),
+    TryWriteMatch(Expr, Vec<OutcomeArm>),
     EnumMatch(Expr, Vec<(enums::Pattern, Vec<Stmt>)>),
     WriteChannel(Expr, Expr),
     Cooperate,
@@ -456,6 +459,13 @@ struct Parser {
     elided_borrow_result: bool,
     in_constructor: bool,
 }
+/// Whether a token is 2^63, which is an int only after a minus sign.
+fn is_minimum_magnitude(token: &str) -> bool {
+    token.starts_with(|c: char| c.is_ascii_digit())
+        && crate::frontend::integer_digits(token)
+            .is_ok_and(|digits| digits.parse() == Ok(i64::MIN.unsigned_abs()))
+}
+
 impl Parser {
     fn new(source: &str, imports: &[LinkedUnit]) -> Result<Self, String> {
         let modules = imports.iter().map(|unit| unit.local_name.as_str());
@@ -1063,6 +1073,15 @@ impl Parser {
         } else if self.eat("new") {
             let ty = self.ty(0)?;
             Expr::New(ty, self.arguments(depth + 1)?)
+        } else if self.peek() == "-"
+            && self
+                .tokens
+                .get(self.at + 1)
+                .is_some_and(|token| is_minimum_magnitude(token))
+        {
+            // The magnitude alone does not fit in an int; with its sign it does.
+            self.at += 2;
+            Expr::Int(i64::MIN)
         } else if matches!(
             self.peek(),
             "!" | "not"
@@ -1504,6 +1523,8 @@ impl Parser {
                 let failure = self.expr(0, 0)?;
                 self.need(";")?;
                 Stmt::Panic(failure)
+            } else if let Some(statement) = self.return_match_blocks(depth)? {
+                statement
             } else if self.eat("return") || self.eat("^") {
                 let void = self.eat("void");
                 let value = if void || self.peek() == ";" {
@@ -1533,10 +1554,7 @@ impl Parser {
         Ok(body)
     }
     /// The arms of a channel write outcome or a `Result`.
-    fn outcome_arms(
-        &mut self,
-        depth: usize,
-    ) -> Result<Vec<(i64, Option<String>, Vec<Stmt>)>, String> {
+    fn outcome_arms(&mut self, depth: usize) -> Result<Vec<OutcomeArm>, String> {
         let result_arms = self
             .tokens
             .get(self.at + 1)
@@ -1573,6 +1591,47 @@ impl Parser {
         }
         self.eat(";");
         Ok(arms)
+    }
+    /// `return match v over on P -> { return a; } ... end`. Every arm leaves the
+    /// function with its own `return`, so this is the statement match. The
+    /// first arm decides: `None` leaves any other statement unread.
+    fn return_match_blocks(&mut self, depth: usize) -> Result<Option<Stmt>, String> {
+        let start = self.at;
+        if !matches!(self.peek(), "return" | "^")
+            || self
+                .tokens
+                .get(start + 1)
+                .is_none_or(|token| token != "match")
+        {
+            return Ok(None);
+        }
+        self.at += 2;
+        let block = self.expr(0, 0).is_ok()
+            && self.eat("over")
+            && self.peek() == "on"
+            && self.pattern().is_ok()
+            && self.peek() == "{";
+        self.at = start;
+        if !block {
+            return Ok(None);
+        }
+        self.at += 2;
+        let statement = self.match_statement(depth)?;
+        let bodies: Vec<&Vec<Stmt>> = match &statement {
+            Stmt::TryWriteMatch(_, arms) => arms.iter().map(|arm| &arm.2).collect(),
+            Stmt::EnumMatch(_, arms) => arms.iter().map(|arm| &arm.1).collect(),
+            _ => Vec::new(),
+        };
+        if bodies.is_empty()
+            || !bodies
+                .iter()
+                .all(|body| matches!(body.last(), Some(Stmt::Return(Some(_)))))
+        {
+            return Err(error(
+                "each block arm of a returned match must end with return and a value",
+            ));
+        }
+        Ok(Some(statement))
     }
     /// A statement match, after the word `match`.
     fn match_statement(&mut self, depth: usize) -> Result<Stmt, String> {
