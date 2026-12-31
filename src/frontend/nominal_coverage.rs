@@ -133,6 +133,14 @@ impl Parser {
         plan.next = Ordinals::default();
         Some(plan.hit("function", String::new(), token))
     }
+    /// Where the next statement is reported: `do if` and `do match` after `do`.
+    pub(super) fn cover_head(&self) -> usize {
+        let conditional = matches!(
+            self.peek_at(self.at + 1),
+            "if" | "ifnot" | "unless" | "match"
+        );
+        self.at + usize::from(self.peek() == "do" && conditional)
+    }
     pub(super) fn cover_statement(&mut self, token: usize) -> Option<Stmt> {
         let plan = self.cover.as_mut()?;
         let key = format!("/site/{}", plan.next.statement);
@@ -140,8 +148,12 @@ impl Parser {
         let throws = self.tokens.get(token).is_some_and(|word| word == "throw!");
         Some(plan.hit(if throws { "error" } else { "region" }, key, token))
     }
-    /// An expression statement is reported where its value is.
+    /// An expression statement is reported where its value is, but output at
+    /// its `stdio`.
     pub(super) fn cover_expression(&mut self, start: usize) {
+        if self.peek_at(start) == "stdio" {
+            return;
+        }
         let at = self.cover_condition(start);
         if let Some(plan) = self.cover.as_mut()
             && let (Some(site), Some(&position)) = (plan.sites.last_mut(), plan.positions.get(at))
@@ -199,7 +211,8 @@ impl Parser {
         })
     }
     /// Where an `if` arm is reported: at its condition's outermost operator, or
-    /// at the parenthesis around the whole condition.
+    /// at the parenthesis around the whole condition. A negated arm is reported
+    /// at its `ifnot` or `unless` instead.
     pub(super) fn cover_condition(&self, start: usize) -> usize {
         if self.peek_at(start) != "(" {
             return self.root;

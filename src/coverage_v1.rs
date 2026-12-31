@@ -243,7 +243,7 @@ pub(crate) fn capabilities() -> String {
   "backend": "atto-source.cranelift",
   "compiler_version": "{}",
   "contract": "atto.tool-hooks.v1",
-  "scope": "native scalar objects; index facts cover closed scalar declarations and calls, are position-free, and export no statement sites or guards; coverage compiles counters into the AOT object of a single closed int/bool source (declarations, set, if, return, direct calls) and refuses imports, try, match, conditional returns, tuples, structs and actors with E_COVERAGE_UNSUPPORTED; no profiler, debugger or tracer probes are emitted",
+  "scope": "native scalar and nominal objects; index facts cover closed scalar declarations and calls, are position-free, and export no statement sites or guards; coverage compiles counters into the AOT object of one closed source: int/bool programs (emit-coverage-object-v1), and nominal programs with classes, enums, options, loops and match (emit-coverage-nominal-object-v1); it refuses imports, actors, tasks, try, generic declarations and match inside an expression with E_COVERAGE_UNSUPPORTED; no profiler, debugger or tracer probes are emitted",
   "flags": {{"index": "--index-facts-v1 SOURCE.atto UNIT", "coverage": "emit-coverage-object-v1 SOURCE.atto UNIT MAP.json"}},
   "tools": {{
     "index": {{"modes": ["aot"], "level": "L1"}},
