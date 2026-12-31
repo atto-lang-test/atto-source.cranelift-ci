@@ -68,5 +68,5 @@ upgrade: canary, promote, supervisor restart, rollback, derived migrations and
 written migration blocks, under ASan and UBSan. CI does not run this script yet, because it needs
 both compilers.
 
-Executed on macOS arm64 against atto-source.llvm `9ce61ffca`. Linux and x86-64
-have not been executed.
+Executed on macOS arm64 against atto-source.llvm `9ce61ffca`, and on Linux
+x86-64 (emulated on an arm64 Mac) against `530f8fe4a`.
