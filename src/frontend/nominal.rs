@@ -2054,8 +2054,13 @@ impl Parser {
     }
     fn unit_body(&mut self, module: bool, allow_library: bool) -> Result<RawUnit, String> {
         let namespace_header = if self.eat("use") {
+            // These headers have no name; the linker works it out from the path.
+            let unnamed = self.eat("default") || self.eat("folder") || self.eat("file");
             self.need("namespace")?;
-            true
+            if unnamed {
+                self.need(";")?;
+            }
+            !unnamed
         } else {
             self.eat("namespace")
         };

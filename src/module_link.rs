@@ -321,6 +321,12 @@ fn split_entry(header: ImportHeader<'_>) -> Result<(String, Vec<NamedImport>), S
 // the namespace tokens intact for the declaration and export checkers.
 fn namespace_header(line: &str) -> bool {
     let code = line.split_once("//").map_or(line, |(code, _)| code).trim();
+    if ["default", "folder", "file"]
+        .iter()
+        .any(|kind| code == format!("use {kind} namespace;"))
+    {
+        return true;
+    }
     code.strip_prefix("namespace ")
         .or_else(|| code.strip_prefix("use namespace "))
         .and_then(|name| name.strip_suffix(';'))
@@ -848,9 +854,19 @@ fn resolve_package_export(
     Ok((target, namespace.clone()))
 }
 
-/// The modules a source file declares, without parsing the rest of it. The
-/// frontend still checks the name and visibility of the one that is imported.
-fn declared_modules(source: &str) -> Result<HashSet<String>, String> {
+/// How a source file chooses its namespace.
+#[derive(Debug, Eq, PartialEq)]
+enum Header {
+    Named(String),
+    Default,
+    Folder,
+    File,
+    Omitted,
+}
+
+/// A source file's namespace header and the modules it declares, without parsing
+/// the rest. The frontend still checks what is imported.
+fn declared_names(source: &str) -> Result<(Header, HashSet<String>), String> {
     let bytes = source.as_bytes();
     let mut words: Vec<&str> = Vec::new();
     let mut names = HashSet::new();
@@ -883,7 +899,68 @@ fn declared_modules(source: &str) -> Result<HashSet<String>, String> {
             at += 1;
         }
     }
-    Ok(names)
+    let header = match words[..] {
+        ["namespace", name, ..] | ["use", "namespace", name, ..] => Header::Named(name.to_owned()),
+        ["use", "default", "namespace", ..] => Header::Default,
+        ["use", "folder", "namespace", ..] => Header::Folder,
+        ["use", "file", "namespace", ..] => Header::File,
+        _ => Header::Omitted,
+    };
+    Ok((header, names))
+}
+
+/// The dotted name of a file's namespace, empty for the package's default one.
+/// A file without a header is in the namespace of its folder. `None` is a scope
+/// of the file's own (atto-spec 2026-12-31-folder-namespaces).
+fn namespace_of(package: &PackageRoot, path: &Path, header: &Header) -> Option<String> {
+    let default_entry = package
+        .namespaces
+        .get(DEFAULT_NAMESPACE)
+        .is_some_and(|entry| package.directory.join(entry) == path);
+    match header {
+        Header::Named(name) => Some(name.clone()),
+        Header::Default => Some(String::new()),
+        Header::File => None,
+        Header::Omitted if default_entry => Some(String::new()),
+        // The older manifests know no folder namespaces.
+        Header::Omitted | Header::Folder if !package.canonical => None,
+        Header::Omitted | Header::Folder => {
+            let folder = path.parent()?.strip_prefix(&package.directory).ok()?;
+            let names: Vec<_> = folder
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().replace('-', "_"))
+                .collect();
+            Some(names.join("."))
+        }
+    }
+}
+
+/// Checks that a file the manifest publishes as `key` is in that namespace. The
+/// key of a folder namespace may be shorter than the folder's path. Returns the
+/// header that the frontend has to find.
+fn published_header(
+    package: &PackageRoot,
+    path: &Path,
+    source: &str,
+    key: String,
+) -> Result<String, String> {
+    let (header, _) = declared_names(source)?;
+    let in_default = namespace_of(package, path, &header).is_some_and(|name| name.is_empty());
+    let matches = match &header {
+        Header::Named(name) => *name == key && key != DEFAULT_NAMESPACE,
+        Header::File => false,
+        _ => in_default == (key == DEFAULT_NAMESPACE),
+    };
+    if !matches {
+        return Err(format!(
+            "E_PACKAGE_NAMESPACE: {} is not in the namespace {key} that the manifest names",
+            path.display()
+        ));
+    }
+    Ok(match header {
+        Header::Named(name) => name,
+        _ => DEFAULT_NAMESPACE.to_owned(),
+    })
 }
 
 /// `import module ns1.foo from pkg '@org.team.name'` names a published
@@ -910,7 +987,7 @@ fn resolve_package_module(
         let target = package.directory.join(source);
         package.admit_source(&target)?;
         require_no_nested_manifest(&package.directory, &target)?;
-        let declared = declared_modules(&load_bounded(&target, module_bytes)?)?;
+        let (_, declared) = declared_names(&load_bounded(&target, module_bytes)?)?;
         Ok(declared.contains(module).then_some(target))
     };
     let mut found = None;
@@ -923,7 +1000,7 @@ fn resolve_package_module(
             let previous = found.replace((target, namespace.to_owned(), module.to_owned()));
             if let Some((_, first, _)) = previous {
                 return Err(format!(
-                    "E_PACKAGE_MODULE_AMBIGUOUS: {full_name} is in the namespaces {first} and {namespace} of {name}"
+                    "E_DUPLICATE_MODULE: {name} defines {full_name} twice, in the namespaces {first} and {namespace}"
                 ));
             }
         }
@@ -1006,8 +1083,12 @@ fn load_source_graph(
         visiting: HashSet::from([entry.clone()]),
         edges: HashSet::new(),
         expanded_edges: 0,
+        modules: HashMap::new(),
         module_bytes,
     };
+    if let Some(root) = &root {
+        graph.admit_module_names(root, &entry, &body)?;
+    }
     let units = graph.resolve(&entry, root.as_ref(), imports, 0)?;
     Ok((body, units))
 }
@@ -1017,10 +1098,48 @@ struct SourceGraph<'a> {
     visiting: HashSet<PathBuf>,
     edges: HashSet<(PathBuf, String)>,
     expanded_edges: usize,
+    /// The file that defines each full module name of a package.
+    modules: HashMap<(PathBuf, String), PathBuf>,
     module_bytes: u64,
 }
 
 impl SourceGraph<'_> {
+    /// A namespace holds at most one module of a given name, whichever files of
+    /// the package add to it.
+    fn admit_module_names(
+        &mut self,
+        package: &PackageRoot,
+        path: &Path,
+        source: &str,
+    ) -> Result<(), String> {
+        let (header, modules) = declared_names(source)?;
+        let Some(namespace) = namespace_of(package, path, &header) else {
+            return Ok(());
+        };
+        let prefix = if namespace.is_empty() {
+            namespace
+        } else {
+            namespace + "."
+        };
+        for module in modules {
+            let name = format!("{prefix}{module}");
+            let key = (package.directory.clone(), name);
+            if let Some(first) = self.modules.get(&key) {
+                if first != path {
+                    return Err(format!(
+                        "E_DUPLICATE_MODULE: {} is defined in {} and {}",
+                        key.1,
+                        first.display(),
+                        path.display()
+                    ));
+                }
+            } else {
+                self.modules.insert(key, path.to_path_buf());
+            }
+        }
+        Ok(())
+    }
+
     fn resolve(
         &mut self,
         entry: &Path,
@@ -1097,6 +1216,10 @@ impl SourceGraph<'_> {
                 return Err("E_LINK_CYCLIC_IMPORT_UNSUPPORTED".into());
             }
             let source = load_bounded(&path, self.module_bytes)?;
+            self.admit_module_names(owner, &path, &source)?;
+            let namespace = namespace
+                .map(|key| published_header(owner, &path, &source, key))
+                .transpose()?;
             let (source, imports) = match source_with_import_header(&source)? {
                 Some(header) => split_entry(header)?,
                 None => (source, Vec::new()),

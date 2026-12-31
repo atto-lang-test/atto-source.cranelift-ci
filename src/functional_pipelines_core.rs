@@ -1660,6 +1660,14 @@ fn read_namespace(parser: &mut Parser<'_>, expected: Option<&str>) -> Result<(),
     let default = expected == Some(crate::frontend::DEFAULT_NAMESPACE);
     let expected = expected.filter(|_| !default);
     let explicit_use = parser.eat("use");
+    if explicit_use && (parser.eat("default") || parser.eat("folder") || parser.eat("file")) {
+        parser.need("namespace")?;
+        parser.need(";")?;
+        return match expected {
+            Some(_) => Err("E_PACKAGE_NAMESPACE: exported file must declare its namespace".into()),
+            None => Ok(()),
+        };
+    }
     if !parser.eat("namespace") {
         if explicit_use || expected.is_some() {
             return Err("E_PACKAGE_NAMESPACE: exported file must declare its namespace".into());

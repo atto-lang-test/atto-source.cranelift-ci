@@ -110,7 +110,7 @@ pub fnc main(): int { return ns1.foo.run(); }";
 
     let files = [("tools/lib.atto", dotted.as_str()), ("tools/ns1.atto", NS1)];
     let error = with_tools(main, BOTH, &files).unwrap_err();
-    assert!(error.contains("E_PACKAGE_MODULE_AMBIGUOUS"), "{error}");
+    assert!(error.contains("E_DUPLICATE_MODULE"), "{error}");
 }
 
 #[test]
@@ -146,10 +146,127 @@ fn a_package_module_is_never_guessed() {
             "foo",
             "default = \"lib.atto\"\n",
             &[("tools/lib.atto", header.as_str())][..],
-            "package namespace mismatch",
+            "is not in the namespace default",
         ),
     ] {
         let error = with_tools(&import(name), namespaces, files).expect_err(name);
         assert!(error.contains(message), "{name}: {error}");
+    }
+}
+
+#[test]
+fn a_namespace_holds_one_module_of_a_name() {
+    let module = |header: &str, name: &str| {
+        format!("{header}define pub module {name} as pub fnc run(): int {{ return 1; }} end")
+    };
+    let main = "import module foo from \"./a.atto\";\nimport module foo as other from \"./b.atto\";
+pub fnc main(): int { return foo.run() + other.run(); }";
+    let ns1 = module("use namespace ns1;\n", "foo");
+    let duplicate = [("a.atto", ns1.as_str()), ("b.atto", ns1.as_str())];
+    let error = compile_package(main, &duplicate).unwrap_err();
+    assert!(error.contains("E_DUPLICATE_MODULE: ns1.foo"), "{error}");
+
+    // The program's own file is part of the package too.
+    let own = format!("{ns1}\npub fnc main(): int {{ return other.run(); }}").replace(
+        "use namespace ns1;",
+        "use namespace ns1;\nimport module foo as other from \"./b.atto\";",
+    );
+    let error = compile_package(&own, &duplicate[1..]).unwrap_err();
+    assert!(error.contains("E_DUPLICATE_MODULE: ns1.foo"), "{error}");
+
+    // Another namespace, or a file with a scope of its own, may reuse the name.
+    for header in ["use namespace ns2;\n", "use file namespace;\n", ""] {
+        let second = module(header, "foo");
+        let files = [("a.atto", ns1.as_str()), ("b.atto", second.as_str())];
+        assert_eq!(run_package(main, &files), Some(2), "{header}");
+    }
+}
+
+#[test]
+fn a_file_without_a_header_is_in_the_namespace_of_its_folder() {
+    let module = |header: &str| {
+        format!("{header}define pub module foo as pub fnc run(): int {{ return 1; }} end")
+    };
+    let run = |first: (&str, &str), second: (&str, &str)| {
+        let main = format!(
+            "import module foo from \"./{}\";\nimport module foo as other from \"./{}\";
+pub fnc main(): int {{ return foo.run() + other.run(); }}",
+            first.0, second.0
+        );
+        let files = [(first.0, module(first.1)), (second.0, module(second.1))];
+        let files: Vec<_> = files
+            .iter()
+            .map(|(name, text)| (*name, text.as_str()))
+            .collect();
+        compile_package(&main, &files).map(|object| run_object(object).unwrap())
+    };
+    for (first, second, name) in [
+        (("a.atto", ""), ("b.atto", ""), "foo"),
+        (("a.atto", ""), ("b.atto", "use folder namespace;\n"), "foo"),
+        (
+            ("a.atto", ""),
+            ("net/b.atto", "use default namespace;\n"),
+            "foo",
+        ),
+        (
+            ("net/http/a.atto", ""),
+            ("net/http/b.atto", ""),
+            "net.http.foo",
+        ),
+        (
+            ("net/http/a.atto", ""),
+            ("net.http/b.atto", ""),
+            "net.http.foo",
+        ),
+        (
+            ("net/http/a.atto", ""),
+            ("b.atto", "use namespace net.http;\n"),
+            "net.http.foo",
+        ),
+        (
+            ("my-lib/a.atto", ""),
+            ("b.atto", "use namespace my_lib;\n"),
+            "my_lib.foo",
+        ),
+    ] {
+        let error = run(first, second).expect_err(name);
+        let message = format!("E_DUPLICATE_MODULE: {name} is defined");
+        assert!(error.contains(&message), "{first:?} {second:?}: {error}");
+    }
+    for (first, second) in [
+        (("net/http/a.atto", ""), ("net/ftp/a.atto", "")),
+        // A child folder is a child namespace.
+        (("net/a.atto", ""), ("net/http/a.atto", "")),
+        (("a.atto", ""), ("b.atto", "use file namespace;\n")),
+    ] {
+        assert_eq!(run(first, second), Ok(2), "{first:?} {second:?}");
+    }
+}
+
+#[test]
+fn a_package_publishes_a_folder_under_the_name_in_its_manifest() {
+    let main = "import module http.foo as m from pkg '@acme.demo.tools';
+pub fnc main(): int { return m.run(); }";
+    let module = "define pub module foo as pub fnc run(): int { return 7; } end";
+    let entry = "tools/src/http/namespace.atto";
+    let listed = "\"http\" = \"src/http/\"\n";
+    for header in ["", "use folder namespace;\n"] {
+        let source = format!("{header}{module}");
+        let object = with_tools(main, listed, &[(entry, &source)]).unwrap();
+        assert_eq!(run_object(object), Some(7), "{header}");
+    }
+    let error = with_tools(main, "", &[(entry, module)]).unwrap_err();
+    assert!(error.contains("publishes no module http.foo"), "{error}");
+    for header in [
+        "use file namespace;\n",
+        "use default namespace;\n",
+        "use namespace other;\n",
+    ] {
+        let source = format!("{header}{module}");
+        let error = with_tools(main, listed, &[(entry, &source)]).expect_err(header);
+        assert!(
+            error.contains("is not in the namespace http"),
+            "{header}: {error}"
+        );
     }
 }
