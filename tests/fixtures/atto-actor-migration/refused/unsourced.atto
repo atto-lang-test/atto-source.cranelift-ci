@@ -6,12 +6,12 @@ define serial actor Counter as
   upgrade from (int total) as |old, s| -> { s.sum = old.total; }
 
   on_start(): void {
-    self.extra = 1;
+    self.handle_state(critical-write |s| -> { s.extra = 1; });
     return;
   }
 
   receive(ActorMail<int> mail): void {
-    self.sum = self.sum + mail.value;
+    self.handle_state(critical-write |s| -> { s.sum = s.sum + mail.value; });
     return;
   }
 end

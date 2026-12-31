@@ -5,9 +5,11 @@ define serial actor Counter as
   let int scratch = 7;
 
   receive(ActorMail<int> mail): void {
-    self.total = self.total + mail.value;
-    self.count = self.count + 1;
-    self.send(self.total * 1000 + self.count * 10 + self.scratch);
+    self.handle_state(critical-write |s| -> {
+      s.total = s.total + mail.value;
+      s.count = s.count + 1;
+    });
+    self.send(self.handle_state(critical-read |s| -> s.total * 1000 + s.count * 10 + s.scratch));
     return;
   }
 end
