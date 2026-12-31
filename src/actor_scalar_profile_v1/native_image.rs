@@ -10,6 +10,7 @@
 //! | --- | --- |
 //! | `atto_actor_<T>_abi_v1` | 8 words: magic, version, fields, schema, DATA protocol, flags, CONTROL contract, slots |
 //! | `atto_actor_<T>_fields_v1` | field count, then name id, type, mutability, has-constant, constant per field |
+//! | `atto_actor_<T>_migrations_v1` | only with `upgrade from` / `downgrade to` blocks: a count, and one entry per block |
 //! | `oreslang_actor_<T>_init` | runs once per incarnation, before the first message |
 //! | `oreslang_actor_<T>_on_message` | runs one message and returns the sent value, or 0 |
 //!
@@ -18,12 +19,12 @@
 //! writes afterwards, so a turn that fails arithmetic writes nothing: it
 //! reports `oreslang_source_actor_panic` and the host retires the incarnation.
 //!
-//! The descriptor cannot say that a source has explicit migration blocks, or
-//! that it can only run as an upgrade. Both are refused here instead of being
-//! left out of the image.
+//! The image cannot say that a source can only run as an upgrade, so such a
+//! source is refused here.
 
 use cranelift_codegen::ir::{
-    AbiParam, InstBuilder, StackSlotData, StackSlotKind, Type, Value, condcodes::IntCC, types,
+    AbiParam, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, Type, Value,
+    condcodes::IntCC, types,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -32,6 +33,7 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use super::{
     ActorDecl, FieldDecl, MAX_FIELDS, Tok, control_canonical, deny, fnv1a64, handler_program,
+    migration::{Block, BlockStep},
     parse_actor, protocol_canonical, state_canonical,
 };
 use crate::backend;
@@ -40,10 +42,13 @@ use crate::backend;
 pub const IMAGE_MAGIC: u64 = 0x3154_434F_4F54_5441;
 pub const IMAGE_VERSION: u64 = 1;
 
+/// `int` in field tables and migration headers.
+const TYPE_INT: u64 = 0;
+
 /// Compile one actor source to the shared native image. No JIT is used.
 pub fn emit_native_image(source: &str) -> Result<Vec<u8>, String> {
-    let decl = parse_actor(source)?;
-    check_representable(&decl)?;
+    let mut decl = parse_actor(source)?;
+    check_restartable(&decl)?;
 
     let mut flags = settings::builder();
     flags.set("is_pic", "true").map_err(|e| e.to_string())?;
@@ -94,19 +99,24 @@ pub fn emit_native_image(source: &str) -> Result<Vec<u8>, String> {
         .map(|expr| handler(&mut module, expr))
         .transpose()?;
 
+    let blocks = std::mem::take(&mut decl.migrations);
+    let blocks = super::compile_blocks(&params, blocks, |program| {
+        count += 1;
+        let name = format!("atto_actor_{name}_h{}", count - 1);
+        backend::define_local_scalar(&mut module, &program, &name)
+    })?;
+    if !blocks.is_empty() {
+        export_migrations(&mut module, name, decl.fields.len(), &blocks)?;
+    }
+
     let host = Host::import(&mut module)?;
     define_init(&mut module, &host, &decl, &start)?;
     define_on_message(&mut module, &host, &decl, &receive, send)?;
     module.finish().emit().map_err(|e| e.to_string())
 }
 
-/// Refuse what the image format has no way to express.
-fn check_representable(decl: &ActorDecl) -> Result<(), String> {
-    if !decl.migrations.is_empty() {
-        return Err(deny(
-            "a native image cannot carry upgrade/downgrade blocks: the host would derive a different migration",
-        ));
-    }
+/// Refuse a source that can only run as an upgrade of another image.
+fn check_restartable(decl: &ActorDecl) -> Result<(), String> {
     // A supervisor restart runs this image's own init, whatever it replaced.
     let mut ready: Vec<bool> = decl
         .fields
@@ -162,7 +172,7 @@ fn field_table(decl: &ActorDecl) -> Vec<u64> {
             .filter(|_| !decl.start.iter().any(|(field, _)| *field == at));
         words.extend([
             fnv1a64(&f.name),
-            0, // int
+            TYPE_INT,
             u64::from(f.mutable),
             u64::from(constant.is_some()),
             constant.unwrap_or(0).cast_unsigned(),
@@ -179,6 +189,152 @@ fn export_words(module: &mut ObjectModule, name: &str, words: &[u64]) -> Result<
     data.set_align(8);
     data.define(words.iter().flat_map(|w| w.to_ne_bytes()).collect());
     module.define_data(id, &data).map_err(|e| e.to_string())
+}
+
+/// Export every migration block and one function that runs it.
+fn export_migrations(
+    module: &mut ObjectModule,
+    actor: &str,
+    own: usize,
+    blocks: &[Block<FuncId>],
+) -> Result<(), String> {
+    let private = |module: &mut ObjectModule, name: &str| {
+        module
+            .declare_data(name, Linkage::Local, false, false)
+            .map_err(|e| e.to_string())
+    };
+    // Per entry: reverse, header length, header address, function address.
+    const ENTRY: usize = 4 * 8;
+    let mut entries = DataDescription::new();
+    entries.set_align(8);
+    let mut words = Vec::new();
+    for (at, block) in blocks.iter().enumerate() {
+        words.extend([u64::from(block.reverse), block.header.len() as u64, 0, 0]);
+        let header = private(module, &format!("atto_actor_{actor}_migrate_{at}_header"))?;
+        let mut data = DataDescription::new();
+        data.set_align(8);
+        data.define(
+            block
+                .header
+                .iter()
+                .flat_map(|name| [fnv1a64(name), TYPE_INT])
+                .flat_map(u64::to_ne_bytes)
+                .collect(),
+        );
+        module
+            .define_data(header, &data)
+            .map_err(|e| e.to_string())?;
+        let header = module.declare_data_in_data(header, &mut entries);
+        entries.write_data_addr((at * ENTRY + 16) as u32, header, 0);
+        let run = define_migration(
+            module,
+            &format!("atto_actor_{actor}_migrate_{at}"),
+            own,
+            block,
+        )?;
+        let run = module.declare_func_in_data(run, &mut entries);
+        entries.write_function_addr((at * ENTRY + 24) as u32, run);
+    }
+    entries.define(words.into_iter().flat_map(u64::to_ne_bytes).collect());
+    let list = private(module, &format!("atto_actor_{actor}_migrate_entries"))?;
+    module
+        .define_data(list, &entries)
+        .map_err(|e| e.to_string())?;
+
+    let table = module
+        .declare_data(
+            &format!("atto_actor_{actor}_migrations_v1"),
+            Linkage::Export,
+            false,
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+    let mut data = DataDescription::new();
+    data.set_align(8);
+    data.define(
+        [blocks.len() as u64, 0]
+            .into_iter()
+            .flat_map(u64::to_ne_bytes)
+            .collect(),
+    );
+    let list = module.declare_data_in_data(list, &mut data);
+    data.write_data_addr(8, list, 0);
+    module.define_data(table, &data).map_err(|e| e.to_string())
+}
+
+/// `int run(void*, const int64_t* old, uint64_t, int64_t* new, uint64_t)`. An
+/// upgrade reads the header's fields and builds this actor's; a downgrade does
+/// the reverse. Returns 1, having written nothing, if the counts are wrong or
+/// checked arithmetic fails.
+fn define_migration(
+    module: &mut ObjectModule,
+    name: &str,
+    own: usize,
+    block: &Block<FuncId>,
+) -> Result<FuncId, String> {
+    let read = if block.reverse {
+        own
+    } else {
+        block.header.len()
+    };
+    let mut sig = module.make_signature();
+    sig.params.extend(vec![AbiParam::new(types::I64); 5]);
+    sig.returns.push(AbiParam::new(types::I32));
+    let id = module
+        .declare_function(name, Linkage::Local, &sig)
+        .map_err(|e| e.to_string())?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    let mut scratch = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut scratch);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let args = b.block_params(entry).to_vec();
+    let failed = b.create_block();
+    for (count, expected) in [(args[2], read), (args[4], block.steps.len())] {
+        let wrong = b.ins().icmp_imm_s(IntCC::NotEqual, count, expected as i64);
+        let next = b.create_block();
+        b.ins().brif(wrong, failed, &[], next, &[]);
+        b.switch_to_block(next);
+    }
+    let old: Vec<Value> = (0..read)
+        .map(|at| {
+            b.ins()
+                .load(types::I64, MemFlagsData::new(), args[1], at as i32 * 8)
+        })
+        .collect();
+    let mut e = Entry {
+        module,
+        b,
+        turn: [args[0]; 3],
+        refused: failed,
+        panicked: failed,
+    };
+    let message = e.b.ins().iconst(types::I64, 0);
+    let built: Vec<Value> = block
+        .steps
+        .iter()
+        .map(|step| match step {
+            BlockStep::Carry(from) => old[*from],
+            BlockStep::Initialize(word) => e.b.ins().iconst(types::I64, *word),
+            BlockStep::Compute(code) => e.evaluate(*code, &old, message),
+        })
+        .collect();
+    for (at, value) in built.iter().enumerate() {
+        e.b.ins()
+            .store(MemFlagsData::new(), *value, args[3], at as i32 * 8);
+    }
+    let done = e.b.ins().iconst(types::I32, 0);
+    e.b.ins().return_(&[done]);
+    e.b.switch_to_block(failed);
+    let refused = e.b.ins().iconst(types::I32, 1);
+    e.b.ins().return_(&[refused]);
+    e.b.seal_all_blocks();
+    let Entry { module, b, .. } = e;
+    b.finalize(module.target_config());
+    backend::define_checked(module, id, &mut ctx)?;
+    Ok(id)
 }
 
 /// The runtime calls an image imports. Each `try_*` and frame call returns 0
@@ -349,7 +505,7 @@ fn define_init(
 ) -> Result<(), String> {
     let name = format!("oreslang_actor_{}_init", decl.actor_type);
     define_entry(module, host, &name, false, |e, _| {
-        // `check_representable` proved no placeholder below is ever read.
+        // `check_restartable` proved no placeholder below is ever read.
         let mut state: Vec<Value> = decl
             .fields
             .iter()

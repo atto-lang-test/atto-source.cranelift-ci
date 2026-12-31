@@ -277,7 +277,7 @@ fn a_refused_field_initialization_is_a_panic() {
 }
 
 #[test]
-fn what_the_format_cannot_express_is_refused() {
+fn a_source_no_restart_could_run_is_refused() {
     let receive = "receive(ActorMail<int> mail): void { return; }";
     for (source, why) in [
         (
@@ -292,18 +292,80 @@ fn what_the_format_cannot_express_is_refused() {
             ),
             "on_start reads field a before it has a value",
         ),
-        (
-            format!(
-                "define actor T as let int a = 0; {receive}
-                 upgrade from (int old_a) as |old, s| -> {{ s.a = old.old_a; }} end"
-            ),
-            "cannot carry upgrade/downgrade blocks",
-        ),
         (format!("define actor T as {receive} end"), "1..=3 int fields"),
     ] {
         let refusal = emit_native_image(&source).unwrap_err();
         assert!(refusal.contains(why), "{refusal}");
     }
+}
+
+type Migrate = extern "C" fn(*mut c_void, *const i64, u64, *mut i64, u64) -> i32;
+
+#[repr(C)]
+struct Block {
+    reverse: u64,
+    field_count: u64,
+    fields: *const u64,
+    run: Migrate,
+}
+
+impl Block {
+    fn run(&self, old: &[i64], built: usize) -> (i32, Vec<i64>) {
+        let mut new = vec![-1; built];
+        let status = (self.run)(
+            std::ptr::null_mut(),
+            old.as_ptr(),
+            old.len() as u64,
+            new.as_mut_ptr(),
+            built as u64,
+        );
+        (status, new)
+    }
+}
+
+#[test]
+fn migration_blocks_are_exported_and_run() {
+    let image = Image::load(
+        "define actor T as let int sum = 0; let int extra = 4; let int kept = 0;
+         upgrade from (int kept, int total) as |old, s| -> { s.sum = old.total + old.kept; }
+         downgrade to (int total, int kept) as |cur, s| -> { s.total = cur.sum - cur.kept; drop! cur.extra; }
+         receive(ActorMail<int> mail): void { return; } end",
+        "T",
+    );
+    let table = image.symbol("atto_actor_T_migrations_v1") as *const (u64, *const Block);
+    // SAFETY: the image format fixes this layout, and `image` keeps it mapped.
+    let blocks = unsafe { std::slice::from_raw_parts((*table).1, (*table).0 as usize) };
+    let headers: Vec<_> = blocks
+        .iter()
+        .map(|b| {
+            // SAFETY: a header has two words per field.
+            let words = unsafe { std::slice::from_raw_parts(b.fields, 2 * b.field_count as usize) };
+            (b.reverse, words.to_vec())
+        })
+        .collect();
+    let (kept, total) = (fnv1a64("kept"), fnv1a64("total"));
+    assert_eq!(
+        headers,
+        [(0, vec![kept, 0, total, 0]), (1, vec![total, 0, kept, 0])]
+    );
+
+    // Old state arrives in header order and leaves in field order, and back.
+    assert_eq!(blocks[0].run(&[7, 30], 3), (0, vec![37, 4, 7]));
+    assert_eq!(blocks[1].run(&[37, 4, 7], 2), (0, vec![30, 7]));
+    // A failed or misshapen migration writes nothing.
+    let unchanged = vec![-1; 3];
+    assert_eq!(blocks[0].run(&[1, i64::MAX], 3), (1, unchanged.clone()));
+    assert_eq!(blocks[0].run(&[1], 3), (1, unchanged));
+    assert_eq!(blocks[0].run(&[1, 2], 2), (1, vec![-1; 2]));
+    assert_eq!(image.host("host_calls"), 0, "a block never calls the host");
+}
+
+#[test]
+fn an_actor_without_blocks_exports_no_table() {
+    let image = Image::load(COUNTER, "Counter");
+    let name = c"atto_actor_Counter_migrations_v1";
+    // SAFETY: the handle is open.
+    assert!(unsafe { libc::dlsym(image.handle, name.as_ptr()) }.is_null());
 }
 
 #[test]

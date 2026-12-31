@@ -19,6 +19,7 @@ The command creates a new file or nothing. It never overwrites.
 | --- | --- |
 | `atto_actor_<T>_abi_v1` | 8 native-endian `u64`: magic `ATTOACT1`, version 1, field count, state schema ID, DATA protocol ID, flags, CONTROL contract ID, heap slot capacity |
 | `atto_actor_<T>_fields_v1` | field count, then five words per field: name ID, type (0 = int), mutable, has a constant, the constant |
+| `atto_actor_<T>_migrations_v1` | only if the source has `upgrade from` or `downgrade to` blocks: a count and a pointer to the entries. Each entry holds a direction, the other version's fields and a pure function |
 | `oreslang_actor_<T>_init(heap, domain, epoch)` | runs once per incarnation, before the first message |
 | `oreslang_actor_<T>_on_message(heap, domain, epoch, message)` | runs one message, and returns the value passed to `self.send`, or 0 |
 
@@ -34,6 +35,8 @@ into a host that defines them. The host owns the actor's state.
   overflows or divides by zero, it writes nothing and reports a panic. The host
   then retires that incarnation.
 - If the host refuses a call, the turn ends there and returns 0.
+- A migration block that fails its arithmetic writes nothing, and the actor
+  keeps its old state and code.
 - `on_start` runs before the fields are initialized, so a panic in it leaves
   none of them set.
 
@@ -41,13 +44,12 @@ into a host that defines them. The host owns the actor's state.
 
 | Source | Reason |
 | --- | --- |
-| `upgrade from` / `downgrade to` blocks | the image has no place for them, and the host would derive a different migration |
 | a field with no literal that `on_start` does not assign | a supervisor restart runs this image's own `init` |
 | `on_start` reading a field before it has a value | same |
 | anything outside the scalar actor profile | see `src/actor_scalar_profile_v1.rs`: 1 to 3 int fields and `receive(ActorMail<int>)` |
 
-This is a separate format from `emit_image`, whose manifest and migration
-blocks only this repository's own host understands.
+This is a separate format from `emit_image`, whose manifest only this
+repository's own host understands.
 
 ## Tests
 
@@ -56,10 +58,10 @@ host and refuses each host call in turn.
 
 `scripts/test-native-actor-image-llvm-host.sh` needs a built atto-source.llvm.
 It compares the exported words of both compilers, then runs LLVM's unmodified
-hot-deploy test host for all four pairings of running image and upgrade: canary,
-promote, supervisor restart, rollback and derived state migration, in one
-process, under ASan and UBSan. CI does not run this script yet, because it needs
+hot-deploy and migration test hosts for all four pairings of running image and
+upgrade: canary, promote, supervisor restart, rollback, derived migrations and
+written migration blocks, under ASan and UBSan. CI does not run this script yet, because it needs
 both compilers.
 
-Executed on macOS arm64 against atto-source.llvm `642a1dbe1`. Linux and x86-64
+Executed on macOS arm64 against atto-source.llvm `9ce61ffca`. Linux and x86-64
 have not been executed.
