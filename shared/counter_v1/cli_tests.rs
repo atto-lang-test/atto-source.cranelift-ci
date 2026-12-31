@@ -155,6 +155,7 @@ fn reject_before_publication() {
             "invalid counter parallelism",
         );
         for (body, reason) in [
+            ("val x=7/2;", "E_INT_DIVISION"),
             (
                 "val Future<void> a = cpu task { c.add_int(h,1); return; };",
                 "must be awaited",
