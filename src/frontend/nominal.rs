@@ -15,6 +15,9 @@ mod purity;
 pub(crate) use http::HttpOp;
 #[path = "nominal_cli.rs"]
 mod cli;
+#[path = "nominal_coverage.rs"]
+mod coverage;
+pub(crate) use coverage::parse_covered;
 #[path = "nominal_nio.rs"]
 mod nio;
 pub(crate) use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
@@ -31,6 +34,8 @@ mod generics;
 mod inverted;
 #[path = "nominal_mail.rs"]
 mod mail;
+#[path = "nominal_migration.rs"]
+mod migration;
 #[path = "nominal_stream.rs"]
 mod stream;
 #[path = "nominal_targets.rs"]
@@ -40,12 +45,14 @@ pub(crate) use generic_actor::{
     PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
 };
 pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
+pub(crate) use migration::{MailDefault, MailField};
 pub(crate) use stream::StreamStage;
 
 const MAX_SOURCE: usize = 64 * 1024;
 const MAX_TOKENS: usize = 32768;
 const MAX_DEPTH: usize = 48;
 const MAX_FIELDS: usize = 16;
+const MAX_PARENTS: usize = 8;
 const MAX_ARGUMENTS: usize = 128;
 const MAX_FUNCTIONS: usize = 512;
 const MAX_CLASSES: usize = 512;
@@ -57,6 +64,10 @@ fn error(detail: impl std::fmt::Display) -> String {
 }
 
 fn lex(source: &str) -> Result<Vec<String>, String> {
+    lex_at(source).map(|(tokens, _)| tokens)
+}
+/// The tokens and the byte each one starts at.
+fn lex_at(source: &str) -> Result<(Vec<String>, Vec<usize>), String> {
     use crate::frontend::{line_break_width, quoted_source, skip_block_comment};
     if source.len() > MAX_SOURCE {
         return Err(error("source limit"));
@@ -64,6 +75,7 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
     crate::frontend::reject_source_unicode_controls(source)?;
     let bytes = source.as_bytes();
     let mut tokens = Vec::new();
+    let mut starts = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
         let newline = line_break_width(bytes, at);
@@ -144,6 +156,7 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
             return Err(error(format!("unexpected lexical token at byte {at}")));
         }
         let word = &source[begin..at];
+        starts.push(begin);
         if word == "else"
             && let Some(marker) = else_do(&bytes[at..])
         {
@@ -154,7 +167,8 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
         tokens.push(word.to_owned());
     }
     tokens.push("<eof>".into());
-    Ok(tokens)
+    starts.push(source.len());
+    Ok((tokens, starts))
 }
 
 /// The length of a `do` that belongs to the `else` before it (atto-spec 27): on the
@@ -248,7 +262,10 @@ struct RawClass {
 #[derive(Clone)]
 struct RawInterface {
     name: String,
+    /// Not empty only for a generic interface, like `RawClass::type_parameters`.
+    type_parameters: Vec<String>,
     public: bool,
+    parents: Vec<TypeSyntax>,
     methods: Vec<RawInterfaceMethod>,
 }
 #[derive(Clone)]
@@ -303,6 +320,7 @@ struct RawActor {
     init_written: bool,
     retire: Option<(RawFunction, (bool, bool))>,
     members: Vec<(RawFunction, (bool, bool))>,
+    migrations: Vec<migration::RawMigration>,
 }
 
 #[derive(Clone, Debug)]
@@ -339,6 +357,8 @@ enum Expr {
     /// Postfix `?`.
     Early(Box<Expr>),
     Match(Option<TypeSyntax>, Box<Expr>, Vec<(enums::Pattern, Expr)>),
+    /// The value of a match arm, after its coverage counter.
+    Cover(u32, Box<Expr>),
 }
 /// Hosted migration profile: selection is resolved authority, not a value
 /// that the guest can fabricate or send through a DATA channel.
@@ -347,6 +367,9 @@ pub(crate) enum SupervisorSelection {
     InheritedLegacy,
     Workers,
 }
+
+/// One arm of a channel write or `Result` match: tag, binding and body.
+type OutcomeArm = (i64, Option<String>, Vec<Stmt>);
 
 #[derive(Clone, Debug)]
 struct SelectArmSyntax {
@@ -377,7 +400,8 @@ enum Stmt {
     TupleLet(Vec<String>, Expr, BindingFlavor),
     Set(Expr, Expr),
     InitField(String, Expr),
-    For(Box<Stmt>, Expr, Box<Stmt>, Vec<Stmt>),
+    // The step is one statement, after its counter in a coverage build.
+    For(Box<Stmt>, Expr, Vec<Stmt>, Vec<Stmt>),
     /// The flag is set for `borrow! mut`, which may change each element.
     ForEach(String, bool, Expr, Vec<Stmt>),
     Loop(Vec<Stmt>),
@@ -386,7 +410,7 @@ enum Stmt {
     Panic(Expr),
     Throw(Expr),
     ActorMatch(Expr, Vec<(TypeSyntax, String, Vec<Stmt>)>),
-    TryWriteMatch(Expr, Vec<(i64, Option<String>, Vec<Stmt>)>),
+    TryWriteMatch(Expr, Vec<OutcomeArm>),
     EnumMatch(Expr, Vec<(enums::Pattern, Vec<Stmt>)>),
     WriteChannel(Expr, Expr),
     Cooperate,
@@ -394,6 +418,8 @@ enum Stmt {
     Return(Option<Expr>),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     Eval(Expr),
+    /// Counts one coverage site. Only a coverage build has these.
+    Cover(u32),
 }
 
 /// Whether every path through a guard failure block leaves the guard. A jump that
@@ -467,7 +493,17 @@ struct Parser {
     named_signature: bool,
     elided_borrow_result: bool,
     in_constructor: bool,
+    /// Token of the last expression's outermost operator, or its first token.
+    root: usize,
+    cover: Option<coverage::Plan>,
 }
+/// Whether a token is 2^63, which is an int only after a minus sign.
+fn is_minimum_magnitude(token: &str) -> bool {
+    token.starts_with(|c: char| c.is_ascii_digit())
+        && crate::frontend::integer_digits(token)
+            .is_ok_and(|digits| digits.parse() == Ok(i64::MIN.unsigned_abs()))
+}
+
 impl Parser {
     fn new(source: &str, imports: &[LinkedUnit]) -> Result<Self, String> {
         let modules = imports.iter().map(|unit| unit.local_name.as_str());
@@ -480,6 +516,8 @@ impl Parser {
             named_signature: false,
             elided_borrow_result: false,
             in_constructor: false,
+            root: 0,
+            cover: None,
         })
     }
     fn peek(&self) -> &str {
@@ -774,21 +812,31 @@ impl Parser {
         self.need(")")?;
         Ok(args)
     }
+    fn at_tokens(&self, expected: &[&str]) -> bool {
+        self.tokens
+            .get(self.at..self.at + expected.len())
+            .is_some_and(|tokens| {
+                tokens
+                    .iter()
+                    .zip(expected)
+                    .all(|(token, text)| token == text)
+            })
+    }
     fn expr(&mut self, precedence: u8, depth: usize) -> Result<Expr, String> {
         if depth > MAX_DEPTH {
             return Err(error("expression nesting limit"));
         }
-        let mut value = if self.peek() == "self"
-            && self
-                .tokens
-                .get(self.at + 1)
-                .is_some_and(|token| token == ".")
-            && self
-                .tokens
-                .get(self.at + 2)
-                .is_some_and(|token| token == "handle_state")
-        {
-            self.at += 3;
+        let mut root = self.at;
+        // `handle_state(...)` and `self.handle_state(...)` are one intrinsic.
+        let guard = if self.at_tokens(&["self", ".", "handle_state"]) {
+            3
+        } else if self.at_tokens(&["handle_state", "(", "critical", "-"]) {
+            1
+        } else {
+            0
+        };
+        let mut value = if guard != 0 {
+            self.at += guard;
             self.need("(")?;
             self.need("critical")?;
             self.need("-")?;
@@ -868,6 +916,7 @@ impl Parser {
             } else {
                 self.expr(0, depth + 1)?
             };
+            self.cover_refuse("a lambda");
             Expr::Lambda(name, asynchronous, Box::new(body))
         } else if self.eat("#") {
             Expr::Symbol(self.name()?)
@@ -1069,9 +1118,20 @@ impl Parser {
             Expr::PipeBuffer(ty, Box::new(args.pop().unwrap()))
         } else if self.peek() == "match" {
             self.value_match(depth)?
+        } else if let Some(negated) = self.conditional_head() {
+            self.value_if(negated, depth)?
         } else if self.eat("new") {
             let ty = self.ty(0)?;
             Expr::New(ty, self.arguments(depth + 1)?)
+        } else if self.peek() == "-"
+            && self
+                .tokens
+                .get(self.at + 1)
+                .is_some_and(|token| is_minimum_magnitude(token))
+        {
+            // The magnitude alone does not fit in an int; with its sign it does.
+            self.at += 2;
+            Expr::Int(i64::MIN)
         } else if matches!(
             self.peek(),
             "!" | "not"
@@ -1122,6 +1182,7 @@ impl Parser {
                 return Err(error("expression chain limit"));
             }
             if self.eat(".") {
+                root = self.at - 1;
                 let member = if self.eat("end") {
                     "end".into()
                 } else {
@@ -1187,6 +1248,7 @@ impl Parser {
                 continue;
             }
             if precedence == 0 && self.eat("?") {
+                root = self.at - 1;
                 let yes = self.expr(0, depth + 1)?;
                 self.need(":")?;
                 let no = self.expr(0, depth + 1)?;
@@ -1200,11 +1262,35 @@ impl Parser {
                 break;
             }
             let op = self.peek().to_owned();
+            root = self.at;
             self.at += 1;
             let rhs = self.expr(level + 1, depth + 1)?;
             value = Expr::Binary(op, Box::new(value), Box::new(rhs));
         }
+        self.root = root;
         Ok(value)
+    }
+    /// `if c then a elif d then b else c fi` as a value (atto-spec chapter 27).
+    fn value_if(&mut self, negated: bool, depth: usize) -> Result<Expr, String> {
+        let mut condition = self.expr(0, depth + 1)?;
+        if negated {
+            condition = Expr::Prefix("!".into(), Box::new(condition));
+        }
+        self.need("then")?;
+        let yes = self.expr(0, depth + 1)?;
+        let no = if self.eat("elif") {
+            self.value_if(false, depth + 1)?
+        } else {
+            self.need("else")?;
+            let no = self.expr(0, depth + 1)?;
+            self.need("fi")?;
+            no
+        };
+        Ok(Expr::Choose(
+            Box::new(condition),
+            Box::new(yes),
+            Box::new(no),
+        ))
     }
     /// `do`, or `; do`. A semicolon can only be followed by `do`.
     fn block_do(&mut self) -> Result<bool, String> {
@@ -1228,13 +1314,22 @@ impl Parser {
     }
     /// A conditional statement after its first word: `if c { ... }`, `if c do ... fi` or
     /// `do if c then ... fi`. `marker` is the word that opens the arms, once known.
+    /// `head` is the token of the outermost `if` that this branch belongs to.
     fn branch(
         &mut self,
         negated: bool,
         marker: Option<&str>,
         depth: usize,
+        head: usize,
     ) -> Result<Stmt, String> {
+        let start = self.at;
         let mut condition = self.expr(0, 0)?;
+        let arm = if negated {
+            head
+        } else {
+            self.cover_condition(start)
+        };
+        let guard = self.cover_guard();
         if negated {
             condition = Expr::Prefix("!".into(), Box::new(condition));
         }
@@ -1247,27 +1342,34 @@ impl Parser {
             Some(word) => return Err(self.need(word).unwrap_err()),
             None => {
                 self.need("{")?;
-                let yes = self.statements(&["}"], depth + 1)?;
+                let mut yes = self.statements(&["}"], depth + 1)?;
+                self.cover_arm(guard, arm, &mut yes);
                 self.need("}")?;
                 let no = if self.eat("else") {
                     self.need("{")?;
-                    let no = self.statements(&["}"], depth + 1)?;
+                    let guard = self.cover_guard();
+                    let mut no = self.statements(&["}"], depth + 1)?;
+                    self.cover_arm(guard, head, &mut no);
                     self.need("}")?;
                     no
                 } else {
-                    Vec::new()
+                    self.cover_missing_else(head)
                 };
                 return Ok(Stmt::If(condition, yes, no));
             }
         };
-        let yes = self.statements(&["elif", "else", "else do", "fi"], depth + 1)?;
+        let mut yes = self.statements(&["elif", "else", "else do", "fi"], depth + 1)?;
+        self.cover_arm(guard, arm, &mut yes);
         let no = if self.eat("elif") {
-            vec![self.branch(false, Some(marker), depth + 1)?]
+            vec![self.branch(false, Some(marker), depth + 1, head)?]
         } else {
             let no = if self.eat("else") || (marker == "do" && self.eat("else do")) {
-                self.statements(&["fi"], depth + 1)?
+                let guard = self.cover_guard();
+                let mut no = self.statements(&["fi"], depth + 1)?;
+                self.cover_arm(guard, head, &mut no);
+                no
             } else {
-                Vec::new()
+                self.cover_missing_else(head)
             };
             self.need("fi")?;
             no
@@ -1284,6 +1386,7 @@ impl Parser {
     /// `guard test, test { ... }` or `guard test, test else ... end`: an `if` on the
     /// failed tests whose block leaves on every path (atto-spec 29).
     fn guard_statement(&mut self, depth: usize) -> Result<Stmt, String> {
+        let head = self.at - 1;
         let mut test = self.expr(0, 0)?;
         while self.eat(",") {
             test = Expr::Binary("&&".into(), Box::new(test), Box::new(self.expr(0, 0)?));
@@ -1294,7 +1397,9 @@ impl Parser {
             self.need("{")?;
             "}"
         };
-        let failure = self.statements(&[end], depth + 1)?;
+        let guard = self.cover_guard();
+        let mut failure = self.statements(&[end], depth + 1)?;
+        self.cover_arm(guard, head, &mut failure);
         self.need(end)?;
         if !leaves_guard(&failure) || failure.iter().any(fails) {
             return Err(error(
@@ -1304,7 +1409,7 @@ impl Parser {
         Ok(Stmt::If(
             Expr::Prefix("!".into(), Box::new(test)),
             failure,
-            Vec::new(),
+            self.cover_missing_else(head),
         ))
     }
     fn binding_decl(&mut self) -> Result<Stmt, String> {
@@ -1370,7 +1475,8 @@ impl Parser {
         };
         Ok(Stmt::Set(target, value))
     }
-    fn for_statement(&mut self, depth: usize) -> Result<Stmt, String> {
+    /// `before` gets the counter of the init clause, which runs once.
+    fn for_statement(&mut self, depth: usize, before: &mut Vec<Stmt>) -> Result<Stmt, String> {
         self.need("(")?;
         if let Some((name, exclusive)) = self.element_loop()? {
             let array = self.expr(0, 0)?;
@@ -1378,24 +1484,41 @@ impl Parser {
             let body = self.loop_body(depth)?;
             return Ok(Stmt::ForEach(name, exclusive, array, body));
         }
+        before.extend(self.cover_statement(self.at));
         let init = self.binding_decl()?;
         self.need(";")?;
         let condition = self.expr(0, 0)?;
+        self.cover_guard();
         self.need(";")?;
+        let step_at = self.at;
         let step = self.set_statement()?;
         self.need(")")?;
         let body = self.loop_body(depth)?;
-        Ok(Stmt::For(Box::new(init), condition, Box::new(step), body))
+        // The step is numbered after the body it precedes.
+        let step = self
+            .cover_statement(step_at)
+            .into_iter()
+            .chain([step])
+            .collect();
+        Ok(Stmt::For(Box::new(init), condition, step, body))
     }
     fn statements(&mut self, terminators: &[&str], depth: usize) -> Result<Vec<Stmt>, String> {
         if depth > MAX_DEPTH {
             return Err(error("statement nesting limit"));
         }
         let mut body = Vec::new();
+        // A counter can precede each statement, and a `for` has two.
+        let limit = if self.cover.is_some() {
+            3 * MAX_LOCALS
+        } else {
+            MAX_LOCALS
+        };
         while !terminators.contains(&self.peek()) {
-            if body.len() == MAX_LOCALS {
+            if body.len() >= limit {
                 return Err(error("statement limit"));
             }
+            let head = self.cover_head();
+            body.extend(self.cover_statement(head));
             let statement = if matches!(self.peek(), "val" | "const" | "let") {
                 let stmt = self.binding_decl()?;
                 self.need(";")?;
@@ -1431,9 +1554,10 @@ impl Parser {
                 self.need(";")?;
                 stmt
             } else if self.eat("for") {
-                self.for_statement(depth)?
+                self.for_statement(depth, &mut body)?
             } else if self.eat("while") {
                 let condition = self.expr(0, 0)?;
+                self.cover_guard();
                 if !self.block_do()? {
                     self.need("do")?;
                 }
@@ -1469,7 +1593,7 @@ impl Parser {
                 Stmt::WriteChannel(channel, value)
             } else if self.eat("do") {
                 if let Some(negated) = self.conditional_head() {
-                    body.push(self.branch(negated, Some("then"), depth)?);
+                    body.push(self.branch(negated, Some("then"), depth, head)?);
                     continue;
                 }
                 if self.peek() == "task" {
@@ -1503,7 +1627,10 @@ impl Parser {
                 let failure = self.expr(0, 0)?;
                 self.need(";")?;
                 Stmt::Panic(failure)
+            } else if let Some(statement) = self.return_match_blocks(depth)? {
+                statement
             } else if self.eat("return") || self.eat("^") {
+                self.cover_return();
                 let void = self.eat("void");
                 let value = if void || self.peek() == ";" {
                     None
@@ -1519,11 +1646,12 @@ impl Parser {
                 }
                 Stmt::Return(value)
             } else if let Some(negated) = self.conditional_head() {
-                self.branch(negated, None, depth)?
+                self.branch(negated, None, depth, head)?
             } else if self.eat("guard") {
                 self.guard_statement(depth)?
             } else {
                 let expr = self.expr(0, 0)?;
+                self.cover_expression(head);
                 self.need(";")?;
                 Stmt::Eval(expr)
             };
@@ -1532,10 +1660,7 @@ impl Parser {
         Ok(body)
     }
     /// The arms of a channel write outcome or a `Result`.
-    fn outcome_arms(
-        &mut self,
-        depth: usize,
-    ) -> Result<Vec<(i64, Option<String>, Vec<Stmt>)>, String> {
+    fn outcome_arms(&mut self, depth: usize) -> Result<Vec<OutcomeArm>, String> {
         let result_arms = self
             .tokens
             .get(self.at + 1)
@@ -1573,6 +1698,49 @@ impl Parser {
         self.eat(";");
         Ok(arms)
     }
+    /// `return match v over on P -> { return a; } ... end`. Every arm leaves the
+    /// function with its own `return`, so this is the statement match. The
+    /// first arm decides: `None` leaves any other statement unread.
+    fn return_match_blocks(&mut self, depth: usize) -> Result<Option<Stmt>, String> {
+        let start = self.at;
+        if !matches!(self.peek(), "return" | "^")
+            || self
+                .tokens
+                .get(start + 1)
+                .is_none_or(|token| token != "match")
+        {
+            return Ok(None);
+        }
+        let mark = self.cover_mark();
+        self.at += 2;
+        let block = self.expr(0, 0).is_ok()
+            && self.eat("over")
+            && self.peek() == "on"
+            && self.pattern().is_ok()
+            && self.peek() == "{";
+        self.at = start;
+        self.cover_rewind(mark);
+        if !block {
+            return Ok(None);
+        }
+        self.at += 2;
+        let statement = self.match_statement(depth)?;
+        let bodies: Vec<&Vec<Stmt>> = match &statement {
+            Stmt::TryWriteMatch(_, arms) => arms.iter().map(|arm| &arm.2).collect(),
+            Stmt::EnumMatch(_, arms) => arms.iter().map(|arm| &arm.1).collect(),
+            _ => Vec::new(),
+        };
+        if bodies.is_empty()
+            || !bodies
+                .iter()
+                .all(|body| matches!(body.last(), Some(Stmt::Return(Some(_)))))
+        {
+            return Err(error(
+                "each block arm of a returned match must end with return and a value",
+            ));
+        }
+        Ok(Some(statement))
+    }
     /// A statement match, after the word `match`.
     fn match_statement(&mut self, depth: usize) -> Result<Stmt, String> {
         if self.eat("<") {
@@ -1580,11 +1748,13 @@ impl Parser {
             self.need(">")?;
         }
         let target = self.expr(0, 0)?;
+        self.cover_guard();
         self.need("over")?;
         // Channel receipts and typed mail both have an `on` introducer.
         // Only the type pattern narrows a borrowed message payload.
         if self.peek() == "on" && !self.tokens.get(self.at + 1).is_some_and(|v| v == "is") {
             let start = self.at;
+            let mark = self.cover_mark();
             return match self.outcome_arms(depth) {
                 Ok(arms) => Ok(Stmt::TryWriteMatch(target, arms)),
                 // An enum may reuse an outcome name for one of its variants.
@@ -1594,6 +1764,7 @@ impl Parser {
                         Some("Accepted" | "Full" | "Closed" | "Ok" | "Err")
                     );
                     self.at = start;
+                    self.cover_rewind(mark);
                     match self.enum_arms(depth) {
                         Ok(arms) => Ok(Stmt::EnumMatch(target, arms)),
                         Err(_) if outcome => Err(failure),
@@ -1629,6 +1800,7 @@ impl Parser {
         method: bool,
         routine: bool,
     ) -> Result<RawFunction, String> {
+        let name_at = self.at - 1;
         let mut lifetimes = Vec::new();
         let mut type_parameter = None;
         let targets = self.targets.len();
@@ -1681,6 +1853,7 @@ impl Parser {
         }
         self.named_signature = !lifetimes.is_empty();
         let (params, receiver) = self.parameters(method)?;
+        let entry = self.cover_entry(&name, params.len(), name_at);
         if !self.eat(":") {
             self.need("->")?;
         }
@@ -1688,16 +1861,20 @@ impl Parser {
         let result = self.ty(0)?;
         self.named_signature = false;
         self.elided_borrow_result = false;
-        let body = if self.eat("{") {
+        let mut body = if self.eat("{") {
             let body = self.statements(&["}"], 0)?;
             self.need("}")?;
             body
         } else {
             self.need("->")?;
+            let site = self.cover_statement(self.at);
             let value = self.expr(0, 0)?;
             self.need(";")?;
-            vec![Stmt::Return(Some(value))]
+            site.into_iter()
+                .chain([Stmt::Return(Some(value))])
+                .collect()
         };
+        body.splice(0..0, entry);
         if !type_parameters.is_empty() {
             self.no_targets_since(targets)?;
         }
@@ -1719,6 +1896,9 @@ impl Parser {
     }
     fn class(&mut self, public: bool) -> Result<RawClass, String> {
         let name = self.name()?;
+        if let Some(plan) = &mut self.cover {
+            plan.class = Some(name.clone());
+        }
         let targets = self.targets.len();
         let type_parameters = self.type_parameters()?;
         let mut implements = Vec::new();
@@ -1735,6 +1915,7 @@ impl Parser {
         let mut methods = Vec::new();
         let mut constructor = None;
         while !self.eat("end") {
+            let member = self.at;
             let member_public = self.eat("pub");
             let class_only = !member_public && self.eat("private");
             if matches!(self.peek(), "val" | "final" | "let") {
@@ -1791,9 +1972,11 @@ impl Parser {
                     ));
                 }
                 let (params, _) = self.parameters(false)?;
+                let entry = self.cover_entry("constructor", params.len(), member);
                 self.need("{")?;
                 self.in_constructor = true;
-                let body = self.statements(&["}"], 0)?;
+                let mut body = self.statements(&["}"], 0)?;
+                body.splice(0..0, entry);
                 self.in_constructor = false;
                 self.need("}")?;
                 constructor = Some(RawConstructor {
@@ -1823,6 +2006,9 @@ impl Parser {
                 }
             }
         }
+        if let Some(plan) = &mut self.cover {
+            plan.class = None;
+        }
         if !type_parameters.is_empty() {
             self.no_targets_since(targets)?;
         }
@@ -1841,6 +2027,19 @@ impl Parser {
     }
     fn interface(&mut self, public: bool) -> Result<RawInterface, String> {
         let name = self.name()?;
+        let type_parameters = self.type_parameters()?;
+        let mut parents = Vec::new();
+        if self.eat("extends") {
+            loop {
+                parents.push(self.ty(0)?);
+                if parents.len() > MAX_PARENTS {
+                    return Err(error("interface parent limit"));
+                }
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
         self.need("as")?;
         let mut methods = Vec::new();
         while !self.eat("end") {
@@ -1864,7 +2063,9 @@ impl Parser {
         }
         Ok(RawInterface {
             name,
+            type_parameters,
             public,
+            parents,
             methods,
         })
     }
@@ -1948,8 +2149,13 @@ impl Parser {
         self.need("as")?;
         let mut fields = Vec::new();
         let mut members = Vec::new();
+        let mut migrations = Vec::new();
         let (mut init, mut on_start, mut receive, mut retire) = (None, None, None, None);
         while !self.eat("end") {
+            if self.at_migration() {
+                migrations.push(self.migration()?);
+                continue;
+            }
             if self.peek() == "state" && self.tokens.get(self.at + 1).is_some_and(|t| t == "{") {
                 self.at += 2;
                 while !self.eat("}") {
@@ -2043,6 +2249,7 @@ impl Parser {
             init_written,
             retire,
             members,
+            migrations,
         })
     }
     fn actor_effects(&mut self) -> Result<(bool, bool), String> {
@@ -2672,8 +2879,9 @@ pub(crate) enum Value {
     SumTest(i64, i64, Box<Value>),
     SumUnwrap(i64, i64, Box<Value>),
     SumUnwrapOr(i64, Box<Value>, Box<Value>),
-    InterfaceCast(usize, usize, Box<Value>),
-    InterfaceCall(usize, Vec<(usize, usize)>, Box<Value>, Vec<Value>),
+    InterfaceCast(Box<Value>),
+    /// The class and function of each implementation, the receiver, arguments.
+    InterfaceCall(Vec<(usize, usize)>, Box<Value>, Vec<Value>),
     /// Writes a value: whether to stderr, and whether to end the line.
     Print(Ty, bool, bool, Box<Value>),
     ToText(Ty, Box<Value>),
@@ -2730,6 +2938,8 @@ pub(crate) enum Instruction {
     Return(Option<Value>),
     If(Value, Vec<Instruction>, Vec<Instruction>),
     Eval(Value),
+    /// Counts one coverage site.
+    Cover(u32),
 }
 pub(crate) fn loop_can_exit(body: &[Instruction]) -> bool {
     body.iter().any(|instruction| match instruction {
@@ -2771,6 +2981,8 @@ pub(crate) struct Program {
     pub(crate) uses_pop: bool,
     pub(crate) uses_codepoints: bool,
     pub(crate) uses_split: bool,
+    /// An interface call has to choose between implementations.
+    pub(crate) uses_dispatch: bool,
     pub(crate) uses_array_set: bool,
     pub(crate) actors: Vec<ActorSignature>,
     pub(crate) tasks: Vec<TaskSignature>,
@@ -2857,6 +3069,8 @@ struct Field {
 }
 struct Interface {
     public: bool,
+    /// Every interface this one extends, directly or not.
+    ancestors: Vec<usize>,
     methods: HashMap<(String, usize), InterfaceMethod>,
 }
 #[derive(Clone)]
@@ -2864,6 +3078,18 @@ struct InterfaceMethod {
     receiver_mut: bool,
     params: Vec<Formal>,
     result: Ty,
+}
+impl InterfaceMethod {
+    /// Parameter names are not part of the contract.
+    fn same_contract(&self, other: &Self) -> bool {
+        self.receiver_mut == other.receiver_mut
+            && self.result == other.result
+            && self
+                .params
+                .iter()
+                .zip(&other.params)
+                .all(|(a, b)| a.ty == b.ty && a.loan == b.loan)
+    }
 }
 struct Class {
     name: String,
@@ -3316,6 +3542,69 @@ impl Declarations {
             return Ok(ty);
         }
         Err(error(format!("unknown class or interface {name}")))
+    }
+
+    /// Adds the methods of parent interfaces, so that a call needs one lookup.
+    fn inherit_interfaces(&mut self) -> Result<(), String> {
+        let mut parents = vec![Vec::new(); self.interfaces.len()];
+        for unit in 0..self.units.len() {
+            for interface in &self.units[unit].interfaces {
+                let index = self.interface_names[&(unit, interface.name.clone())];
+                for parent in &interface.parents {
+                    let Ty::Interface(parent) = self.resolve_type(unit, parent)? else {
+                        return Err(error("extends requires an interface"));
+                    };
+                    if parents[index].contains(&parent) {
+                        return Err(error("duplicate parent interface"));
+                    }
+                    parents[index].push(parent);
+                }
+            }
+        }
+        let mut done = vec![false; parents.len()];
+        while let Some(index) = (0..parents.len())
+            .find(|index| !done[*index] && parents[*index].iter().all(|parent| done[*parent]))
+        {
+            for parent in &parents[index] {
+                let inherited = self.interfaces[*parent].methods.clone();
+                let mut ancestors = self.interfaces[*parent].ancestors.clone();
+                ancestors.push(*parent);
+                let child = &mut self.interfaces[index];
+                for ancestor in ancestors {
+                    if !child.ancestors.contains(&ancestor) {
+                        child.ancestors.push(ancestor);
+                    }
+                }
+                for (key, method) in inherited {
+                    match child.methods.get(&key) {
+                        Some(own) if !own.same_contract(&method) => {
+                            return Err(error(format!(
+                                "interface method {} has two different signatures",
+                                key.0
+                            )));
+                        }
+                        Some(_) => {}
+                        None => {
+                            child.methods.insert(key, method);
+                        }
+                    }
+                }
+            }
+            done[index] = true;
+        }
+        if done.contains(&false) {
+            return Err(error("an interface cannot extend itself"));
+        }
+        Ok(())
+    }
+
+    /// Whether every value of `from` is also a value of `to`.
+    fn is_interface(&self, from: Ty, to: usize) -> bool {
+        match from {
+            Ty::Class(class) => self.implements.contains(&(class, to)),
+            Ty::Interface(interface) => self.interfaces[interface].ancestors.contains(&to),
+            _ => false,
+        }
     }
 
     fn frozen(&self, index: usize) -> bool {
@@ -4002,6 +4291,7 @@ impl Declarations {
                 }
                 result.interfaces.push(Interface {
                     public: interface.public,
+                    ancestors: Vec::new(),
                     methods: HashMap::new(),
                 });
             }
@@ -4055,6 +4345,7 @@ impl Declarations {
                 }
             }
         }
+        result.inherit_interfaces()?;
         for unit in 0..result.units.len() {
             for class in result.units[unit].classes.clone() {
                 let id = result.class_names[&(unit, class.name.clone())];
@@ -4206,6 +4497,11 @@ impl Declarations {
                 if result.is_mail_actor(result.actors.len()) {
                     result.register_mail_actor(unit, qualified, actor)?;
                     continue;
+                }
+                if !actor.migrations.is_empty() {
+                    return Err(error(format!(
+                        "actor {qualified}: only a general actor, whose receive takes ActorMail<T>, can migrate its state yet"
+                    )));
                 }
                 if actor.on_start.is_some() {
                     return Err(error("actor declares both init and on_start"));
@@ -4519,6 +4815,7 @@ impl Declarations {
         for unit in 0..result.units.len() {
             for class in result.units[unit].classes.clone() {
                 let id = result.class_names[&(unit, class.name)];
+                let mut named = HashSet::new();
                 for interface in class.implements {
                     if interface.name.as_slice() == ["UnaryRequest"] {
                         continue;
@@ -4526,8 +4823,13 @@ impl Declarations {
                     let Ty::Interface(interface) = result.resolve_type(unit, &interface)? else {
                         return Err(error("implements requires interface"));
                     };
-                    if !result.implements.insert((id, interface)) {
+                    if !named.insert(interface) {
                         return Err(error("duplicate implemented interface"));
+                    }
+                    // A class also implements what its interfaces extend.
+                    result.implements.insert((id, interface));
+                    for ancestor in result.interfaces[interface].ancestors.clone() {
+                        result.implements.insert((id, ancestor));
                     }
                 }
             }
@@ -4692,6 +4994,7 @@ struct Checker<'a> {
     uses_pop: bool,
     uses_codepoints: bool,
     uses_split: bool,
+    uses_dispatch: bool,
     uses_array_set: bool,
     serve_callbacks: HashSet<usize>,
     claimed_http: bool,
@@ -4705,6 +5008,8 @@ struct Checker<'a> {
     /// the loan may write them.
     state_arrays: BTreeMap<usize, (usize, bool)>,
     state_guard: Option<(String, bool)>,
+    /// Old state that a migration block has read into locals.
+    migration_source: Option<migration::OldState>,
     actor_member_stack: Vec<String>,
     member_effects: Option<(bool, bool)>,
     member_suspends: Option<bool>,
@@ -4747,6 +5052,7 @@ impl<'d> Checker<'d> {
             uses_pop: false,
             uses_codepoints: false,
             uses_split: false,
+            uses_dispatch: false,
             uses_array_set: false,
             serve_callbacks: HashSet::new(),
             claimed_http: false,
@@ -4756,6 +5062,7 @@ impl<'d> Checker<'d> {
             in_init: false,
             state_arrays: BTreeMap::new(),
             state_guard: None,
+            migration_source: None,
             actor_member_stack: Vec::new(),
             member_effects: None,
             member_suspends: None,
@@ -4849,21 +5156,29 @@ impl<'d> Checker<'d> {
         {
             return Ok(TypedValue::owned(expected, value.value));
         }
-        if let (Ty::Class(class), Ty::Interface(interface)) = (value.ty, expected) {
-            if !self.declarations.implements.contains(&(class, interface))
-                || value.access != Access::Own
-            {
-                return Err(error(
-                    "interface conversion requires declared owned implementation",
-                ));
-            }
-            return Ok(TypedValue::owned(
-                expected,
-                Value::InterfaceCast(interface, class, Box::new(value.value)),
-            ));
-        }
         if matches!(value.ty, Ty::Row(_)) {
             return Err(error(inverted::ESCAPE));
+        }
+        // The interface value is the object itself, so a loan stays a loan of the
+        // same object, with the same rights.
+        if let Ty::Interface(interface) = expected {
+            if !self.declarations.is_interface(value.ty, interface) {
+                return Err(error(format!(
+                    "{:?} does not implement the interface it is used as",
+                    value.ty
+                )));
+            }
+            let access = value.access;
+            let cast = Value::InterfaceCast(Box::new(value.value));
+            return Ok(if access == Access::Own {
+                TypedValue::owned(expected, cast)
+            } else {
+                TypedValue {
+                    ty: expected,
+                    value: cast,
+                    ..value
+                }
+            });
         }
         Err(error(format!(
             "type mismatch: expected {expected:?}, found {:?}",
@@ -5493,6 +5808,18 @@ impl<'d> Checker<'d> {
             value: Value::Choose(Box::new(condition), Box::new(yes.value), Box::new(no.value)),
         })
     }
+    /// `Integer` names the built-in module, not something this unit declares.
+    fn builtin_integer(&self, receiver: &Expr) -> bool {
+        let unit = self.signature.unit;
+        matches!(receiver, Expr::Name(module) if module == "Integer")
+            && !self.declarations.units[unit]
+                .imports
+                .contains_key("Integer")
+            && !self
+                .declarations
+                .class_names
+                .contains_key(&(unit, "Integer".into()))
+    }
     fn state_member(
         &self,
         receiver: &Expr,
@@ -5883,6 +6210,7 @@ impl<'d> Checker<'d> {
             Expr::Type(_) | Expr::Generic(..) => {
                 return Err(error("a generic type is not a value"));
             }
+            Expr::Cover(..) => return Err(error("a counter is not a value")),
             Expr::Early(operand) => {
                 if self.can_suspend() {
                     return Err(error("bind the result of this postfix ? to a local first"));
@@ -6003,6 +6331,9 @@ impl<'d> Checker<'d> {
                     return self.enum_case_member(id, ordinal, binding.index, name);
                 }
                 if let Some(value) = self.pipe_mail_member(scope, receiver, name, false)? {
+                    return Ok(value);
+                }
+                if let Some(value) = self.old_state(receiver, name) {
                     return Ok(value);
                 }
                 if let Some(value) = self.mail_member(scope, receiver, name)? {
@@ -6615,6 +6946,15 @@ impl<'d> Checker<'d> {
                 }
             }
             Expr::Call(callee, args) => {
+                // Inside an actor the name is the actor's own guard. A call that
+                // is not one is an error, not a function outside the actor.
+                if self.signature.actor.is_some()
+                    && matches!(callee.as_ref(), Expr::Name(name) if name == "handle_state")
+                {
+                    return Err(error(
+                        "E_ACTOR_STATE_GUARD: use handle_state(critical-read |s| -> ...) or handle_state(critical-write |s| -> { ... })",
+                    ));
+                }
                 if matches!(callee.as_ref(), Expr::Name(name) if matches!(name.as_str(), "Some" | "Ok" | "Err"))
                 {
                     return self.expression_expected(scope, expr, None);
@@ -6892,16 +7232,7 @@ impl<'d> Checker<'d> {
                 {
                     return self.http_client_global(scope, name, args);
                 }
-                if matches!(receiver.as_ref(), Expr::Name(module) if module == "Integer")
-                    && !scope.contains_key("Integer")
-                    && !self.declarations.units[unit]
-                        .imports
-                        .contains_key("Integer")
-                    && !self
-                        .declarations
-                        .class_names
-                        .contains_key(&(unit, "Integer".into()))
-                {
+                if self.builtin_integer(receiver) && !scope.contains_key("Integer") {
                     let op = match name.as_str() {
                         "div_trunc" => Binary::Div,
                         "rem" => Binary::Rem,
@@ -7065,13 +7396,10 @@ impl<'d> Checker<'d> {
                             })
                             .collect::<Vec<_>>();
                         targets.sort_unstable();
+                        self.uses_dispatch |= targets.len() > 1;
                         let ty = contract.result;
-                        let value = Value::InterfaceCall(
-                            interface,
-                            targets,
-                            Box::new(receiver.value),
-                            arguments,
-                        );
+                        let value =
+                            Value::InterfaceCall(targets, Box::new(receiver.value), arguments);
                         return Ok(if ty.owner() {
                             TypedValue::owned(ty, value)
                         } else {
@@ -7875,7 +8203,7 @@ impl<'d> Checker<'d> {
             Stmt::Set(target, expression) => {
                 Self::expression_may_use(target, name) || Self::expression_may_use(expression, name)
             }
-            Stmt::Return(None) => false,
+            Stmt::Return(None) | Stmt::Cover(_) => false,
             _ => true,
         }
     }
@@ -8005,9 +8333,11 @@ impl<'d> Checker<'d> {
         let mut result = Vec::new();
         let mut returned = false;
         let statement_count = body.len();
-        let mut exchanged = false;
+        // How many of the next statements an exchange has already lowered.
+        let mut exchanged = 0;
         for (statement_index, statement) in body.iter().enumerate() {
-            if std::mem::take(&mut exchanged) {
+            if exchanged > 0 {
+                exchanged -= 1;
                 continue;
             }
             Self::end_unused_returned_read_loans(scope, &body[statement_index..]);
@@ -8036,11 +8366,22 @@ impl<'d> Checker<'d> {
             }
             let early = self.early_statement(scope, statement, &mut result)?;
             let statement = early.as_ref().unwrap_or(statement);
-            if self.exchange_field(scope, statement, body.get(statement_index + 1), &mut result)? {
-                exchanged = true;
+            let (counter, next) = match body.get(statement_index + 1) {
+                Some(Stmt::Cover(site)) => (Some(*site), body.get(statement_index + 2)),
+                next => (None, next),
+            };
+            let start = result.len();
+            if self.exchange_field(scope, statement, next, &mut result)? {
+                exchanged = if let Some(site) = counter {
+                    result.insert(start, Instruction::Cover(site));
+                    2
+                } else {
+                    1
+                };
                 continue;
             }
             match statement {
+                Stmt::Cover(site) => result.push(Instruction::Cover(*site)),
                 Stmt::TupleLet(names, value, flavor) => {
                     result.extend(self.nio_destructure(scope, names, value, *flavor)?)
                 }
@@ -8329,8 +8670,7 @@ impl<'d> Checker<'d> {
                             "tail snapshot iteration cannot retain transient text in outer local",
                         ));
                     }
-                    let (step, _) =
-                        self.statements(&mut loop_scope, std::slice::from_ref(step.as_ref()))?;
+                    let (step, _) = self.statements(&mut loop_scope, step)?;
                     self.loan_control_depth -= 1;
                     // A backedge must preserve live outer owners. A break
                     // may consume one, so its state is joined at loop exit.
@@ -8828,6 +9168,11 @@ impl<'d> Checker<'d> {
         }
         let mut object = None;
         for (at, stmt) in self.signature.body.iter().enumerate() {
+            // A counter must not decide when the object is allocated.
+            if let Stmt::Cover(site) = stmt {
+                body.push(Instruction::Cover(*site));
+                continue;
+            }
             self.temporary_loans.clear();
             self.temporary_field_loans.clear();
             self.temporary_exclusive.clear();
@@ -8984,10 +9329,19 @@ fn checked(
     source: &str,
     imports: &[LinkedUnit],
     require_entry: bool,
+    report: Option<&mut BorrowReport<'_>>,
+) -> Result<Option<Program>, String> {
+    let root = Parser::new(source, imports)?.unit(false, !require_entry)?;
+    checked_root(root, imports, require_entry, report)
+}
+
+fn checked_root(
+    mut root: RawUnit,
+    imports: &[LinkedUnit],
+    require_entry: bool,
     mut report: Option<&mut BorrowReport<'_>>,
 ) -> Result<Option<Program>, String> {
     let mut graph = ModuleGraph::default();
-    let mut root = Parser::new(source, imports)?.unit(false, !require_entry)?;
     let library_module = root.module.is_some();
     if !require_entry
         && !library_module
@@ -9062,6 +9416,7 @@ fn checked(
     let mut uses_pop = false;
     let mut uses_codepoints = false;
     let mut uses_split = false;
+    let mut uses_dispatch = false;
     let mut uses_array_set = false;
     let mut serve_callbacks = HashSet::new();
     let mut scheduled = HashSet::new();
@@ -9146,6 +9501,7 @@ fn checked(
         uses_pop |= checker.uses_pop;
         uses_codepoints |= checker.uses_codepoints;
         uses_split |= checker.uses_split;
+        uses_dispatch |= checker.uses_dispatch;
         uses_array_set |= checker.uses_array_set;
         serve_callbacks.extend(checker.serve_callbacks);
     }
@@ -9193,6 +9549,7 @@ fn checked(
         uses_pop,
         uses_codepoints,
         uses_split,
+        uses_dispatch,
         uses_array_set,
         actors: declarations.actors,
         tasks,

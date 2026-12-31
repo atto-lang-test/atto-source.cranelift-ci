@@ -9,10 +9,15 @@ mod backend;
 mod callable_metadata_plan_v1;
 mod closed_metadata_scalar_v1;
 mod counted_static_ready;
+#[cfg(target_has_atomic = "64")]
+#[path = "../shared/counter_v1/mod.rs"]
+mod counter;
 mod coverage_v1;
 pub mod critical_gate;
 mod frontend;
 mod guarded_i32;
+#[cfg(target_has_atomic = "64")]
+mod hosted_counter;
 #[path = "frontend/sequence_native.rs"]
 mod sequence_frontend;
 mod sequence_native;
@@ -280,8 +285,9 @@ fn run() -> Result<(), String> {
             .write_all(coverage_v1::capabilities().as_bytes())
             .map_err(|e| e.to_string());
     }
-    if mode == "emit-coverage-object-v1" {
-        let usage = "emit-coverage-object-v1 <source.atto> <logical-unit> <new-map.json>";
+    if mode == "emit-coverage-object-v1" || mode == "emit-coverage-nominal-object-v1" {
+        let nominal = mode == "emit-coverage-nominal-object-v1";
+        let usage = "emit-coverage-object-v1|emit-coverage-nominal-object-v1 <source.atto> <logical-unit> <new-map.json>";
         let path = std::path::PathBuf::from(argv.next().ok_or(usage)?);
         let unit = argv.next().ok_or(usage)?.into_string().map_err(|_| usage)?;
         let map_path = std::path::PathBuf::from(argv.next().ok_or(usage)?);
@@ -299,17 +305,21 @@ fn run() -> Result<(), String> {
         if module_link::source_with_import_header(&source)?.is_some() {
             return Err("E_COVERAGE_UNSUPPORTED: imported modules are not instrumented".into());
         }
-        let (object, map) = coverage_v1::emit(&source, &unit, |functions, named| {
-            if selects_linked_lane(&source, functions, named) {
-                return Ok(());
-            }
-            match frontend::parse(&source) {
-                Err(_) if has_pure_lane_syntax(&source) => {
-                    functional_pipelines::parse(&source).map(drop)
+        let (object, map) = if nominal {
+            coverage_v1::emit_nominal(&source, &unit)?
+        } else {
+            coverage_v1::emit(&source, &unit, |functions, named| {
+                if selects_linked_lane(&source, functions, named) {
+                    return Ok(());
                 }
-                parsed => parsed.map(drop),
-            }
-        })?;
+                match frontend::parse(&source) {
+                    Err(_) if has_pure_lane_syntax(&source) => {
+                        functional_pipelines::parse(&source).map(drop)
+                    }
+                    parsed => parsed.map(drop),
+                }
+            })?
+        };
         // Never overwrite: a map belongs to exactly one object.
         std::fs::File::create_new(&map_path)
             .and_then(|mut file| file.write_all(map.as_bytes()))
@@ -687,6 +697,20 @@ fn run() -> Result<(), String> {
             .lock()
             .write_all(&object)
             .map_err(|error| error.to_string());
+    }
+    // Explicit hosted profile. Only a closed counter graph may use its
+    // bounded stdout and worker operations. Other imports still go through
+    // the scalar envelope and package-authorized linker below.
+    #[cfg(target_has_atomic = "64")]
+    if matches!(mode.as_str(), "check" | "run" | "ir")
+        && path.extension().and_then(|x| x.to_str()) == Some("atto")
+        && (source.contains("sharded_counter") || source.contains("counter_math"))
+        && let Some(program) = counter::compile(source)?
+    {
+        if !values.is_empty() {
+            return Err("counter main takes no arguments".into());
+        }
+        return hosted_counter::command(&program, &mode);
     }
     if mode == "emit-growing-array-host-backed-v1" {
         if !values.is_empty() || path.extension().and_then(|x| x.to_str()) != Some("atto") {
