@@ -95,15 +95,20 @@ impl Parser {
         self.need("(")?;
         let receiver_mut = self.eat("mut");
         let targets = self.targets.len();
-        let (owner, type_parameters) = if self.eat("self") {
+        let (owner, type_parameters, named) = if self.eat("self") {
             self.need(":")?;
-            (self.name()?, self.type_parameters()?)
+            (self.name()?, self.type_parameters()?, true)
         } else {
-            let owner = (self.name()?, self.type_parameters()?);
-            if !self.eat("self") && receiver_mut {
+            (self.name()?, self.type_parameters()?, self.eat("self"))
+        };
+        let receiver = match (receiver_mut, named) {
+            (true, true) => ReceiverMode::Write,
+            (true, false) => {
                 return Err(error("a mutable receiver is written `mut self: Owner`"));
             }
-            owner
+            (false, true) => ReceiverMode::Read,
+            // `(Owner)` says nothing about the receiver, so the body decides.
+            (false, false) => ReceiverMode::Implicit,
         };
         self.need(")")?;
         let name = self.name()?;
@@ -131,7 +136,7 @@ impl Parser {
             owner,
             type_parameters,
             public,
-            receiver_mut,
+            receiver,
             effects,
             function: actor_function(name, false, params, result, body),
         })
@@ -176,7 +181,7 @@ pub(super) fn actor_function(
         copy: false,
         lifetimes: Vec::new(),
         public: false,
-        receiver_mut: false,
+        receiver: Receiver::implicit(),
         routine: false,
         suspends,
         static_method: false,
@@ -205,7 +210,7 @@ pub(super) struct OutsideMethod {
     pub(super) owner: String,
     type_parameters: Vec<String>,
     public: bool,
-    receiver_mut: bool,
+    receiver: ReceiverMode,
     effects: Option<(bool, bool)>,
     function: RawFunction,
 }
@@ -214,7 +219,9 @@ impl OutsideMethod {
         if !self.type_parameters.is_empty() {
             return Err(error("E_GENERIC: actors have no type parameters"));
         }
-        let effects = self.effects.unwrap_or((true, self.receiver_mut));
+        let effects = self
+            .effects
+            .unwrap_or((true, self.receiver == ReceiverMode::Write));
         add_actor_member(&mut actor.members, self.function, effects)
     }
     pub(super) fn add_to_class(self, class: &mut RawClass) -> Result<(), String> {
@@ -239,7 +246,7 @@ impl OutsideMethod {
             )));
         }
         method.public = self.public;
-        method.receiver_mut = self.receiver_mut;
+        method.receiver.mode = self.receiver;
         class.methods.push(method);
         Ok(())
     }
