@@ -1,7 +1,7 @@
-name: Exact shared temporal scalar guest (Cranelift JIT)
+name: Exact shared temporal scalar guest (Cranelift native)
 on:
   pull_request:
-    paths: ['tests/fixtures/time-index-guest-v1/**','tests/run-time-index-guest-v1.sh','.github/workflows/time-index-guest-v1.yml','src/**']
+    paths: ['tests/fixtures/time-index-guest-v1/**','tests/run-time-index-guest-v1.sh','tests/shared_library_guests.rs','tests/support/nominal_guest.rs','.github/workflows/time-index-guest-v1.yml','src/**']
   workflow_dispatch:
 permissions:
   contents: read

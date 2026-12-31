@@ -1,6 +1,8 @@
 //! `eq` compares values and `==` compares identity on class instances. This
 //! backend implements neither for classes yet, so it must reject both. On
 //! int, bool and String the two spellings mean the same.
+#[path = "support/nominal_guest.rs"]
+mod guest;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -62,8 +64,6 @@ fn both_spellings_agree_on_values() {
 
 #[test]
 fn class_instances_are_rejected_by_both() {
-    let ws = Workspace::new("classes");
-    let file = ws.0.join("guest.atto");
     let source = |condition: &str| {
         format!(
             "pub define class Point as\n  pub val int x;\n  \
@@ -72,21 +72,10 @@ fn class_instances_are_rejected_by_both() {
              val Point b = new Point(1);\n  return {condition} ? 42 : 0;\n}}\n"
         )
     };
-    // The control: the same program compiles when it compares a field.
-    fs::write(&file, source("a.x == b.x")).unwrap();
-    let out = invoke("run", &file);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(out.stdout, b"42\n");
+    // The control: the same program runs when it compares a field.
+    assert_eq!(guest::run(&source("a.x == b.x")), Some(42));
     for op in ["eq", "==", "neq", "!="] {
-        fs::write(&file, source(&format!("a {op} b"))).unwrap();
-        for mode in ["check", "run"] {
-            let out = invoke(mode, &file);
-            assert_eq!(out.status.code(), Some(1), "{mode}: {op}");
-            assert!(out.stdout.is_empty(), "{mode}: {op}");
-        }
+        let error = guest::compile(&source(&format!("a {op} b"))).unwrap_err();
+        assert!(error.contains("invalid operator"), "{op}: {error}");
     }
 }

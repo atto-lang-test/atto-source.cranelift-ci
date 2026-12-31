@@ -147,7 +147,9 @@ fn has_named_boolean_call(expr: &Raw) -> bool {
         Raw::Call(name, args) => {
             matches!(name.as_str(), "And" | "Or" | "Xor") || args.iter().any(has_named_boolean_call)
         }
-        Raw::Not(v) | Raw::NamedActual(_, v) | Raw::Typed(_, v) | Raw::Cover(_, v) => has_named_boolean_call(v),
+        Raw::Not(v) | Raw::NamedActual(_, v) | Raw::Typed(_, v) | Raw::Cover(_, v) => {
+            has_named_boolean_call(v)
+        }
         Raw::Add(a, b)
         | Raw::Sub(a, b)
         | Raw::Mul(a, b)
@@ -188,7 +190,9 @@ fn has_named_integer_intrinsic(expr: &Raw) -> bool {
                 "Integer.rem" | "Integer.mod" | "Integer.bitXor"
             ) || args.iter().any(has_named_integer_intrinsic)
         }
-        Raw::Not(v) | Raw::NamedActual(_, v) | Raw::Typed(_, v) | Raw::Cover(_, v) => has_named_integer_intrinsic(v),
+        Raw::Not(v) | Raw::NamedActual(_, v) | Raw::Typed(_, v) | Raw::Cover(_, v) => {
+            has_named_integer_intrinsic(v)
+        }
         Raw::Add(a, b)
         | Raw::Sub(a, b)
         | Raw::Mul(a, b)
@@ -799,14 +803,18 @@ pub(crate) fn parse_cli_file_modules(source: &str) -> Result<Option<Vec<Fn>>, St
         header.need("module")?;
         let name = header.name()?;
         if matches!(name.as_str(), "main" | "Integer" | "String" | "end" | "as")
-            || !aliases.insert(name.clone()) || aliases.len() > 8
+            || !aliases.insert(name.clone())
+            || aliases.len() > 8
         {
             return Err("E_LINK_MODULE_NAME_OR_LIMIT".into());
         }
         header.need("as")?;
         at += header.at;
-        let end = tokens[at..].iter().position(|t| t == "end")
-            .map(|i| at + i).ok_or("E_LINK_MODULE_END")?;
+        let end = tokens[at..]
+            .iter()
+            .position(|t| t == "end")
+            .map(|i| at + i)
+            .ok_or("E_LINK_MODULE_END")?;
         let mut body = tokens[at..end].to_vec();
         body.push("<eof>".into());
         let prefix = format!("$file_module_{}", aliases.len() - 1);

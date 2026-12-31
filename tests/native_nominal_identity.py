@@ -72,7 +72,7 @@ POSITIVES["mutable-method-loop"] = MUTABLE + """
             c.add(i);
             set total <- total + 2;
         }
-        bump(mut c);
+        bump(borrow! mut c);
         let int v = total;
         let int v = v + 4;
         const Counter read = c;
@@ -206,7 +206,7 @@ NEGATIVES.update({
     "constructor-uninitialized": "define class C as val int x; pub constructor() {} end pub fnc main():int {val c=new C(); return 42;}",
     "constructor-double-initialized": "define class C as val int x; pub constructor(){self.x=1; self.x=2;} end pub fnc main():int {val c=new C(); return 42;}",
     "constructor-private": "define class C as val int x; constructor(){self.x=1;} end pub fnc main():int {val c=new C(); return 42;}",
-    "direct-init-outside-constructor": "define class C as let int x=0; pub bad(mut self)():void {self.x=1;return;} end pub fnc main():int{return 42;}",
+    "direct-init-outside-constructor": "define class C as val int x=0; pub bad(mut self)():void {self.x=1;return;} end pub fnc main():int{return 42;}",
     "interface-signature-mismatch": "define interface I as value():int; end define class C implements I as pub value():bool{return true;} end pub fnc main():int{return 42;}",
     "interface-nominal-mismatch": "define interface I as value():int; end define class C as pub value():int{return 42;} end pub fnc main():int {val I v=new C(); return 42;}",
 })
@@ -237,6 +237,24 @@ POSITIVES.update({
         }
     """,
 })
+
+POSITIVES["array-field-replacement-keeps-other-arrays"] = """
+    define class Buffer as
+        let mut Array<int> contents = new Array<int>();
+        pub replace(mut self)(take! Array<int> next): void { set self.contents <- take! next; return; }
+        pub read(): int { return self.contents.get(0); }
+    end
+    pub fnc main(): int {
+        val before = Array.of(1);
+        val buffer = new Buffer();
+        val other = new Buffer();
+        other.replace(Array.of(2));
+        for (let int i=0; i<100; set i++) { buffer.replace(Array.of(i)); }
+        val after = Array.of(3);
+        if before.get(0) != 1 || other.read() != 2 || after.get(0) != 3 do return 1; fi
+        return buffer.read() - 57;
+    }
+"""
 
 FAILURES = {
     "dynamic-product-bounds": "fnc selector():int{return 4;} pub fnc main():int {const pair=tuple(1,2); return pair[selector()];}",

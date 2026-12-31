@@ -15,10 +15,10 @@ function translate(text) {
     .replace(/\bpub fnc (\w+)\(([^)]*)\): (?:bool|int) \{/g,
       (_, name, params) => 'function ' + name + '(' +
         params.split(',').map(p => p.trim().split(/\s+/).at(-1)).filter(Boolean).join(',') + ') {')
-    .replace(/\bif (.*?) then return (.*?); fi/g, (_, cond, result) =>
+    .replace(/\bif (.*?) (?:do|then) return (.*?); fi/g, (_, cond, result) =>
       'if (' + cond + ') { return ' + result + '; }')
     .replace(/(?<![A-Za-z_])([0-9]+)(?![A-Za-z_])/g, '$1n');
-  if (/\b(pub|fnc|then|fi)\b/.test(js)) throw new Error('untranslated syntax');
+  if (/\b(pub|fnc|then|do|fi)\b/.test(js)) throw new Error('untranslated syntax');
   return js;
 }
 function model(text) {
