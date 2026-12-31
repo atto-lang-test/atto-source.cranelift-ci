@@ -137,10 +137,34 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
         } else {
             return Err(error(format!("unexpected lexical token at byte {at}")));
         }
-        tokens.push(source[begin..at].to_owned());
+        let word = &source[begin..at];
+        if word == "else"
+            && let Some(marker) = else_do(&bytes[at..])
+        {
+            at += marker;
+            tokens.push("else do".into());
+            continue;
+        }
+        tokens.push(word.to_owned());
     }
     tokens.push("<eof>".into());
     Ok(tokens)
+}
+
+/// The length of a `do` that belongs to the `else` before it (atto-spec 27): on the
+/// same line, and not the start of a nested `do if`, `do ifnot` or `do unless` there.
+fn else_do(after: &[u8]) -> Option<usize> {
+    let line = after.split(|&b| b == b'\n' || b == b'\r').next()?;
+    let blank = |bytes: &[u8]| bytes.iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let start = blank(line);
+    let rest = line[start..].strip_prefix(b"do")?;
+    if start == 0 || rest.first().is_some_and(word) {
+        return None;
+    }
+    let next = &rest[blank(rest)..];
+    let end = next.iter().take_while(|b| word(b)).count();
+    (!matches!(&next[..end], b"if" | b"ifnot" | b"unless")).then_some(start + 2)
 }
 
 #[derive(Clone, Debug)]
@@ -453,6 +477,8 @@ impl Parser {
                     | "routine"
                     | "return"
                     | "if"
+                    | "ifnot"
+                    | "unless"
                     | "do"
                     | "guard"
                     | "else"
@@ -1135,35 +1161,60 @@ impl Parser {
         self.need(end)?;
         Ok(body)
     }
-    fn branch(&mut self, depth: usize) -> Result<Stmt, String> {
-        let condition = self.expr(0, 0)?;
-        if self.block_do()? {
-            let yes = self.statements(&["elif", "else", "fi"], depth + 1)?;
-            let no = if self.eat("elif") {
-                vec![self.branch(depth + 1)?]
-            } else if self.eat("else") {
-                let no = self.statements(&["fi"], depth + 1)?;
-                self.need("fi")?;
-                no
-            } else {
-                self.need("fi")?;
-                Vec::new()
-            };
-            Ok(Stmt::If(condition, yes, no))
-        } else {
-            self.need("{")?;
-            let yes = self.statements(&["}"], depth + 1)?;
-            self.need("}")?;
-            let no = if self.eat("else") {
-                self.need("{")?;
-                let no = self.statements(&["}"], depth + 1)?;
-                self.need("}")?;
-                no
-            } else {
-                Vec::new()
-            };
-            Ok(Stmt::If(condition, yes, no))
+    /// A conditional statement after its first word: `if c { ... }`, `if c do ... fi` or
+    /// `do if c then ... fi`. `marker` is the word that opens the arms, once known.
+    fn branch(
+        &mut self,
+        negated: bool,
+        marker: Option<&str>,
+        depth: usize,
+    ) -> Result<Stmt, String> {
+        let mut condition = self.expr(0, 0)?;
+        if negated {
+            condition = Expr::Prefix("!".into(), Box::new(condition));
         }
+        let marker = match marker {
+            Some("then") => {
+                self.need("then")?;
+                "then"
+            }
+            _ if self.block_do()? => "do",
+            Some(word) => return Err(self.need(word).unwrap_err()),
+            None => {
+                self.need("{")?;
+                let yes = self.statements(&["}"], depth + 1)?;
+                self.need("}")?;
+                let no = if self.eat("else") {
+                    self.need("{")?;
+                    let no = self.statements(&["}"], depth + 1)?;
+                    self.need("}")?;
+                    no
+                } else {
+                    Vec::new()
+                };
+                return Ok(Stmt::If(condition, yes, no));
+            }
+        };
+        let yes = self.statements(&["elif", "else", "else do", "fi"], depth + 1)?;
+        let no = if self.eat("elif") {
+            vec![self.branch(false, Some(marker), depth + 1)?]
+        } else {
+            let no = if self.eat("else") || (marker == "do" && self.eat("else do")) {
+                self.statements(&["fi"], depth + 1)?
+            } else {
+                Vec::new()
+            };
+            self.need("fi")?;
+            no
+        };
+        Ok(Stmt::If(condition, yes, no))
+    }
+    /// Whether the head of a conditional comes next, and whether it negates.
+    fn conditional_head(&mut self) -> Option<bool> {
+        if self.eat("if") {
+            return Some(false);
+        }
+        (self.eat("ifnot") || self.eat("unless")).then_some(true)
     }
     /// `guard test, test { ... }` or `guard test, test else ... end`: an `if` on the
     /// failed tests whose block leaves on every path (atto-spec 29).
@@ -1362,6 +1413,10 @@ impl Parser {
                 self.need(";")?;
                 Stmt::WriteChannel(channel, value)
             } else if self.eat("do") {
+                if let Some(negated) = self.conditional_head() {
+                    body.push(self.branch(negated, Some("then"), depth)?);
+                    continue;
+                }
                 if self.peek() == "task" {
                     let task = self.expr(0, depth + 1)?;
                     self.need(";")?;
@@ -1408,8 +1463,8 @@ impl Parser {
                     self.need(";")?;
                 }
                 Stmt::Return(value)
-            } else if self.eat("if") {
-                self.branch(depth)?
+            } else if let Some(negated) = self.conditional_head() {
+                self.branch(negated, None, depth)?
             } else if self.eat("guard") {
                 self.guard_statement(depth)?
             } else {
