@@ -185,7 +185,9 @@ fn parse_manifest(text: &str) -> Result<(String, String, BTreeMap<String, String
                 // The manifest reader needs only TOML parsing. Keep the exact
                 // registry pin and disabled defaults in the lock admission gate.
                 let pin = if key == "toml" {
-                    if value != r#"{ version = "=0.8.23", default-features = false, features = ["parse"] }"# {
+                    if value
+                        != r#"{ version = "=0.8.23", default-features = false, features = ["parse"] }"#
+                    {
                         return Err("unapproved TOML dependency configuration".into());
                     }
                     "=0.8.23".to_owned()
@@ -371,7 +373,10 @@ fn manifest_parser_dependency_requires_exact_parse_only_registry_configuration()
         REAL_MANIFEST.replace("=0.8.23", "0.8"),
         REAL_MANIFEST.replace("features = [\"parse\"]", "features = [\"display\"]"),
     ] {
-        assert_eq!(validate(REAL_LOCK, &changed).unwrap_err(), "unapproved TOML dependency configuration");
+        assert_eq!(
+            validate(REAL_LOCK, &changed).unwrap_err(),
+            "unapproved TOML dependency configuration"
+        );
     }
 }
 

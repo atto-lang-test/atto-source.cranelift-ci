@@ -14,6 +14,7 @@ const MAX_IMPORTS: usize = 8;
 const MAX_MODULE_BYTES: u64 = 16 * 1024;
 const MAX_NOMINAL_MODULE_BYTES: u64 = 64 * 1024;
 const MAX_SOURCE_GRAPH_EDGES: usize = 32;
+const MAX_EXPANDED_SOURCE_GRAPH_EDGES: usize = 512;
 const MAX_SOURCE_GRAPH_DEPTH: usize = 16;
 const MAX_MANIFEST_BYTES: u64 = 4096;
 const MAX_SPECIFIER_BYTES: usize = 256;
@@ -35,11 +36,22 @@ fn library_source(specifier: &str) -> Option<&'static str> {
     let selector = specifier.strip_prefix("atto.").unwrap_or(specifier);
     let selector = selector.strip_suffix(".atto").unwrap_or(selector);
     match selector {
-        "core/budget_growth_v2" | "alloc/budget_growth_v2" =>
-            Some(include_str!("../stdlib/core/budget_growth_v2.atto")),
-        "core/html_text_width_v1" | "std/html_text_width_v1" =>
-            Some(include_str!("../stdlib/core/html_text_width_v1.atto")),
+        "core/budget_growth_v2" | "alloc/budget_growth_v2" => {
+            Some(include_str!("../stdlib/core/budget_growth_v2.atto"))
+        }
+        "core/html_text_width_v1" | "std/html_text_width_v1" => {
+            Some(include_str!("../stdlib/core/html_text_width_v1.atto"))
+        }
         "core/utf8_width_v1" => Some(include_str!("../stdlib/core/utf8_width_v1.atto")),
+        // These compiler-owned namespace interfaces carry only a trusted
+        // typed provider binding. Their operations require native admission.
+        "std/fs" => Some("define pub module fs as end"),
+        "std/http" => Some("define pub module http as end"),
+        "std/stream" => Some("define pub module stream as end"),
+        "std/rx" => Some("define pub module rx as end"),
+        "std/flow" => Some("define pub module flow as end"),
+        "std/db/sqlite" => Some("define pub module sqlite as end"),
+        "std/json_text_object" => Some(include_str!("../stdlib/std/json_text_object.atto")),
         "alloc/string" => Some(include_str!("../stdlib/alloc/string.atto")),
         _ => None,
     }
@@ -57,10 +69,35 @@ fn valid_identifier(text: &str) -> bool {
 fn parse_import_line(line: &str) -> Result<NamedImport, String> {
     let line = line.trim();
     let remainder = line.strip_prefix("import ").ok_or("E_LINK_IMPORT_SYNTAX")?;
-    let namespace = remainder.starts_with("namespace ");
-    let remainder = remainder.strip_prefix("namespace ").unwrap_or(remainder);
+    let namespace_prefix = remainder
+        .strip_prefix("namespace ")
+        .or_else(|| remainder.strip_prefix("ns "));
+    let builtin_selector = remainder
+        .split_once(" from ")
+        .map(|(_, path)| path.trim_end_matches(';').trim_matches(['\'', '"']))
+        .is_some_and(|path| {
+            ["core.", "alloc.", "std."]
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+        });
+    // `import namespace x from "./file.atto";` binds a file's public
+    // declarations; every other namespace selector names a library unit.
+    let file_namespace = namespace_prefix
+        .and_then(|rest| rest.split_once(" from "))
+        .map(|(_, path)| path.trim_start().trim_start_matches(['"', '\'']))
+        .is_some_and(|path| {
+            ["./", "../", "+"]
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+        });
+    let namespace = (namespace_prefix.is_some() && !file_namespace)
+        || (builtin_selector
+            && !remainder.starts_with("module ")
+            && !remainder.starts_with("fnc "));
+    let remainder = namespace_prefix.unwrap_or(remainder);
     let (kind, remainder) = match remainder.strip_prefix("module ") {
         Some(selector) => (LinkedImportKind::Module, selector),
+        None if file_namespace => (LinkedImportKind::Namespace, remainder),
         None if namespace => (LinkedImportKind::Module, remainder),
         None => (
             LinkedImportKind::Function,
@@ -104,7 +141,7 @@ fn parse_import_line(line: &str) -> Result<NamedImport, String> {
         .strip_prefix('"')
         .and_then(|p| p.strip_suffix('"'))
         .or_else(|| {
-            if package || namespace {
+            if package || namespace || file_namespace {
                 literal
                     .strip_prefix('\'')
                     .and_then(|p| p.strip_suffix('\''))
@@ -117,10 +154,17 @@ fn parse_import_line(line: &str) -> Result<NamedImport, String> {
     let canonical;
     let raw = if namespace {
         let (layer, unit) = raw.split_once('.').ok_or("E_LIBRARY_PROFILE_UNSUPPORTED")?;
-        if !matches!(layer, "core" | "alloc" | "std") || unit != exported_name {
+        if !matches!(layer, "core" | "alloc" | "std") || !unit.split('.').all(valid_identifier) {
             return Err("E_LIBRARY_PROFILE_UNSUPPORTED: namespace must match its compiler-owned library unit".into());
         }
-        canonical = format!("atto.{layer}/{unit}");
+        let unit_name = unit
+            .rsplit('.')
+            .next()
+            .ok_or("E_LIBRARY_PROFILE_UNSUPPORTED")?;
+        if unit_name != exported_name {
+            return Err("E_LIBRARY_PROFILE_UNSUPPORTED: namespace selector does not match its compiler-owned unit".into());
+        }
+        canonical = format!("atto.{layer}/{}", unit.replace('.', "/"));
         &canonical
     } else {
         raw
@@ -133,13 +177,15 @@ fn parse_import_line(line: &str) -> Result<NamedImport, String> {
     } else {
         None
     };
-    if !package && library_source.is_none() &&
-        ["core", "alloc", "std", "atto", "ores"].iter().any(|root| {
+    if !package
+        && library_source.is_none()
+        && ["core", "alloc", "std", "atto", "ores"].iter().any(|root| {
             raw == *root
                 || raw
                     .strip_prefix(root)
                     .is_some_and(|suffix| suffix.starts_with('.') || suffix.starts_with('/'))
-        }) {
+        })
+    {
         return Err("E_LIBRARY_PROFILE_UNSUPPORTED: compiler-owned modules require verified profile lowering".into());
     }
     Ok(NamedImport {
@@ -810,7 +856,10 @@ pub fn parse(entry_path: &Path, source: ImportHeader<'_>) -> Result<Vec<ScalarFn
 }
 
 /// Resolve and read declared imports before selecting a typed lowering profile.
-pub(crate) fn load_linked_units(entry_path: &Path, source: ImportHeader<'_>) -> Result<(String, Vec<LinkedUnit>), String> {
+pub(crate) fn load_linked_units(
+    entry_path: &Path,
+    source: ImportHeader<'_>,
+) -> Result<(String, Vec<LinkedUnit>), String> {
     load_source_graph(entry_path, source, MAX_MODULE_BYTES)
 }
 
@@ -840,7 +889,12 @@ fn load_source_graph(
     let entry = absolute_entry(entry_path)?;
     let root = match package_root(&entry) {
         Ok(root) => Some(root),
-        Err(error) if error == "E_LINK_PACKAGE_ROOT_REQUIRED" && imports.iter().all(|import| import.library_source.is_some()) => None,
+        Err(error)
+            if error == "E_LINK_PACKAGE_ROOT_REQUIRED"
+                && imports.iter().all(|import| import.library_source.is_some()) =>
+        {
+            None
+        }
         Err(error) => return Err(error),
     };
     let mut packages = HashMap::new();
@@ -851,7 +905,8 @@ fn load_source_graph(
     let mut graph = SourceGraph {
         packages: &packages,
         visiting: HashSet::from([entry.clone()]),
-        edges: 0,
+        edges: HashSet::new(),
+        expanded_edges: 0,
         module_bytes,
     };
     let units = graph.resolve(&entry, root.as_ref(), imports, 0)?;
@@ -861,7 +916,8 @@ fn load_source_graph(
 struct SourceGraph<'a> {
     packages: &'a HashMap<String, PackageRoot>,
     visiting: HashSet<PathBuf>,
-    edges: usize,
+    edges: HashSet<(PathBuf, String)>,
+    expanded_edges: usize,
     module_bytes: u64,
 }
 
@@ -878,13 +934,26 @@ impl SourceGraph<'_> {
         }
         let mut units = Vec::with_capacity(imports.len());
         for import in imports {
-            self.edges += 1;
-            if self.edges > MAX_SOURCE_GRAPH_EDGES {
+            self.expanded_edges += 1;
+            self.edges
+                .insert((entry.to_owned(), import.local_name.clone()));
+            if self.edges.len() > MAX_SOURCE_GRAPH_EDGES
+                || self.expanded_edges > MAX_EXPANDED_SOURCE_GRAPH_EDGES
+            {
                 return Err("E_LINK_SOURCE_GRAPH_LIMIT".into());
             }
             if let Some(text) = import.library_source {
-                if self.module_bytes == MAX_MODULE_BYTES && import.specifier.contains("alloc/string") {
-                    return Err("E_LIBRARY_PROFILE_UNSUPPORTED: alloc/string requires typed nominal lowering".into());
+                if self.module_bytes == MAX_MODULE_BYTES
+                    && (import.specifier.contains("alloc/string")
+                        || import.specifier.contains("std/json_text_object")
+                        || import.specifier.ends_with("std/fs")
+                        || import.specifier.ends_with("std/http")
+                        || import.specifier.ends_with("std/db/sqlite")
+                        || import.specifier.ends_with("std/stream")
+                        || import.specifier.ends_with("std/rx")
+                        || import.specifier.ends_with("std/flow"))
+                {
+                    return Err("E_LIBRARY_PROFILE_UNSUPPORTED: compiler-owned nominal module requires typed nominal lowering".into());
                 }
                 units.push(LinkedUnit {
                     kind: import.kind,
@@ -941,6 +1010,22 @@ impl SourceGraph<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hosted_http_namespace_alias_resolves_verified_unit() {
+        for spelling in [
+            "import namespace http as client from std.http;",
+            "import ns http as client from std.http;",
+            "import http as client from std.http;",
+        ] {
+            let import = parse_import_line(spelling).expect("canonical namespace alias");
+            assert_eq!(import.exported_name, "http");
+            assert_eq!(import.local_name, "client");
+            assert!(import.library_source.is_some());
+        }
+        assert!(parse_import_line("import namespace fs as client from std.http;").is_err());
+        assert!(parse_import_line("import namespace client from std.http;").is_err());
+        assert!(parse_import_line("import namespace client from std.unregistered;").is_err());
+    }
     #[test]
     fn wildcard_routes_do_not_open_comments() {
         let header = "import a from \"./a.atto\";\n";

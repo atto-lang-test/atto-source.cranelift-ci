@@ -56,7 +56,9 @@ fn probes(value: &mut Raw, keep: &mut impl FnMut(u32) -> Option<u32>) {
 
 fn each_probe(functions: &mut [Fn], mut keep: impl FnMut(u32) -> Option<u32>) {
     for f in functions {
-        f.locals.iter_mut().for_each(|(_, init)| probes(init, &mut keep));
+        f.locals
+            .iter_mut()
+            .for_each(|(_, init)| probes(init, &mut keep));
         probes(&mut f.result, &mut keep);
     }
 }
@@ -95,9 +97,15 @@ fn instrument(source: &str) -> Result<(Vec<Fn>, Vec<CoverSite>), String> {
     });
     // A site nobody counts would read as "never ran".
     if let Some(lost) = placed.iter().position(|placed| !placed) {
-        return Err(format!("E_COVERAGE_INVENTORY: no probe for {} (compiler bug)", sites[lost].key));
+        return Err(format!(
+            "E_COVERAGE_INVENTORY: no probe for {} (compiler bug)",
+            sites[lost].key
+        ));
     }
-    Ok((functions, order.into_iter().map(|i| sites[i].clone()).collect()))
+    Ok((
+        functions,
+        order.into_iter().map(|i| sites[i].clone()).collect(),
+    ))
 }
 
 /// The instrumented object and its map. `admits` applies the plain
@@ -143,11 +151,30 @@ pub(crate) fn emit(
 /// `--instrument-capabilities` (schema atto.tool-hooks.capabilities.v1).
 pub(crate) fn capabilities() -> String {
     const UNSUPPORTED: [&str; 24] = [
-        "fn.exit.normal", "fn.exit.throw", "fn.exit.raise", "fn.exit.panic", "fn.exit.cancel",
-        "alloc", "free", "actor.spawn", "actor.send", "actor.receive", "actor.exit",
-        "actor.restart", "task.suspend", "task.resume", "error.throw", "error.raise",
-        "error.catch", "error.recover", "cleanup.defer", "cleanup.finally", "boundary.http",
-        "boundary.tcp", "boundary.file", "boundary.db",
+        "fn.exit.normal",
+        "fn.exit.throw",
+        "fn.exit.raise",
+        "fn.exit.panic",
+        "fn.exit.cancel",
+        "alloc",
+        "free",
+        "actor.spawn",
+        "actor.send",
+        "actor.receive",
+        "actor.exit",
+        "actor.restart",
+        "task.suspend",
+        "task.resume",
+        "error.throw",
+        "error.raise",
+        "error.catch",
+        "error.recover",
+        "cleanup.defer",
+        "cleanup.finally",
+        "boundary.http",
+        "boundary.tcp",
+        "boundary.file",
+        "boundary.db",
     ];
     let mut hooks = String::from(
         r#"    "fn.enter": {"index": "partial", "coverage": "supported", "*": "unsupported"},

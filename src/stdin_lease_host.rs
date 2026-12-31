@@ -331,6 +331,9 @@ mod tests {
 
 #[test]
 fn exhausted_test_ids_do_not_escape_their_scope() {
-    assert_eq!(with_exhausted_ids_for_test(issue), Err(Error::IdentityExhausted));
+    assert_eq!(
+        with_exhausted_ids_for_test(issue),
+        Err(Error::IdentityExhausted)
+    );
     assert!(issue().is_ok());
 }

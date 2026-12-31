@@ -24,6 +24,17 @@ pub(crate) enum HttpOp {
     Claim,
     UnaryResponse,
     ActorEnd,
+    ClientConfigurePool(i64),
+    ClientRequest(i64),
+    ClientStatus,
+    ClientHeaderValues,
+    ClientHeaderValueAt,
+    ClientTakeBody,
+    ClientTakeBodyResult(i64),
+    ClientReadChunk,
+    ClientBodyClose,
+    ClientResponseClose,
+    RespondBytes,
     StateReadScalar,
     StateReadText,
     StateWriteScalar,
@@ -72,6 +83,8 @@ impl Ty {
                 | Ty::HttpHandler
                 | Ty::HttpServer
                 | Ty::HttpRequest
+                | Ty::HttpClientResponse
+                | Ty::HttpClientBody
                 | Ty::ActorMailString
                 | Ty::ActorMailHttpRequest
         )
@@ -170,6 +183,62 @@ impl Checker<'_> {
             _ => Err(error(format!("unknown global HTTP operation {name}"))),
         }
     }
+    pub(super) fn http_client_global(
+        &mut self,
+        scope: &mut Scope,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<TypedValue, String> {
+        if self.state_guard.is_some() {
+            return Err(error("HTTP client capability outside critical state loan"));
+        }
+        match name {
+            "configure_pool" => {
+                if !self.signature.suspends || self.signature.actor.is_some() {
+                    return Err(error("HTTP pool configuration requires root supervisor"));
+                }
+                let values = self.http_args(
+                    scope,
+                    args,
+                    &[Ty::Text, Ty::Int, Ty::Int, Ty::Int, Ty::Int, Ty::Int],
+                )?;
+                let result = self.declarations.result_type(Ty::Void, Ty::Error);
+                Ok(self.http_value(
+                    result,
+                    HttpOp::ClientConfigurePool(Declarations::sum_schema(result).unwrap()),
+                    values,
+                ))
+            }
+            "request" => {
+                if !self.can_suspend()
+                    || !self.signature.actor.is_some_and(|id| {
+                        self.declarations.actors[id].generic.is_none()
+                            && self.declarations.actors[id].pipe.is_none()
+                    })
+                {
+                    return Err(error(
+                        "HTTP client request requires an admitted suspendable HTTP actor in this native profile",
+                    ));
+                }
+                let tuple = self.declarations.product_type(Ty::Text, 2);
+                let Ty::Product(product) = tuple else {
+                    unreachable!()
+                };
+                let headers = self.declarations.array_type(tuple);
+                let values = self.http_args(scope, args, &[Ty::Text, Ty::Text, headers])?;
+                self.uses_arrays = true;
+                let future = self.declarations.future_type(Ty::HttpClientResponse);
+                Ok(self.http_value(
+                    future,
+                    HttpOp::ClientRequest(Declarations::product_schema(product)),
+                    values,
+                ))
+            }
+            _ => Err(error(format!(
+                "unknown imported HTTP client operation {name}"
+            ))),
+        }
+    }
     pub(super) fn actor_end(&mut self, args: &[Expr]) -> Result<TypedValue, String> {
         let actor = self
             .signature
@@ -187,6 +256,7 @@ impl Checker<'_> {
     ) -> Result<TypedValue, String> {
         let (op, ty) = match (receiver.ty, name) {
             (Ty::ActorMailString, "value") => (HttpOp::MailValue, Ty::Text),
+            (Ty::HttpClientResponse, "status") => (HttpOp::ClientStatus, Ty::Int),
             (Ty::ActorMailHttpRequest, "value") => (HttpOp::MailValue, Ty::HttpRequest),
             (Ty::HttpHandler, "isolated") => (HttpOp::HandlerIsolated, Ty::Bool),
             (Ty::HttpHandler, "created") => (HttpOp::HandlerCreated, Ty::Int),
@@ -270,13 +340,15 @@ impl Checker<'_> {
                 return Err(error("handler.dispatch arity"));
             };
             let before = self.temporary_loans.clone();
-            let mut exchange = self.expression_expected(scope, arg, Some(Ty::HttpExchange))?;
-            if exchange.access != Access::Write {
+            let mut exchange = self.argument_value(scope, arg, Ty::HttpExchange, true)?;
+            if !matches!(exchange.access, Access::Write | Access::Own) {
                 if matches!(arg, Expr::Name(name) if Self::local(scope, name)?.access == Access::Write)
                 {
                     exchange = self.acquire_write(scope, exchange, &before)?;
                 } else {
-                    return Err(error("handler.dispatch requires exclusive exchange loan"));
+                    return Err(error(
+                        "handler.dispatch requires owned exchange or exclusive loan",
+                    ));
                 }
             }
             return Ok(self.http_value(
@@ -299,6 +371,7 @@ impl Checker<'_> {
         let future_exchange = self.declarations.future_type(Ty::HttpExchange);
         let bytes = self.declarations.array_type(Ty::Int);
         let future_bytes = self.declarations.future_type(bytes);
+        let text_array = self.declarations.array_type(Ty::Text);
         let (op, result, formals, write): (HttpOp, Ty, &[Ty], bool) = match (receiver.ty, name) {
             (Ty::HttpServer, "accept") => (HttpOp::Accept, future_exchange, &[], false),
             (Ty::HttpServer, "shutdown") => (HttpOp::Shutdown, future_void, &[Ty::Int], false),
@@ -331,6 +404,25 @@ impl Checker<'_> {
             (Ty::HttpExchange, "set_header") => {
                 (HttpOp::SetHeader, Ty::Void, &[Ty::Text, Ty::Text], true)
             }
+            (Ty::HttpClientResponse, "header_values") => {
+                (HttpOp::ClientHeaderValues, text_array, &[Ty::Text], false)
+            }
+            (Ty::HttpClientResponse, "take_body") => {
+                (HttpOp::ClientTakeBody, Ty::HttpClientBody, &[], true)
+            }
+            (Ty::HttpClientResponse, "close") => {
+                (HttpOp::ClientResponseClose, future_void, &[], true)
+            }
+            (Ty::HttpClientBody, "read_chunk") => {
+                (HttpOp::ClientReadChunk, future_bytes, &[Ty::Int], true)
+            }
+            (Ty::HttpClientBody, "close") => (HttpOp::ClientBodyClose, future_void, &[], true),
+            (Ty::HttpExchange, "respond_bytes") => (
+                HttpOp::RespondBytes,
+                future_void,
+                &[Ty::Int, Ty::Text, bytes],
+                true,
+            ),
             (Ty::HttpExchange, "respond") => (
                 HttpOp::Respond,
                 future_void,
@@ -347,27 +439,91 @@ impl Checker<'_> {
             (Ty::HttpExchange, "abort") => (HttpOp::Abort, Ty::Void, &[], true),
             _ => return Err(error(format!("unknown typed HTTP method {name}"))),
         };
+        // A response Future created through a borrowed exchange retains
+        // that loan's origin. It can be discarded by a synchronous middleware
+        // callback, but cannot be returned or awaited as an owned Future.
+        let borrowed_response = matches!(op, HttpOp::Respond | HttpOp::RespondBytes)
+            && receiver.access != Access::Own
+            && !receiver.place.is_some_and(|place| {
+                scope
+                    .values()
+                    .any(|binding| binding.index == place && binding.access == Access::Own)
+            });
+        let response_root = receiver.root;
         let values = self.http_args(scope, args, formals)?;
         if write {
             receiver = self.acquire_write(scope, receiver, previous_reads)?;
         }
         let mut all = vec![receiver.value];
         all.extend(values);
-        Ok(self.http_value(result, op, all))
+        let mut value = self.http_value(result, op, all);
+        if borrowed_response {
+            value.access = Access::Read;
+            value.root = response_root;
+            value.writable = false;
+        }
+        Ok(value)
     }
     pub(super) fn await_value(
         &mut self,
         scope: &mut Scope,
         expression: &Expr,
     ) -> Result<TypedValue, String> {
-        if !self.can_suspend() {
-            return Err(error("await in nonsuspending callable"));
+        if !self.can_suspend() || self.state_guard.is_some() {
+            return Err(error(
+                "await requires suspendable callable outside a critical state loan",
+            ));
         }
         let value = if let Expr::Name(name) = expression {
-            self.consume(scope, name)?
+            if let Ty::TaskFuture(payload) = Self::local(scope, name)?.ty {
+                if let (Some(audit), Some(binding)) = (&mut self.audit, scope.get(name)) {
+                    audit.take_task_result(binding);
+                }
+                let owner = scope.get_mut(name).unwrap();
+                if owner.task_result_consumed || owner.access != Access::Own {
+                    return Err(error("task result already consumed"));
+                }
+                owner.task_result_consumed = true;
+                let index = owner.index;
+                self.record_exceptional_ownership(scope);
+                TypedValue::owned(Ty::TaskReady(payload), Value::Local(index))
+            } else {
+                self.consume(scope, name)?
+            }
         } else {
-            self.expression(scope, expression)?
+            let value = self.expression_context(scope, expression, true)?;
+            match value.ty {
+                // `await spawn X()` waits until the actor is ready.
+                Ty::ActorRef(id)
+                    if self.declarations.is_mail_actor(id)
+                        && matches!(expression, Expr::Spawn(..)) =>
+                {
+                    TypedValue::owned(Ty::SpawnFuture(id), value.value)
+                }
+                _ => value,
+            }
         };
+        self.expire_local_loans(scope)?;
+        if matches!(value.ty, Ty::NioFuture(_)) {
+            return self.nio_await(value);
+        }
+        if matches!(
+            value.ty,
+            Ty::SpawnFuture(_)
+                | Ty::RequestFuture(_)
+                | Ty::RequestFutureV2(_)
+                | Ty::DoneFuture
+                | Ty::TaskFuture(_)
+                | Ty::TaskReady(_)
+                | Ty::CallFuture(_)
+                | Ty::StreamFuture(_)
+                | Ty::StreamCloseFuture
+                | Ty::StreamSinkFuture
+                | Ty::PipeDoneFuture(_)
+                | Ty::PipeEmitFuture
+        ) {
+            return self.generic_await(value);
+        }
         let Ty::Future(index) = value.ty else {
             return Err(error("await requires Future<T>"));
         };
@@ -375,6 +531,23 @@ impl Checker<'_> {
             return Err(error("await requires owned future"));
         }
         let result = self.declarations.future_types.borrow()[index];
+        if self
+            .declarations
+            .actors
+            .iter()
+            .any(|actor| actor.generic.is_some())
+            || self.uses_cli
+        {
+            let value = Value::Await(
+                result,
+                Box::new(Value::Cli(CliOp::TaskAwait, vec![value.value])),
+            );
+            return Ok(if result.owner() {
+                TypedValue::owned(result, value)
+            } else {
+                TypedValue::plain(result, value)
+            });
+        }
         self.uses_http = true;
         if result == Ty::Text {
             self.uses_text = true;

@@ -67,21 +67,41 @@ fn compiler_owned_pure_core_exports_execute_with_canonical_identity() {
         ("core/budget_growth_v2.atto", "budget_growth_v2"),
         ("atto.alloc/budget_growth_v2", "budget_growth_v2"),
     ] {
-        let source = format!("import module {method} as policy from \"{selector}\";\nfnc main(): int {{ return policy.plan(8, 8, 1, 32, 24) + 26; }}");
+        let source = format!(
+            "import module {method} as policy from \"{selector}\";\nfnc main(): int {{ return policy.plan(8, 8, 1, 32, 24) + 26; }}"
+        );
         let output = invoke(&source, "run");
-        assert!(output.status.success(), "{selector}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{selector}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(output.stdout, b"42\n");
     }
     let source = "import module html_text_width_v1 as width from \"atto.core/html_text_width_v1\";\n\
         import module utf8_width_v1 as utf8 from \"atto.core/utf8_width_v1\";\n\
         fnc main(): int { return width.checked_step(31, 38, 34) + utf8.scalar_width(1114111) + 1; }";
     let output = invoke(source, "run");
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(output.stdout, b"42\n");
-    for selector in ["core.html_text_width_v1", "'core.html_text_width_v1'", "\"core.html_text_width_v1\""] {
-        let source = format!("import namespace html_text_width_v1 as width from {selector};\nfnc main(): int {{ return width.checked_step(36,42,34); }}");
+    for selector in [
+        "core.html_text_width_v1",
+        "'core.html_text_width_v1'",
+        "\"core.html_text_width_v1\"",
+    ] {
+        let source = format!(
+            "import namespace html_text_width_v1 as width from {selector};\nfnc main(): int {{ return width.checked_step(36,42,34); }}"
+        );
         let output = invoke(&source, "run");
-        assert!(output.status.success(), "{selector}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{selector}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         assert_eq!(output.stdout, b"42\n");
     }
 }

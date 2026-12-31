@@ -3,9 +3,9 @@
 //! compiler and toolchain identities, current pins and master keys.
 //! No guest access, automatic registry trust or default CLI cache activation.
 
-pub mod actor_placement;
 /// Pinned Rust host allocator substrate; not guest integration.
 pub mod actor_arena;
+pub mod actor_placement;
 pub mod actor_scalar_profile_v1;
 pub mod actor_slab_heap;
 pub mod actor_slab_temporal_heap;
