@@ -69,6 +69,17 @@ fn scalar(p: &mut Parser<'_>, min: u8, depth: usize) -> Result<Expr, String> {
                 p.next()?;
                 p.node(Expr::Literal(value))?
             }
+            Token::Word("Integer") if !p.parameters.iter().any(|n| n == "Integer") => {
+                p.next()?;
+                p.expect(Token::Punct(b'.'))?;
+                p.expect(Token::Word("div_trunc"))?;
+                p.expect(Token::Punct(b'('))?;
+                let a = Box::new(scalar(p, 0, depth + 1)?);
+                p.expect(Token::Punct(b','))?;
+                let b = Box::new(scalar(p, 0, depth + 1)?);
+                p.expect(Token::Punct(b')'))?;
+                p.node(Expr::Div(a, b))?
+            }
             Token::Word(name) => {
                 let index = p
                     .parameters
