@@ -10,7 +10,7 @@ use std::{
 /// A record store that aborts on a wrong handle, type, shape or field, a small
 /// array store, and the text calls that a program without text still opens and
 /// closes.
-const HOST: &str = r#"
+pub const HOST: &str = r#"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,6 +33,10 @@ int64_t ores_record_new_mutable(int64_t schema, int64_t fields, const int64_t *v
 }
 int64_t ores_record_new(int64_t schema, int64_t fields, const int64_t *values) {
     return ores_record_new_mutable(schema, fields, values, 0);
+}
+int64_t ores_record_schema(int64_t handle) {
+    if (handle < 1 || handle > count) abort();
+    return records[handle - 1].schema;
 }
 int64_t ores_record_check(int64_t handle, int64_t schema) { find(handle, schema); return 0; }
 int64_t ores_record_check_shape(int64_t handle, int64_t schema, int64_t fields) {
@@ -124,12 +128,24 @@ int32_t ores_string_split_literal(void *region, int64_t handle, int64_t text, in
         ores_string_literal(texts[text - 1].data + from, texts[text - 1].size - from));
 }
 int32_t oreslang_nominal_entry_v1(int64_t *);
+#ifdef COVERAGE_SITES
+/* Exits normally after a checked failure, to show the counts before it. */
+extern int64_t atto_cov_counters_v1[COVERAGE_SITES];
+int main(void) {
+    int64_t value = -77;
+    if (oreslang_nominal_entry_v1(&value) != 0) puts("checked failure");
+    else printf("%lld\n", (long long)value);
+    for (int i = 0; i < COVERAGE_SITES; ++i) printf("%lld\n", (long long)atto_cov_counters_v1[i]);
+    return 0;
+}
+#else
 int main(void) {
     int64_t value = -77;
     if (oreslang_nominal_entry_v1(&value) != 0) return 9;
     printf("%lld\n", (long long)value);
     return 0;
 }
+#endif
 "#;
 
 fn scratch() -> std::path::PathBuf {

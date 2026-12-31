@@ -211,4 +211,5 @@ fn capabilities_name_the_coverage_hooks() {
     assert!(manifest.contains(r#""coverage": {"modes": ["aot"], "level": "L1"}"#));
     assert!(manifest.contains(r#""stmt": {"coverage": "supported", "*": "unsupported"}"#));
     assert!(manifest.contains(r#""error.throw": "unsupported""#));
+    assert!(manifest.contains("emit-coverage-nominal-object-v1"));
 }
