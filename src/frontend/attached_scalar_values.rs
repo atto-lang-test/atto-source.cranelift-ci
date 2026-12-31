@@ -425,8 +425,8 @@ impl<'a> Reader<'a> {
         match self.p.current {
             Token::Word("||") => ("||", 1),
             Token::Word("&&") => ("&&", 2),
-            Token::Word("==") => ("==", 3),
-            Token::Word("!=") => ("!=", 3),
+            Token::Word("==" | "eq") => ("==", 3),
+            Token::Word("!=" | "neq") => ("!=", 3),
             Token::Punct(b'<') => ("<", 4),
             Token::Punct(b'>') => (">", 4),
             Token::Word("<=") => ("<=", 4),
