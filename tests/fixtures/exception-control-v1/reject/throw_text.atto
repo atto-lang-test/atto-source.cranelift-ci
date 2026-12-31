@@ -1,2 +1,2 @@
-// reject: expected Error, found Int
+// reject: E_FAILURE_TRAIT
 pub fnc main(): int { throw! 42; }

@@ -6,7 +6,7 @@
 # `// signal:` for a signal sent after its first output, or `// reject:` for a
 # diagnostic. A server in http/ prints its port, then answers one
 # `// get: PATH STATUS BODY` after another.
-# CARRIERS and JOBS override the defaults.
+# CARRIERS and JOBS override the defaults. ONLY is a pattern of program names.
 set -euo pipefail
 export BACKEND=$1 COMPILER=$2 BUILDER=$3
 WORK=${4:-$(mktemp -d)}
@@ -96,10 +96,37 @@ serve() {
   echo "ok   $name"
 }
 export -f compile check serve
-programs=("$FIXTURES"/pass/*.atto "$FIXTURES"/reject/*.atto)
-# The first program also compiles the shared runtime objects.
+run() { # source
+  case $1 in */http/*) serve "$1" ;; *) check "$1" ;; esac
+}
+export -f run
+rejects=() slow=() programs=()
+for source in "$FIXTURES"/{http,pass,reject}/*.atto; do
+  # shellcheck disable=SC2053 # ONLY is a pattern
+  [[ $(basename "$source" .atto) == ${ONLY:-*} ]] || continue
+  case $source in
+    */reject/*) rejects+=("$source") ;;
+    */http/* | *_deadline.atto) slow+=("$source") ;;
+    *) programs+=("$source") ;;
+  esac
+done
+programs=(${slow[@]+"${slow[@]}"} ${programs[@]+"${programs[@]}"})
+[ $((${#programs[@]} + ${#rejects[@]})) -gt 0 ] || { echo "no program matches $ONLY"; exit 2; }
+JOBS=${JOBS:-6}
+all() { # jobs, sources
+  local jobs=$1; shift
+  [ $# -eq 0 ] || printf '%s\0' "$@" | xargs -0 -n1 -P "$jobs" bash -c 'run "$0"'
+}
+# Rejected programs need no runtime, so they run while the first program
+# compiles the shared runtime objects. The slowest programs start first.
 status=0
-bash -c 'check "$0"' "${programs[0]}" || status=1
-printf '%s\0' "${programs[@]:1}" | xargs -0 -n1 -P "${JOBS:-6}" bash -c 'check "$0"' || status=1
-for source in "$FIXTURES"/http/*.atto; do serve "$source" || status=1; done
+all $((JOBS > 1 ? JOBS - 1 : 1)) ${rejects[@]+"${rejects[@]}"} &
+rejecting=$!
+if [ ${#programs[@]} -gt 0 ]; then
+  last=$((${#programs[@]} - 1))
+  run "${programs[$last]}" || status=1
+  unset "programs[$last]"
+fi
+wait "$rejecting" || status=1
+all "$JOBS" ${programs[@]+"${programs[@]}"} || status=1
 exit $status
