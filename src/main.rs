@@ -264,6 +264,32 @@ fn run() -> Result<(), String> {
         }
         return Ok(());
     }
+    if mode == "emit-native-actor-interface-v1" {
+        let usage =
+            "emit-native-actor-interface-v1 <source.atto> <new-attoabi-file> <new-attoi-file>";
+        let source = std::path::PathBuf::from(argv.next().ok_or(usage)?);
+        let abi = std::path::PathBuf::from(argv.next().ok_or(usage)?);
+        let interface = std::path::PathBuf::from(argv.next().ok_or(usage)?);
+        if argv.next().is_some() || source.extension().is_none_or(|ext| ext != "atto") {
+            return Err(usage.into());
+        }
+        let mut text = String::new();
+        open_source_file(&source)?
+            .take(65537)
+            .read_to_string(&mut text)
+            .map_err(|e| e.to_string())?;
+        let files = orescranelift::actor_scalar_profile_v1::native_actor_interface(&text)?;
+        let create = |path: &std::path::Path, text: &str| {
+            std::fs::File::create_new(path)
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .map_err(|e| format!("{}: {e}", path.display()))
+        };
+        create(&abi, &files.attoabi)?;
+        // Leave both files or neither.
+        return create(&interface, &files.attoi).inspect_err(|_| {
+            let _ = std::fs::remove_file(&abi);
+        });
+    }
     if mode == "emit-actor-bundle-v1" {
         let usage = "emit-actor-bundle-v1 <source.atto> <fresh-directory>";
         let source = std::path::PathBuf::from(argv.next().ok_or(usage)?);

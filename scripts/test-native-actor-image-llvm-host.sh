@@ -52,6 +52,12 @@ build() { # name
   "$cranelift" emit-native-actor-image-v1 "$work/src/$1.atto" \
     "$work/cranelift/$1.o" "$work/cranelift/$1.manifest"
   cmp "$work/llvm/$1.manifest" "$work/cranelift/$1.manifest"
+  "$llvmc" --target=host "--actor-abi=$work/llvm/$1.attoabi" "--actor-interface=$work/llvm/$1.attoi" \
+    "$work/src/$1.atto" >/dev/null
+  "$cranelift" emit-native-actor-interface-v1 "$work/src/$1.atto" \
+    "$work/cranelift/$1.attoabi" "$work/cranelift/$1.attoi"
+  cmp "$work/llvm/$1.attoabi" "$work/cranelift/$1.attoabi"
+  cmp "$work/llvm/$1.attoi" "$work/cranelift/$1.attoi"
   local compiler
   for compiler in llvm cranelift; do
     "$cc" "${so_flags[@]}" "$work/$compiler/$1.o" -o "$work/$compiler/$1.module"
