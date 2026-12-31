@@ -689,7 +689,12 @@ impl Parser {
     fn at_tokens(&self, expected: &[&str]) -> bool {
         self.tokens
             .get(self.at..self.at + expected.len())
-            .is_some_and(|tokens| tokens.iter().zip(expected).all(|(token, text)| token == text))
+            .is_some_and(|tokens| {
+                tokens
+                    .iter()
+                    .zip(expected)
+                    .all(|(token, text)| token == text)
+            })
     }
     fn expr(&mut self, precedence: u8, depth: usize) -> Result<Expr, String> {
         if depth > MAX_DEPTH {

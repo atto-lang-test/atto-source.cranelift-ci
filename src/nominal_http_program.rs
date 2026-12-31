@@ -4474,7 +4474,10 @@ mod tests {
             let bare_object = super::super::emit(&program).expect("native actor object");
             assert!(bare_object.len() > 1000);
         }
-        for wrong in ["handle_state(1)", "imports::handle_state(critical-read |s| -> s.count)"] {
+        for wrong in [
+            "handle_state(1)",
+            "imports::handle_state(critical-read |s| -> s.count)",
+        ] {
             let text = format!(
                 "{outside}{}",
                 bare.replace("await sleep(1ms);", &format!("val z = {wrong};"))

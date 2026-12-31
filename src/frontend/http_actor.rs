@@ -505,7 +505,8 @@ pub(crate) fn parse(source: &str, units: &[SourceModule<'_>]) -> Result<Actor, S
             p.punct(b';')?;
             body_name = Some(body);
             actions.push(Action::Body);
-        } else if matches!(p.0.current, Token::Word(word) if word == "self" || word == "handle_state") {
+        } else if matches!(p.0.current, Token::Word(word) if word == "self" || word == "handle_state")
+        {
             // `self.handle_state(...)` and a bare `handle_state(...)` are one intrinsic.
             if p.take_word("self")? {
                 p.punct(b'.')?;
