@@ -5,7 +5,7 @@
 //! the Java and .NET hot-upgrade tests use:
 //!
 //! ```text
-//! define actor T as
+//! define [serial] actor T as
 //!   let int f [= <int literal>];          // 1..=3 int fields (let = mut, val = let)
 //!   [on_start(): void { self.f = <expr>; ... return; }]
 //!   receive(ActorMail<int> mail): void {
@@ -13,6 +13,8 @@
 //!     [self.send(<expr>);]
 //!     return;
 //!   }
+//!   [upgrade from (int f, ...) as |old, s| -> { s.f = <expr>; ... drop! old.g; ... }]
+//!   [downgrade to (int f, ...) as |cur, s| -> { ... }]
 //! end
 //! [pub routine main(): void { return; }]
 //! ```
@@ -31,7 +33,10 @@
 //! Hot upgrade replaces the generation between two dispatches; identities and
 //! the derived migration rule are those of LLVM AttoActorCodeImageV1.hpp and
 //! #2145 (carry same name and type, initialize new fields from constant
-//! initializers, refuse removal, rename and retype). Status codes are the
+//! initializers, refuse removal, rename and retype). A migration block that
+//! names exactly the other version's fields replaces the derived rule. An
+//! upgrade happens inside one call, so when a block fails the actor simply
+//! keeps its old state and code. Status codes are the
 //! shared AttoActorHeapUpgradeStatus 0..6.
 
 use std::any::Any;
@@ -45,6 +50,10 @@ use crate::frontend;
 
 /// Shared cross-backend upgrade status codes, defined once with the arena.
 pub use crate::actor_arena::upgrade_v1::UpgradeStatus;
+
+mod migration;
+use migration::{Block, BlockStep};
+type MigrationDecl = Block<Vec<Tok>>;
 
 const MAX_FIELDS: usize = 3;
 const MAX_SOURCE: usize = 16384;
@@ -81,6 +90,7 @@ pub struct ActorGenerationV1 {
     start: Vec<Assignment>,
     receive: Vec<Assignment>,
     send: Option<Handler>,
+    migrations: Vec<Block<Handler>>,
     image_id: String,
 }
 
@@ -106,6 +116,9 @@ impl ActorGenerationV1 {
             start: compile_all(decl.start)?,
             receive: compile_all(decl.receive)?,
             send: decl.send.map(|e| jit_handler(&params, &e)).transpose()?,
+            migrations: compile_blocks(&params, decl.migrations, |program| {
+                backend::compile(&program).map(|code| Handler::Jit(Box::new(code)))
+            })?,
             actor_type: decl.actor_type,
             fields: decl.fields,
         }))
@@ -217,15 +230,27 @@ pub fn emit_upgrade_image(source: &str, older_manifest: &str) -> Result<ActorIma
         ));
     }
     // Message protocol and supervisor contract follow from the actor type here.
-    if let Err(refusals) = plan_migration(&older.fields, &decl.fields) {
+    let covered = migration::upgrades_from(&decl.migrations, &older.fields);
+    let missing = if decl.migrations.iter().all(|b| b.reverse) {
+        ", which needs an explicit migrator"
+    } else {
+        ", and no 'upgrade from' block names exactly the previous fields"
+    };
+    let derived = plan_migration(&older.fields, &decl.fields, |at| {
+        decl.start.iter().any(|(field, _)| *field == at)
+    });
+    if let (false, Err(refusals)) = (covered, derived) {
         let reasons: Vec<String> = refusals
             .iter()
             .map(|refusal| match refusal {
                 Refusal::Removed(field) => format!(
-                    "E_UPGRADE_MIGRATE_MISSING: actor {name}: field '{field}' was removed or renamed, which needs an explicit migrator"
+                    "E_UPGRADE_MIGRATE_MISSING: actor {name}: field '{field}' was removed or renamed{missing}"
                 ),
                 Refusal::Unsourced(field) => format!(
                     "E_UPGRADE_FIELD_UNSOURCED: actor {name}: new field '{field}' has no literal initializer to start from"
+                ),
+                Refusal::Started(field) => format!(
+                    "E_UPGRADE_FIELD_UNSOURCED: actor {name}: new field '{field}' is set by on_start, which an upgrade does not run"
                 ),
             })
             .collect();
@@ -270,6 +295,26 @@ fn emit_declaration(source: &str, decl: ActorDecl) -> Result<ActorImageV1, Strin
         ));
         objects.push(object);
     }
+    for block in compile_blocks(&params, decl.migrations, |program| {
+        let object =
+            backend::emit_qualified_provider(&program, &handler_symbol(&image_id, objects.len()))?;
+        let digest = crate::sha256::hex_digest(&object);
+        objects.push(object);
+        Ok(digest)
+    })? {
+        manifest.push_str(&format!(
+            "migration\t{}\t{}\n",
+            block.keyword(),
+            block.header.join(",")
+        ));
+        for step in &block.steps {
+            manifest.push_str(&match step {
+                BlockStep::Carry(from) => format!("step\tcarry\t{from}\n"),
+                BlockStep::Initialize(word) => format!("step\tinit\t{word}\n"),
+                BlockStep::Compute(digest) => format!("step\tcompute\t{digest}\n"),
+            });
+        }
+    }
     manifest.push_str("end\n");
     Ok(ActorImageV1 { manifest, objects })
 }
@@ -295,6 +340,7 @@ impl ActorGenerationV1 {
             fields,
             image_id,
             handlers,
+            migrations,
         } = parse_manifest(manifest)?;
         let mut generation = ActorGenerationV1 {
             actor_type,
@@ -302,23 +348,35 @@ impl ActorGenerationV1 {
             start: Vec::new(),
             receive: Vec::new(),
             send: None,
+            migrations: Vec::new(),
             image_id,
         };
-        for (index, role) in handlers.into_iter().enumerate() {
+        let linked = |generation: &ActorGenerationV1, index: usize| {
             let symbol = handler_symbol(&generation.image_id, index);
             let address = lookup(&symbol)
                 .filter(|p| !p.is_null())
                 .ok_or_else(|| bad_manifest(&format!("missing symbol {symbol}")))?;
-            let handler = Handler::Linked {
+            Ok::<_, String>(Handler::Linked {
                 // SAFETY: the caller guarantees this is `emit_image` code.
                 entry: unsafe { std::mem::transmute::<*const (), ScalarEntry>(address) },
                 _image: Rc::clone(&image),
-            };
+            })
+        };
+        let mut next = handlers.len();
+        for (index, role) in handlers.into_iter().enumerate() {
+            let handler = linked(&generation, index)?;
             match role {
                 Role::Start(field) => generation.start.push(Assignment { field, handler }),
                 Role::Receive(field) => generation.receive.push(Assignment { field, handler }),
                 Role::Send => generation.send = Some(handler),
             }
+        }
+        for block in migrations {
+            let block = block.try_map(|_, ()| {
+                next += 1;
+                linked(&generation, next - 1)
+            })?;
+            generation.migrations.push(block);
         }
         Ok(Rc::new(generation))
     }
@@ -337,6 +395,7 @@ struct ManifestV1 {
     fields: Vec<FieldDecl>,
     image_id: String,
     handlers: Vec<Role>,
+    migrations: Vec<Block<()>>,
 }
 
 fn bad_manifest(why: &str) -> String {
@@ -384,6 +443,7 @@ fn parse_manifest(manifest: &str) -> Result<ManifestV1, String> {
     }
     let mut fields: Vec<FieldDecl> = Vec::new();
     let mut handlers = Vec::new();
+    let mut migrations: Vec<Block<()>> = Vec::new();
     for line in lines {
         let columns: Vec<&str> = line.split('\t').collect();
         match columns[..] {
@@ -404,7 +464,52 @@ fn parse_manifest(manifest: &str) -> Result<ManifestV1, String> {
                     },
                 });
             }
-            ["handler", role, field, digest] if hex(digest) => {
+            ["migration", direction, header] => {
+                let header: Vec<String> = header.split(',').map(str::to_owned).collect();
+                let repeated = |(i, name)| header[..i].contains(name);
+                if header.len() > MAX_FIELDS
+                    || header.iter().any(|name| !ident(name))
+                    || header.iter().enumerate().any(repeated)
+                {
+                    return Err(bad("malformed migration header"));
+                }
+                migrations.push(Block {
+                    reverse: match direction {
+                        "upgrade" => false,
+                        "downgrade" => true,
+                        _ => return Err(bad("unknown migration direction")),
+                    },
+                    header,
+                    steps: Vec::new(),
+                });
+            }
+            ["step", kind, operand] if !migrations.is_empty() => {
+                let block = migrations.last_mut().expect("checked above");
+                let (own, other) = (fields.len(), block.header.len());
+                let (read, built) = if block.reverse {
+                    (own, other)
+                } else {
+                    (other, own)
+                };
+                if block.steps.len() == built {
+                    return Err(bad("too many migration steps"));
+                }
+                block.steps.push(match kind {
+                    "carry" => BlockStep::Carry(
+                        operand
+                            .parse()
+                            .ok()
+                            .filter(|from| *from < read)
+                            .ok_or_else(|| bad("migration carries an unknown field"))?,
+                    ),
+                    "init" => BlockStep::Initialize(
+                        operand.parse().map_err(|_| bad("malformed initializer"))?,
+                    ),
+                    "compute" if hex(operand) => BlockStep::Compute(()),
+                    _ => return Err(bad("unknown migration step")),
+                });
+            }
+            ["handler", role, field, digest] if hex(digest) && migrations.is_empty() => {
                 let index = || {
                     field
                         .parse::<usize>()
@@ -433,11 +538,22 @@ fn parse_manifest(manifest: &str) -> Result<ManifestV1, String> {
     if fields.is_empty() || fields.len() > MAX_FIELDS {
         return Err(bad("an actor needs 1..=3 fields"));
     }
+    if migrations.iter().any(|b| {
+        b.steps.len()
+            != if b.reverse {
+                b.header.len()
+            } else {
+                fields.len()
+            }
+    }) {
+        return Err(bad("incomplete migration"));
+    }
     Ok(ManifestV1 {
         actor_type,
         fields,
         image_id,
         handlers,
+        migrations,
     })
 }
 
@@ -595,9 +711,12 @@ impl ScalarActorV1 {
         }
         let migrated = candidate.state_canonical() != current.state_canonical();
         // Plan first, so rule refusals happen while the arena is untouched.
-        let plan = if migrated {
-            plan_migration(&current.fields, &candidate.fields)
-                .map_err(|refusals| (UpgradeStatus::Shape, refusals[0].to_string()))?
+        let block = migration::find(&current, &candidate);
+        let plan = if migrated && block.is_none() {
+            plan_migration(&current.fields, &candidate.fields, |at| {
+                candidate.start.iter().any(|a| a.field == at)
+            })
+            .map_err(|refusals| (UpgradeStatus::Shape, refusals[0].to_string()))?
         } else {
             Vec::new()
         };
@@ -616,6 +735,12 @@ impl ScalarActorV1 {
                 old_count,
                 new_count,
                 |old, new| {
+                    if let Some(block) = &block {
+                        let words = block.run(|at| old.get(at).copied()).ok_or(())?;
+                        for (i, word) in words[..new_count].iter().enumerate() {
+                            new.set(i, *word).map_err(|_| ())?;
+                        }
+                    }
                     for (i, step) in plan.iter().enumerate() {
                         let word = match *step {
                             Step::Carry(from) => *old.get(from).ok_or(())?,
@@ -642,6 +767,12 @@ impl ScalarActorV1 {
             self.state = Some(arena);
             status
         };
+        if status == UpgradeStatus::Declined {
+            return refuse(
+                status,
+                "the migration block failed; the actor keeps its state and code",
+            );
+        }
         if status != UpgradeStatus::Ok {
             return refuse(status, "actor state arena refused the upgrade");
         }
@@ -667,6 +798,8 @@ enum Step {
 enum Refusal {
     Removed(String),
     Unsourced(String),
+    /// New, and assigned by `on_start`, which an upgrade does not run.
+    Started(String),
 }
 
 impl std::fmt::Display for Refusal {
@@ -677,6 +810,10 @@ impl std::fmt::Display for Refusal {
                 f,
                 "new field {name} has no compile-time constant initializer"
             ),
+            Refusal::Started(name) => write!(
+                f,
+                "new field {name} is set by on_start, which an upgrade does not run"
+            ),
         }
     }
 }
@@ -684,16 +821,21 @@ impl std::fmt::Display for Refusal {
 /// Derived migration: carry same name (all fields are int), initialize a new
 /// field from its constant initializer, refuse an implicit removal. Every
 /// refusal is reported, removals first, so a rename names its removed field.
-fn plan_migration(old: &[FieldDecl], new: &[FieldDecl]) -> Result<Vec<Step>, Vec<Refusal>> {
+fn plan_migration(
+    old: &[FieldDecl],
+    new: &[FieldDecl],
+    started: impl Fn(usize) -> bool,
+) -> Result<Vec<Step>, Vec<Refusal>> {
     let mut refusals: Vec<Refusal> = old
         .iter()
         .filter(|o| !new.iter().any(|n| n.name == o.name))
         .map(|o| Refusal::Removed(o.name.clone()))
         .collect();
     let mut steps = Vec::new();
-    for n in new {
+    for (at, n) in new.iter().enumerate() {
         match (old.iter().position(|o| o.name == n.name), n.constant_init) {
             (Some(from), _) => steps.push(Step::Carry(from)),
+            (None, Some(_)) if started(at) => refusals.push(Refusal::Started(n.name.clone())),
             (None, Some(word)) => steps.push(Step::Initialize(word)),
             (None, None) => refusals.push(Refusal::Unsourced(n.name.clone())),
         }
@@ -724,6 +866,29 @@ fn run_handler(handler: &Handler, state: &[i64], value: i64) -> Result<i64, Stri
             backend::scalar_entry_result(status, out)
         }
     }
+}
+
+/// Compile the assignments of every block. `params` are this actor's fields.
+fn compile_blocks<Code>(
+    params: &[String],
+    blocks: Vec<MigrationDecl>,
+    mut compile: impl FnMut(frontend::Program) -> Result<Code, String>,
+) -> Result<Vec<Block<Code>>, String> {
+    blocks
+        .into_iter()
+        .map(|block| {
+            let (read, built) = if block.reverse {
+                (params.to_vec(), block.header.clone())
+            } else {
+                (block.header.clone(), params.to_vec())
+            };
+            block.try_map(|at, expr| {
+                handler_program(&read, &expr)
+                    .and_then(&mut compile)
+                    .map_err(|why| format!("migration of actor field '{}': {why}", built[at]))
+            })
+        })
+        .collect()
 }
 
 fn jit_handler(params: &[String], expr: &[Tok]) -> Result<Handler, String> {
@@ -831,6 +996,7 @@ struct ActorDecl {
     start: Vec<(usize, Vec<Tok>)>,
     receive: Vec<(usize, Vec<Tok>)>,
     send: Option<Vec<Tok>>,
+    migrations: Vec<MigrationDecl>,
 }
 
 struct Cursor {
@@ -932,6 +1098,8 @@ fn parse_actor(source: &str) -> Result<ActorDecl, String> {
         at: 0,
     };
     c.expect_word("define")?;
+    // Direct `self.f` belongs to serial actors; the plain form predates that.
+    c.word("serial");
     c.expect_word("actor")?;
     let actor_type = c.ident()?;
     c.expect_word("as")?;
@@ -968,6 +1136,9 @@ fn parse_actor(source: &str) -> Result<ActorDecl, String> {
         return Err(deny("an actor needs 1..=3 int fields"));
     }
     let resolve = |name: &str| fields.iter().position(|f| f.name == name);
+    // Blocks are read last: whether a literal counts depends on `on_start`.
+    let mut blocks = Vec::new();
+    skip_blocks(&mut c, &mut blocks);
     let mut start = Vec::new();
     if c.word("on_start") {
         for p in *b"():" {
@@ -982,6 +1153,7 @@ fn parse_actor(source: &str) -> Result<ActorDecl, String> {
         c.expect_punct(b';')?;
         c.expect_punct(b'}')?;
     }
+    skip_blocks(&mut c, &mut blocks);
     c.expect_word("receive")?;
     c.expect_punct(b'(')?;
     c.expect_word("ActorMail")?;
@@ -1014,6 +1186,23 @@ fn parse_actor(source: &str) -> Result<ActorDecl, String> {
     c.expect_word("return")?;
     c.expect_punct(b';')?;
     c.expect_punct(b'}')?;
+    skip_blocks(&mut c, &mut blocks);
+    let rest = c.at;
+    let literals: Vec<Option<i64>> = fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            f.constant_init
+                .filter(|_| !start.iter().any(|(field, _)| *field == i))
+        })
+        .collect();
+    let mut migrations = Vec::new();
+    for at in blocks {
+        c.at = at;
+        let block = migration::parse(&mut c, &fields, &literals, &migrations)?;
+        migrations.push(block);
+    }
+    c.at = rest;
     c.expect_word("end")?;
     if c.word("pub") {
         c.expect_word("routine")?;
@@ -1046,7 +1235,19 @@ fn parse_actor(source: &str) -> Result<ActorDecl, String> {
         start,
         receive,
         send,
+        migrations,
     })
+}
+
+/// Step over migration blocks, noting where each one starts.
+fn skip_blocks(c: &mut Cursor, blocks: &mut Vec<usize>) {
+    while migration::at_block(c) {
+        blocks.push(c.at);
+        while c.peek().is_some_and(|t| *t != Tok::Punct(b'}')) {
+            c.at += 1;
+        }
+        c.at += 1;
+    }
 }
 
 fn assignment(
