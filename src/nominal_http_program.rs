@@ -2339,7 +2339,7 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
         | Guest::SumUnwrap(_, _, value)
         | Guest::Print(_, _, _, value)
         | Guest::ToText(_, value)
-        | Guest::InterfaceCast(_, _, value)
+        | Guest::InterfaceCast(value)
         | Guest::Await(_, value)
         | Guest::ArrayPop(_, value) => local_reads(value, reads),
         Guest::Binary(_, lhs, rhs)
@@ -2363,7 +2363,7 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
             local_reads(yes, reads);
             local_reads(no, reads);
         }
-        Guest::InterfaceCall(_, _, receiver, args) => {
+        Guest::InterfaceCall(_, receiver, args) => {
             local_reads(receiver, reads);
             for arg in args {
                 local_reads(arg, reads);
@@ -3778,7 +3778,7 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
         | Guest::SumUnwrap(_, _, value)
         | Guest::Print(_, _, _, value)
         | Guest::ToText(_, value)
-        | Guest::InterfaceCast(_, _, value)
+        | Guest::InterfaceCast(value)
         | Guest::Await(_, value)
         | Guest::ArrayPop(_, value) => http_expression_ops(value, ops),
         Guest::Binary(_, a, b)
@@ -3802,7 +3802,7 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
             http_expression_ops(b, ops);
             http_expression_ops(c, ops);
         }
-        Guest::InterfaceCall(_, _, receiver, args) => {
+        Guest::InterfaceCall(_, receiver, args) => {
             http_expression_ops(receiver, ops);
             for arg in args {
                 http_expression_ops(arg, ops);
