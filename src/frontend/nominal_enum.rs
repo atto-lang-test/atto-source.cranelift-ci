@@ -270,11 +270,13 @@ impl Parser {
             None
         };
         let subject = self.expr(0, depth + 1)?;
+        self.cover_value_match();
         self.need("over")?;
         let mut arms = Vec::new();
         while !self.eat("end") {
+            let at = self.at;
             let pattern = self.pattern()?;
-            let value = self.expr(0, depth + 1)?;
+            let value = self.cover_value(at, |parser| parser.expr(0, depth + 1))?;
             self.eat(",");
             arms.push((pattern, value));
             if arms.len() > MAX_FIELDS {
@@ -1046,7 +1048,13 @@ impl Checker<'_> {
         for (test, bindings, guard, body) in self.enum_patterns(subject.ty, local, arms, lender)? {
             let condition = self.guarded(scope, test, &bindings, guard, lender)?;
             let mut arm = scope.clone();
-            let code = self.bind_pattern(&mut arm, &bindings, lender)?;
+            let mut code = self.bind_pattern(&mut arm, &bindings, lender)?;
+            let body = if let Expr::Cover(site, body) = body {
+                code.insert(0, Instruction::Cover(*site));
+                body.as_ref()
+            } else {
+                body
+            };
             let value = self.expression_expected(&mut arm, body, result)?;
             if self.state_taken != taken {
                 return Err(error("critical state take inside a match expression"));
