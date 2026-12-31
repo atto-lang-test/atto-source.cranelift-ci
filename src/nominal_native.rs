@@ -2419,7 +2419,7 @@ pub(crate) fn emit(program: &Program) -> Result<Vec<u8>, String> {
     let mut pending = vec![program.entry];
     if !program.tasks.is_empty() || program.uses_cli {
         control::error_texts(&mut literals);
-        literals.extend(program.errors.iter().map(|name| (name.clone(), ())));
+        literals.extend(program.errors.iter().map(|(_, name)| (name.clone(), ())));
     }
     for task in &program.tasks {
         let mut called = Vec::new();
