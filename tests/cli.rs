@@ -1696,7 +1696,7 @@ fn actor_supervisor_authority_fails_before_ir_or_execution() {
         "define supervisor S1 with RestartPolicy as end",
         "define proxy actor Remote as end",
         "fnc main():int{return spawn Worker();}",
-        "fnc main():int{return stop;}",
+        "fnc main():int{return stop! worker;}",
         "fnc main(ActorRef:int):int{return 42;}",
         "fnc main(ActorId:int):int{return 42;}",
         "fnc main(Supervisor:int):int{return 42;}",
