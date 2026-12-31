@@ -2240,7 +2240,12 @@ fn emit_root(
         lower.raised = None;
         let error = lower.builder.block_params(uncaught)[0];
         let error = lower.caught_error(error)?;
-        let report = lower.imports.cli.as_ref().ok_or("E_CLI_RUNTIME")?.root_error;
+        let report = lower
+            .imports
+            .cli
+            .as_ref()
+            .ok_or("E_CLI_RUNTIME")?
+            .root_error;
         call(lower.builder, report, &[error]);
         lower.builder.ins().jump(fail, &[]);
     }
@@ -2556,7 +2561,9 @@ fn emit_root_retire(
 
 fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
     match expression {
-        Guest::StateGuard(body, value) | Guest::ActorInline(body, value) => {
+        Guest::StateGuard(body, value)
+        | Guest::ActorInline(body, value)
+        | Guest::Block(body, value) => {
             local_reads(value, reads);
             statement_reads(body, reads);
         }
@@ -2905,6 +2912,8 @@ impl ActorLower<'_, '_, '_> {
             Ty::Int
                 | Ty::Bool
                 | Ty::Text
+                | Ty::Enum(_)
+                | Ty::Data(_)
                 | Ty::HttpExchange
                 | Ty::HttpRequest
                 | Ty::ActorMailString
@@ -4005,7 +4014,9 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
                 http_expression_ops(value, ops);
             }
         }
-        Guest::StateGuard(body, value) | Guest::ActorInline(body, value) => {
+        Guest::StateGuard(body, value)
+        | Guest::ActorInline(body, value)
+        | Guest::Block(body, value) => {
             http_statement_ops(body, ops);
             http_expression_ops(value, ops);
         }

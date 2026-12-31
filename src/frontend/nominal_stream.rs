@@ -6,6 +6,7 @@ enum StreamKind {
     Functional,
     Rx,
 }
+#[derive(Clone)]
 pub(crate) struct StreamStage {
     pub(crate) local: usize,
     pub(crate) expression: Value,

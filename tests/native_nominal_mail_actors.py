@@ -14,6 +14,14 @@ PROGRAMS = Path(__file__).resolve().parent / "fixtures/mail-actors-v1"
 LONG = "abcdefghijklmnopqrstuvwxyz0123456789-é"
 # name: (exit code, lines in order, or a tuple in any order when actors may interleave)
 EXPECTED = {
+    "commit-order": (0, ["400", "0"]),
+    "restart-skips-init": (0, ["init", "1110", "1211"]),
+    "target-list-errors": (1, ["0", "1", "0", "3"]),
+    "target-lists": (7, ("130", "5", "3", "3", "1005", "2005", "3005")),
+    "unused-slot": (0, ["TERMINATED: actor Sink has ended"]),
+    "stage-failed-turn-send": (0, ("a", "sink got a")),
+    "enum-messages": (0, ("1", "fire 7", "2", "clear", "idle", "hall", "4", "urgent")),
+    "failed-turn-send": (0, ["room for 512", "sink got 5", "sink got 6", "sink got 7", "seen 3"]),
     "attached-initializer": (0, ["1"]),
     "attached-state": (0, ["1", "3"]),
     "bounded-mailbox": (0, ["refused some"]),
@@ -37,6 +45,7 @@ EXPECTED = {
     "supervised-children": (0, ("started", "360")),
     "text-state": (0, ["ab", LONG, LONG]),
 }
+STDIN = {"stage-failed-turn-send": "a\nthrow\n"}
 REJECTED = {
     "actor-message-mismatch": "type mismatch", "actor-ref-state-access": "field receiver",
     "bare-receive-type": "receive signature", "critical-read-mutation": "exclusive critical-write loan",
@@ -45,6 +54,16 @@ REJECTED = {
     "immutable-critical-write": "lacks the declared effect", "mtd-duplicate": "E_DUPLICATE",
     "nested-critical": "cannot nest", "state-never-initialized": "E_INIT",
     "state-without-using": "lacks the declared effect", "unlinked-forward": "E_UNLINKED",
+    "enum-guard-not-exhaustive": "E_EXHAUSTIVE", "enum-missing-variant": "E_EXHAUSTIVE",
+    "init-assigns-twice": "assigned twice", "init-sends": "init cannot send",
+    "integer-match-no-default": "E_EXHAUSTIVE", "ordinary-assign-val": "rebindable",
+    "postfix-error-type": "postfix ?", "receives-mismatch": "declared type",
+    "slot-spawned-twice": "use after move", "targets-field-unset": "E_INIT",
+    "targets-in-critical": "inside a critical state loan", "targets-owned-payload": "E_TYPE",
+    "targets-read-field": "unbound name self", "targets-replaced": "exclusive critical-write loan",
+    "targets-state-read": "E_SEALED", "targets-unused-report": "E_UNUSED",
+    "targets-without-effect": "using state.read", "targets-wrong-actor": "does not receive",
+    "targets-wrong-payload": "type mismatch",
 }
 
 
@@ -94,7 +113,7 @@ def main():
             name, carriers = case
             code, lines = EXPECTED[name]
             result = subprocess.run([work / name / "native-cli", "--carriers", carriers, "--"],
-                                    capture_output=True, text=True, timeout=120)
+                                    input=STDIN.get(name, ""), capture_output=True, text=True, timeout=120)
             actual = result.stdout.splitlines()
             matches = sorted(actual) == sorted(lines) if isinstance(lines, tuple) else actual == lines
             assert result.returncode == code and matches, \
