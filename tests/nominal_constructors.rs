@@ -106,7 +106,7 @@ fn assignment_in_a_method_keeps_the_rules_of_set() {
         ),
         (
             "pub let int x = 1;",
-            "pub m(): void { self.x = 2; return; }",
+            "pub m(self)(): void { self.x = 2; return; }",
             "",
         ),
         (
@@ -136,6 +136,12 @@ fn assignment_in_a_method_keeps_the_rules_of_set() {
             );
         }
     }
+    // An unwritten receiver allows the write.
+    compile(
+        "define class C as pub let int x = 1; pub m(): void { self.x = 2; return; } end
+         pub fnc main(): int { return 1; }",
+    )
+    .unwrap();
 }
 
 #[test]
