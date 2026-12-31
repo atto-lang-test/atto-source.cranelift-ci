@@ -25,6 +25,12 @@ impl<'a> Tokens<'a> {
                     14
                 } else if s.starts_with("->") {
                     2
+                } else if s
+                    .strip_prefix("stop!")
+                    .is_some_and(|rest| rest.starts_with([' ', '\t']))
+                {
+                    // Only `stop!` is reserved (atto-spec #1223); `stop` is a name.
+                    5
                 } else {
                     s.bytes()
                         .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
@@ -60,7 +66,7 @@ impl<'a> Tokens<'a> {
         let s = self.next()?;
         let reserved = "define serial actor receive main end return spawn val with under self \
                         await pub async routine supervisor int void workers stdio cpu gpu quantum \
-                        stop state let handle_state if else mut const task throw raise panic ActorMail true false";
+                        state let handle_state if else mut const task throw raise panic ActorMail true false";
         if !s.as_bytes()[0].is_ascii_alphabetic()
             || reserved.split_ascii_whitespace().any(|w| w == s)
         {
@@ -203,7 +209,7 @@ pub fn parse(src: &str) -> Result<Plan> {
             p.require(". value ) ;")?;
         }
         p.require(&format!(
-            "stop {worker} ; await {worker} . get_done ( ) ; return ; }}"
+            "stop! {worker} ; await {worker} . get_done ( ) ; return ; }}"
         ))?;
         if !p.0.is_empty() {
             return Err("E_TRAILING");
@@ -434,16 +440,27 @@ fn serial_counter() {
         ("s.count =", "other.count ="),
         ("second.value", "first.value"),
         ("send(35)", "send(9223372036854775801)"),
-        ("stop worker;", ""),
+        ("stop! worker;", ""),
+        ("stop! worker;", "stop worker;"),
+        ("stop! worker;", "stop!worker;"),
     ] {
         assert!(parse(&source.replace(before, after)).is_err(), "{after}");
     }
+    let named = source
+        .replace("worker.", "stop.")
+        .replace("val worker ", "val stop ");
+    assert_eq!(
+        parse(&named.replace("stop! worker;", "stop! stop;"))
+            .unwrap()
+            .turns,
+        [4, 35]
+    );
     let extra = |n| {
         (0..n).map(|i| format!(
         "worker.send(1); val r{i} = (await worker.outputs.next()).value.unwrap(); stdio.stdout.write(r{i}.value);"
     )).collect::<String>()
     };
-    let expand = |n| source.replace("stop worker;", &(extra(n) + "stop worker;"));
+    let expand = |n| source.replace("stop! worker;", &(extra(n) + "stop! worker;"));
     assert_eq!(parse(&expand(62)).unwrap().turns.len(), 64);
     assert_eq!(parse(&expand(63)).unwrap_err(), "E_TURN_LIMIT");
 }
