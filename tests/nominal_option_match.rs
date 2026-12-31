@@ -137,10 +137,9 @@ fn incomplete_or_mistyped_matches_are_rejected() {
             "match half(1) over on Some(v) -> { } on None -> { } end return v;",
             "unbound name v",
         ),
-        // An owned payload cannot be copied out of a value that is still held.
         (
-            "val Option<Counter> held = Some(new Counter()); return match held over on Some(c) -> 1, on None -> 0 end;",
-            "requires int, bool, String or enum payloads",
+            "return match Some(new Counter()) over on Some(c) -> 1, on None -> 0 end;",
+            "requires int, bool, String, enum, or nested",
         ),
     ] {
         let error = compile(&format!("pub fnc main(): int {{ {body} }}")).expect_err(body);
@@ -148,5 +147,174 @@ fn incomplete_or_mistyped_matches_are_rejected() {
             error.contains("E_NOMINAL_SOURCE") && error.contains(message),
             "{body}\n{error}"
         );
+    }
+}
+
+#[test]
+fn a_nested_payload_can_be_matched_passed_and_returned() {
+    let source = "
+        fnc staged(int kind): Option<Option<int>> {
+          if kind == 0 do return None; fi
+          if kind == 1 do return Some(None); fi
+          return Some(Some(kind));
+        }
+        fnc value(Option<int> made): int {
+          match made over
+            on Some(v) -> { return v; }
+            on None -> { return -1; }
+          end
+        }
+        fnc published(Option<Option<int>> result): int {
+          match result over
+            on Some(root) -> { return value(root) + value(root); }
+            on None -> { return -2000; }
+          end
+        }
+        fnc inner(Option<Option<int>> result): Option<int> {
+          match result over
+            on Some(root) -> { return root; }
+            on None -> { return Some(7); }
+          end
+        }
+        fnc deep(Result<Option<int>, String> made): int {
+          return match made over
+            on Ok(found) -> match found over on Some(v) -> v, on None -> 1 end,
+            on Err(reason) -> 2
+          end;
+        }
+        pub fnc main(): int {
+          if published(staged(0)) != -2000 || published(staged(1)) != -2 || published(staged(9)) != 18 do return 1; fi
+          if value(inner(staged(0))) != 7 || value(inner(staged(1))) != -1 || value(inner(staged(9))) != 9 do return 2; fi
+          if deep(Ok(Some(5))) != 5 || deep(Ok(None)) != 1 || deep(Err(\"no\")) != 2 do return 3; fi
+          return 42;
+        }";
+    assert_eq!(run(source), 42);
+}
+
+const BOX: &str = "
+define pub class Packet as
+  pub val Array<int> data;
+  pub constructor(take! Array<int> data) { self.data = take! data; }
+end
+fnc filled(int count): Array<int> {
+  let mut Array<int> made = new Array<int>();
+  for (let int i = 0; i < count; set i <- i + 1) { made.add(i + 5); }
+  return take! made;
+}
+fnc keep(take! Option<Array<int>> gone): int { return 0; }
+";
+
+#[test]
+fn a_borrowed_owned_payload_is_lent_to_the_arm() {
+    let source = format!(
+        "{BOX}
+        fnc read(int count): Result<Packet, String> {{
+          if count == 0 do return Err(\"empty\"); fi
+          return Ok(new Packet(filled(count)));
+        }}
+        fnc total(Result<Packet, String> result): int {{
+          match result over
+            on Ok(found) -> {{ return found.data.get(0) * 100 + found.data.size; }}
+            on Err(reason) -> {{ return reason eq \"empty\" ? -1 : -2; }}
+          end
+        }}
+        fnc size(Option<Array<int>> maybe): int {{
+          return match maybe over on Some(a) if a.size > 3 -> 100, on Some(a) -> a.size, on None -> -1 end;
+        }}
+        fnc first(Option<Array<int>> maybe): int {{
+          match maybe over
+            on Some(a) -> {{ let int sum = 0; for (const x of a) {{ set sum <- sum + x; }} return sum; }}
+            on None -> {{ return 0; }}
+          end
+        }}
+        pub fnc main(): int {{
+          val Result<Packet, String> good = read(2);
+          if total(good) != 502 || total(good) != 502 || total(read(0)) != -1 do return 1; fi
+          val Option<Array<int>> some = Some(filled(3));
+          if size(some) != 3 || size(some) != 3 || size(None) != -1 || first(some) != 18 do return 2; fi
+          if size(Some(filled(4))) != 100 do return 3; fi
+          return 42;
+        }}"
+    );
+    assert_eq!(run(&source), 42);
+}
+
+#[test]
+fn a_lent_payload_cannot_outlive_or_change_its_owner() {
+    for (parts, message) in [
+        (
+            "fnc f(Option<Array<int>> maybe): Array<int> {
+              match maybe over on Some(a) -> { return a; } on None -> { return filled(1); } end
+            }",
+            "E_BORROW",
+        ),
+        (
+            "fnc f(Option<Array<int>> maybe): Array<int> {
+              match maybe over on Some(a) -> { return take! a; } on None -> { return filled(1); } end
+            }",
+            "E_BORROW",
+        ),
+        (
+            "fnc f(Option<Array<int>> maybe): int {
+              match maybe over on Some(a) -> { a.add(1); return 1; } on None -> { return 0; } end
+            }",
+            "E_BORROW",
+        ),
+        (
+            "fnc f(): int {
+              val Option<Array<int>> held = Some(filled(1));
+              match held over
+                on Some(a) -> { keep(take! held); return a.size; }
+                on None -> { return 0; }
+              end
+            }",
+            "E_BORROW",
+        ),
+        (
+            "fnc f(): int {
+              let mut Option<Array<int>> held = Some(filled(1));
+              match held over
+                on Some(a) -> { set held <- None; return a.size; }
+                on None -> { return 0; }
+              end
+            }",
+            "set requires a rebindable scalar",
+        ),
+        (
+            "define class Slot as let mut Option<Array<int>> item = None; end
+            pub mtd (mut self: Slot) f(): int {
+              match self.item over
+                on Some(a) -> {
+                  let Option<Array<int>> old = take! self.item;
+                  self.item = None;
+                  return a.size;
+                }
+                on None -> { return 0; }
+              end
+            }",
+            "E_BORROW",
+        ),
+        (
+            "fnc f(Result<Array<int>, String> made): Array<int> {
+              match made over on Ok(a) -> { return a; } on Err(e) -> { return filled(1); } end
+            }",
+            "E_BORROW",
+        ),
+        (
+            "fnc f(Result<Array<int>, String> made): int {
+              match made over on Ok(a) -> { a.add(1); return 1; } on Err(e) -> { return 0; } end
+            }",
+            "E_BORROW",
+        ),
+        (
+            "fnc f(Option<Option<Array<int>>> maybe): Option<Array<int>> {
+              match maybe over on Some(a) -> { return a; } on None -> { return None; } end
+            }",
+            "E_BORROW",
+        ),
+    ] {
+        let source = format!("{BOX}\n{parts}\npub fnc main(): int {{ return 0; }}");
+        let error = compile(&source).expect_err(parts);
+        assert!(error.contains(message), "{parts}\n{error}");
     }
 }

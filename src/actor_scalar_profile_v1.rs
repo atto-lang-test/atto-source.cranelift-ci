@@ -7,9 +7,9 @@
 //! ```text
 //! define [serial] actor T as
 //!   let int f [= <int literal>];          // 1..=3 int fields (let = mut, val = let)
-//!   [on_start(): void { self.f = <expr>; ... return; }]
+//!   [on_start(): void { <write guard> ... return; }]
 //!   receive(ActorMail<int> mail): void {
-//!     self.f = <expr>; ...                // applied in order
+//!     <write guard> ...                   // assignments apply in order
 //!     [self.send(<expr>);]
 //!     return;
 //!   }
@@ -19,7 +19,14 @@
 //! [pub routine main(): void { return; }]
 //! ```
 //!
-//! Each right-hand side is rewritten (`self.f` -> parameter `f`,
+//! State is reached only through guards, in serial actors too; `self.f` is
+//! `E_SEALED`. A write guard is the statement
+//! `self.handle_state(critical-write |s| -> { s.f = <expr>; ... });`, and the
+//! sent expression reads state with
+//! `self.handle_state(critical-read |s| -> <expr>)`. One message runs at a time
+//! on one thread, so a guard takes no lock.
+//!
+//! Each right-hand side is rewritten (`s.f` -> parameter `f`,
 //! `mail.value` -> parameter `value`) into an ordinary scalar function
 //! `fnc main(<fields>, value:int):int { return <expr>; }` for the existing
 //! frontend, so the scalar profile alone decides which expressions are legal.
@@ -921,7 +928,7 @@ enum Tok {
     Word(String),
     Number(String),
     Punct(u8),
-    /// `self.<field>`, resolved later against the declared fields.
+    /// `self.<member>` as written; inside a guard, the state field `<member>`.
     Field(String),
     /// `mail.value`
     MailValue,
@@ -953,6 +960,13 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
             let start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
+            }
+            // A guard's effect is one word: `critical - write` is not it.
+            if &source[start..i] == "critical" {
+                i += ["-write", "-read"]
+                    .iter()
+                    .find(|effect| source[i..].starts_with(**effect))
+                    .map_or(0, |effect| effect.len());
             }
             out.push(Tok::Word(source[start..i].to_owned()));
         } else if b.is_ascii_digit() {
@@ -1098,7 +1112,6 @@ fn parse_actor(source: &str) -> Result<ActorDecl, String> {
         at: 0,
     };
     c.expect_word("define")?;
-    // Direct `self.f` belongs to serial actors; the plain form predates that.
     c.word("serial");
     c.expect_word("actor")?;
     let actor_type = c.ident()?;
@@ -1135,7 +1148,6 @@ fn parse_actor(source: &str) -> Result<ActorDecl, String> {
     if fields.is_empty() || fields.len() > MAX_FIELDS {
         return Err(deny("an actor needs 1..=3 int fields"));
     }
-    let resolve = |name: &str| fields.iter().position(|f| f.name == name);
     // Blocks are read last: whether a literal counts depends on `on_start`.
     let mut blocks = Vec::new();
     skip_blocks(&mut c, &mut blocks);
@@ -1147,7 +1159,7 @@ fn parse_actor(source: &str) -> Result<ActorDecl, String> {
         c.expect_word("void")?;
         c.expect_punct(b'{')?;
         while let Some(Tok::Field(_)) = c.peek() {
-            start.push(assignment(&mut c, &fields, &resolve, false)?);
+            write_guard(&mut c, &fields, false, &mut start)?;
         }
         c.expect_word("return")?;
         c.expect_punct(b';')?;
@@ -1174,12 +1186,12 @@ fn parse_actor(source: &str) -> Result<ActorDecl, String> {
                 if f == "send" && c.toks.get(c.at + 1) == Some(&Tok::Punct(b'(')) =>
             {
                 c.at += 1;
-                let expr = c.expr_until_semicolon()?;
+                let expr = open_read_guards(c.expr_until_semicolon()?)?;
                 check_expr(&expr, &fields, true)?;
                 send = Some(expr);
                 break;
             }
-            Some(Tok::Field(_)) => receive.push(assignment(&mut c, &fields, &resolve, true)?),
+            Some(Tok::Field(_)) => write_guard(&mut c, &fields, true, &mut receive)?,
             _ => break,
         }
     }
@@ -1250,21 +1262,114 @@ fn skip_blocks(c: &mut Cursor, blocks: &mut Vec<usize>) {
     }
 }
 
-fn assignment(
+fn sealed(member: &str) -> String {
+    format!(
+        "E_SEALED: actor state '{member}' cannot be read or written directly; use \
+         self.handle_state(critical-read |s| -> ...) or critical-write"
+    )
+}
+
+/// `handle_state(<effect> |s| ->`, after `self.`. Returns the loan's name.
+fn guard_head(c: &mut Cursor, effect: &str) -> Result<String, String> {
+    match c.peek() {
+        Some(Tok::Field(m)) if m == "handle_state" => c.at += 1,
+        Some(Tok::Field(m)) => return Err(sealed(m)),
+        _ => return Err(deny("expected self.handle_state")),
+    }
+    c.expect_punct(b'(')?;
+    c.expect_word(effect)?;
+    c.expect_punct(b'|')?;
+    let loan = c.ident()?;
+    for p in *b"|->" {
+        c.expect_punct(p)?;
+    }
+    Ok(loan)
+}
+
+/// Rewrite `<loan>.f` to the state field `f`. Guards do not nest, so `self`
+/// has no use in here, and the loan has no use except to name a field.
+fn through_loan(body: &[Tok], loan: &str) -> Result<Vec<Tok>, String> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut rest = body;
+    loop {
+        rest = match rest {
+            [] => return Ok(out),
+            [Tok::Field(_), ..] => return Err(deny("actor state guard may not use self")),
+            [Tok::Word(w), Tok::Punct(b'.'), Tok::Word(f), rest @ ..] if w == loan => {
+                out.push(Tok::Field(f.clone()));
+                rest
+            }
+            [Tok::Word(w), ..] if w == loan => {
+                return Err(deny("a state loan may only name a field"));
+            }
+            [tok, rest @ ..] => {
+                out.push(tok.clone());
+                rest
+            }
+        }
+    }
+}
+
+/// `self.handle_state(critical-write |s| -> { s.f = <expr>; ... });`
+fn write_guard(
     c: &mut Cursor,
     fields: &[FieldDecl],
-    resolve: &dyn Fn(&str) -> Option<usize>,
     allow_mail: bool,
-) -> Result<(usize, Vec<Tok>), String> {
-    let Some(Tok::Field(name)) = c.peek().cloned() else {
-        return Err(deny("expected self.<field>"));
-    };
-    c.at += 1;
-    let field = resolve(&name).ok_or_else(|| deny(&format!("unknown field {name}")))?;
-    c.expect_punct(b'=')?;
-    let expr = c.expr_until_semicolon()?;
-    check_expr(&expr, fields, allow_mail)?;
-    Ok((field, expr))
+    out: &mut Vec<(usize, Vec<Tok>)>,
+) -> Result<(), String> {
+    let loan = guard_head(c, "critical-write")?;
+    c.expect_punct(b'{')?;
+    while !c.punct(b'}') {
+        if !c.word(&loan) {
+            return Err(deny("a write guard may only assign state fields"));
+        }
+        c.expect_punct(b'.')?;
+        let name = c.ident()?;
+        let field = fields
+            .iter()
+            .position(|f| f.name == name)
+            .ok_or_else(|| deny(&format!("unknown field {name}")))?;
+        c.expect_punct(b'=')?;
+        let expr = through_loan(&c.expr_until_semicolon()?, &loan)?;
+        check_expr(&expr, fields, allow_mail)?;
+        out.push((field, expr));
+    }
+    c.expect_punct(b')')?;
+    c.expect_punct(b';')
+}
+
+/// Replace each `self.handle_state(critical-read |s| -> <expr>)` in an
+/// expression by `(<expr>)` over the fields.
+fn open_read_guards(expr: Vec<Tok>) -> Result<Vec<Tok>, String> {
+    let mut out = Vec::with_capacity(expr.len());
+    let mut c = Cursor { toks: expr, at: 0 };
+    while let Some(tok) = c.peek().cloned() {
+        if !matches!(tok, Tok::Field(_)) {
+            out.push(tok);
+            c.at += 1;
+            continue;
+        }
+        let loan = guard_head(&mut c, "critical-read")?;
+        let start = c.at;
+        let mut depth = 0;
+        while let Some(tok) = c.peek() {
+            match tok {
+                Tok::Punct(b'(') => depth += 1,
+                Tok::Punct(b')') if depth == 0 => break,
+                Tok::Punct(b')') => depth -= 1,
+                _ => {}
+            }
+            c.at += 1;
+        }
+        if c.at == start {
+            return Err(deny("malformed expression"));
+        }
+        out.push(Tok::Punct(b'('));
+        out.extend(through_loan(&c.toks[start..c.at], &loan)?);
+        out.push(Tok::Punct(b')'));
+        c.expect_punct(b')')?;
+    }
+    Ok(out)
 }
 
 fn check_expr(expr: &[Tok], fields: &[FieldDecl], allow_mail: bool) -> Result<(), String> {

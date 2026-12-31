@@ -43,6 +43,12 @@ C
 # Text to code points lives in its own file in newer runtimes.
 codec=$runtime/NativeStringArrayCodec.c
 [ -f "$codec" ] || codec=
+split=$runtime/NativeStringSplit.c
+[ -f "$split" ] || split=
+# Clocks and process identity.
+process=$runtime/NativeProcessValues.c
+[ -f "$process" ] || process=
 ${CC:-cc} -O1 -pthread -I "$runtime/.." -I "$runtime/../.." "$work/host.c" "$work/guest.o" \
     "$runtime/NativeRecordRegion.c" "$runtime/NativeIntArrayRegion.c" \
-    "$runtime/NativeStringRegion.c" ${codec:+"$codec"} -o "$3"
+    "$runtime/NativeStringRegion.c" ${codec:+"$codec"} ${split:+"$split"} \
+    ${process:+"$process"} -o "$3"
