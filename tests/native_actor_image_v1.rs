@@ -5,7 +5,7 @@
 #![cfg(unix)]
 
 use orescranelift::actor_scalar_profile_v1::{
-    IMAGE_MAGIC, IMAGE_VERSION, emit_native_image, fnv1a64,
+    IMAGE_MAGIC, IMAGE_VERSION, emit_native_image, fnv1a64, native_image_manifest,
 };
 use std::{
     ffi::{CString, c_void},
@@ -369,6 +369,27 @@ fn an_actor_without_blocks_exports_no_table() {
 }
 
 #[test]
+fn the_manifest_names_what_the_image_hashes() {
+    let manifest = native_image_manifest(LEDGER).unwrap();
+    let schema =
+        fnv1a64("atto.actor.state.v1|Ledger|0:total:int:mut|1:step:int:let|2:seen:int:mut|");
+    assert_eq!(
+        manifest,
+        format!(
+            "atto.actor.state-manifest.v1
+actor Ledger 0 {schema:016x} 3
+protocol atto.actor.protocol.v1|Ledger|on_message(int)->void
+control atto.actor.control.v1|parent=runtime-root|child=Ledger|emits=ready,stopped,panic|accepts=init,stop|restart=new-incarnation
+field total int mut computed
+field step int let computed
+field seen int mut const -7
+end
+"
+        )
+    );
+}
+
+#[test]
 fn an_image_is_deterministic() {
     assert_eq!(emit_native_image(LEDGER), emit_native_image(LEDGER));
 }
@@ -396,5 +417,24 @@ fn the_command_writes_a_new_object_or_nothing() {
         emit_native_image(COUNTER).unwrap()
     );
     assert!(!run(&good, &object).status.success(), "never overwrites");
+
+    // With a manifest, both files appear or neither does.
+    let (second, names) = (dir.join("second.o"), dir.join("counter.manifest"));
+    let with_names = || {
+        Command::new(env!("CARGO_BIN_EXE_orescranelift"))
+            .arg("emit-native-actor-image-v1")
+            .args([&good, &second, &names])
+            .status()
+            .unwrap()
+    };
+    std::fs::write(&names, "taken").unwrap();
+    assert!(!with_names().success());
+    assert!(!second.exists());
+    std::fs::remove_file(&names).unwrap();
+    assert!(with_names().success());
+    assert_eq!(
+        std::fs::read_to_string(&names).unwrap(),
+        native_image_manifest(COUNTER).unwrap()
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }

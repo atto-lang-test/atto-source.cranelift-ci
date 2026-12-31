@@ -47,9 +47,11 @@ for v in "${migrate[@]}"; do
   grep -v '^//' "$llvm/tests/fixtures/atto-actor-migration/$v.atto" >"$work/src/$v.atto"
 done
 build() { # name
-  "$llvmc" --target=host "$work/src/$1.atto" >"$work/$1.ll"
+  "$llvmc" --target=host "--actor-state-manifest=$work/llvm/$1.manifest" "$work/src/$1.atto" >"$work/$1.ll"
   "$clang" -O2 -fPIC -Wno-override-module -c -x ir "$work/$1.ll" -o "$work/llvm/$1.o"
-  "$cranelift" emit-native-actor-image-v1 "$work/src/$1.atto" "$work/cranelift/$1.o"
+  "$cranelift" emit-native-actor-image-v1 "$work/src/$1.atto" \
+    "$work/cranelift/$1.o" "$work/cranelift/$1.manifest"
+  cmp "$work/llvm/$1.manifest" "$work/cranelift/$1.manifest"
   local compiler
   for compiler in llvm cranelift; do
     "$cc" "${so_flags[@]}" "$work/$compiler/$1.o" -o "$work/$compiler/$1.module"
@@ -109,7 +111,13 @@ for v in "${deploy[@]}" "${migrate[@]}"; do
   diff "$work/$v.llvm.words" "$work/$v.cranelift.words" || fail "$v: exported words differ"
 done
 grep -q '^block 1 reverse 1' "$work/v2.cranelift.words" || fail "v2 exports no downgrade block"
-echo "NATIVE_ACTOR_IMAGE_IDENTITY_PASS versions=$((${#deploy[@]} + ${#migrate[@]}))"
+echo "NATIVE_ACTOR_IMAGE_IDENTITY_PASS versions=$((${#deploy[@]} + ${#migrate[@]})) manifests=identical"
+
+# LLVM's compile-time upgrade check reads a Cranelift manifest as the old version.
+check() { "$llvmc" --target=host "--upgrade-from=$work/cranelift/$1.manifest" "$work/src/$2.atto" >/dev/null 2>"$work/err"; }
+check v1 v2 || fail "LLVM refused v1 -> v2 from a Cranelift manifest"
+if check counter-v1 counter-v5-renamed; then fail "LLVM accepted a rename"; fi
+grep -q E_UPGRADE_MIGRATE_MISSING "$work/err" || fail "wrong diagnostic for a rename"
 
 export ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1
 modules() { local dir="$1" v; shift; for v in "$@"; do printf '%s\n' "$dir/$v.module"; done; }

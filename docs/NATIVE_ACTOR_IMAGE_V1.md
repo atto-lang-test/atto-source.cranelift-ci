@@ -7,11 +7,16 @@ its running image, or load it as a module and hot-swap a live actor to it. It
 does not matter which of the two compilers built the other image.
 
 ```sh
-orescranelift emit-native-actor-image-v1 counter.atto counter.o
+orescranelift emit-native-actor-image-v1 counter.atto counter.o counter.manifest
 cc -shared counter.o -o counter.so   # macOS: add -undefined dynamic_lookup
 ```
 
-The command creates a new file or nothing. It never overwrites.
+The command creates new files or nothing. It never overwrites.
+
+The manifest is optional. An image holds only hashes of its names, and the
+manifest gives the real field names, initial values and protocol strings. It is
+the same file, byte for byte, as LLVM's `--actor-state-manifest`, so
+`oreslang-llvmc --upgrade-from` reads it too.
 
 ## What the object exports
 

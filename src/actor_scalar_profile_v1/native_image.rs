@@ -115,6 +115,39 @@ pub fn emit_native_image(source: &str) -> Result<Vec<u8>, String> {
     module.finish().emit().map_err(|e| e.to_string())
 }
 
+/// Describe one actor under its real names, for tools and hosts that read an
+/// image: the same file, byte for byte, as atto-source.llvm's
+/// `--actor-state-manifest` (`backend/AttoActorStateManifestV1.hpp`). It is a
+/// description, not authority: a reader checks it against the image.
+pub fn native_image_manifest(source: &str) -> Result<String, String> {
+    let decl = parse_actor(source)?;
+    check_restartable(&decl)?;
+    let name = &decl.actor_type;
+    let mut text = format!(
+        "atto.actor.state-manifest.v1\nactor {name} 0 {:016x} {}\nprotocol {}\ncontrol {}\n",
+        fnv1a64(&state_canonical(name, &decl.fields)),
+        decl.fields.len(),
+        protocol_canonical(name),
+        control_canonical(name),
+    );
+    for (at, f) in decl.fields.iter().enumerate() {
+        let start = upgrade_constant(&decl, at)
+            .map_or("computed".to_owned(), |value| format!("const {value}"));
+        let mutable = if f.mutable { "mut" } else { "let" };
+        text.push_str(&format!("field {} int {mutable} {start}\n", f.name));
+    }
+    text.push_str("end\n");
+    Ok(text)
+}
+
+/// The value an upgraded actor may give a field it did not have. An upgrade
+/// does not run on_start, so a field that assigns has none.
+fn upgrade_constant(decl: &ActorDecl, at: usize) -> Option<i64> {
+    decl.fields[at]
+        .constant_init
+        .filter(|_| !decl.start.iter().any(|(field, _)| *field == at))
+}
+
 /// Refuse a source that can only run as an upgrade of another image.
 fn check_restartable(decl: &ActorDecl) -> Result<(), String> {
     // A supervisor restart runs this image's own init, whatever it replaced.
@@ -165,11 +198,7 @@ fn descriptor(decl: &ActorDecl) -> [u64; 8] {
 fn field_table(decl: &ActorDecl) -> Vec<u64> {
     let mut words = vec![decl.fields.len() as u64];
     for (at, f) in decl.fields.iter().enumerate() {
-        // An upgrade does not run on_start, so a field it assigns has no
-        // constant that an upgraded actor may take.
-        let constant = f
-            .constant_init
-            .filter(|_| !decl.start.iter().any(|(field, _)| *field == at));
+        let constant = upgrade_constant(decl, at);
         words.extend([
             fnv1a64(&f.name),
             TYPE_INT,

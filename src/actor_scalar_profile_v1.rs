@@ -65,7 +65,7 @@ pub use crate::actor_arena::upgrade_v1::UpgradeStatus;
 mod migration;
 mod native_image;
 use migration::{Block, BlockStep};
-pub use native_image::{IMAGE_MAGIC, IMAGE_VERSION, emit_native_image};
+pub use native_image::{IMAGE_MAGIC, IMAGE_VERSION, emit_native_image, native_image_manifest};
 type MigrationDecl = Block<Vec<Tok>>;
 
 const MAX_FIELDS: usize = 3;

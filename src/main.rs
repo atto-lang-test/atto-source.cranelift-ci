@@ -233,9 +233,11 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if mode == "emit-native-actor-image-v1" {
-        let usage = "emit-native-actor-image-v1 <source.atto> <new-object-file>";
+        let usage =
+            "emit-native-actor-image-v1 <source.atto> <new-object-file> [new-manifest-file]";
         let source = std::path::PathBuf::from(argv.next().ok_or(usage)?);
         let output = std::path::PathBuf::from(argv.next().ok_or(usage)?);
+        let manifest = argv.next().map(std::path::PathBuf::from);
         if argv.next().is_some() || source.extension().is_none_or(|ext| ext != "atto") {
             return Err(usage.into());
         }
@@ -244,11 +246,22 @@ fn run() -> Result<(), String> {
             .take(65537)
             .read_to_string(&mut text)
             .map_err(|e| e.to_string())?;
-        let object = orescranelift::actor_scalar_profile_v1::emit_native_image(&text)?;
+        use orescranelift::actor_scalar_profile_v1::{emit_native_image, native_image_manifest};
+        let object = emit_native_image(&text)?;
+        let names = native_image_manifest(&text)?;
         // Nothing is created unless the whole image compiled. Never overwrite.
-        std::fs::File::create_new(&output)
-            .and_then(|mut file| file.write_all(&object))
-            .map_err(|e| format!("{}: {e}", output.display()))?;
+        let create = |path: &std::path::Path, bytes: &[u8]| {
+            std::fs::File::create_new(path)
+                .and_then(|mut file| file.write_all(bytes))
+                .map_err(|e| format!("{}: {e}", path.display()))
+        };
+        create(&output, &object)?;
+        if let Some(path) = manifest {
+            // Leave both files or neither.
+            create(&path, names.as_bytes()).inspect_err(|_| {
+                let _ = std::fs::remove_file(&output);
+            })?;
+        }
         return Ok(());
     }
     if mode == "emit-actor-bundle-v1" {
