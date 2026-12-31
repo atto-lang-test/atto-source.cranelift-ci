@@ -2298,9 +2298,14 @@ impl ModuleGraph {
                 _ => Ok(()),
             };
         }
-        if parsed.module.as_ref().is_none_or(|(name, public)| {
-            name != &unit.exported_name || (!public && !unit.compiler_owned)
-        }) {
+        // A file path never leaves its package, so only an import from another
+        // package, which has an expected namespace, needs the module to be `pub`.
+        let needs_public = unit.expected_namespace.is_some() && !unit.compiler_owned;
+        if parsed
+            .module
+            .as_ref()
+            .is_none_or(|(name, public)| name != &unit.exported_name || (!public && needs_public))
+        {
             return Err(error("module is missing or private"));
         }
         if unit
