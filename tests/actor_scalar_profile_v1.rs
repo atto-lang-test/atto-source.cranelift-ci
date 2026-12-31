@@ -5,11 +5,11 @@
 #![cfg(unix)]
 
 use orescranelift::actor_scalar_profile_v1::{
-    emit_image, emit_upgrade_image, fnv1a64, ActorGenerationV1, ActorImageV1, ScalarActorV1,
-    UpgradeStatus,
+    ActorGenerationV1, ActorImageV1, ScalarActorV1, UpgradeStatus, emit_image, emit_upgrade_image,
+    fnv1a64,
 };
 use std::{
-    ffi::{c_void, CString},
+    ffi::{CString, c_void},
     os::unix::ffi::OsStrExt,
     process::Command,
     rc::Rc,
