@@ -27,6 +27,23 @@ fn every_receiver_spelling_adds_a_method() {
 }
 
 #[test]
+fn a_method_that_names_only_its_owner_may_write() {
+    let methods = "pub mtd (Counter) add(int by): void { self.n = self.n + by; return; }";
+    let call = |loan: &str| {
+        format!(
+            "{methods}
+             fnc bump({loan}Counter c): void {{ c.add(4); return; }}"
+        )
+    };
+    let main = "val c = new Counter(); c.add(4); return c.own();";
+    assert_eq!(run(&counter(methods, main)), Some(5));
+    // The write is part of the signature, so a read-only borrow cannot call it.
+    let error = compile(&counter(&call(""), "return 1;")).unwrap_err();
+    assert!(error.contains("E_BORROW"), "{error}");
+    compile(&counter(&call("mut "), "return 1;")).unwrap();
+}
+
+#[test]
 fn a_method_may_come_before_its_class() {
     let source = format!(
         "pub mtd (self: Counter) next(): int {{ return self.n + 1; }}\n{COUNTER}
