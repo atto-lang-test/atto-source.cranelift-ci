@@ -209,6 +209,28 @@ fn an_interface_parameter_says_what_the_call_must_do() {
 }
 
 #[test]
+fn a_child_interface_repeats_the_same_ownership() {
+    let source = |child: &str| {
+        format!(
+            "{ITEMS}
+             pub define interface Sink as accept(mut Item item): int; end
+             pub define interface Wide extends Sink as accept({child} item): int; end
+             define class Taker implements Wide as
+               pub accept(mut Item item): int {{ return item.x + 1; }}
+             end
+             fnc send(Wide sink, mut Item item): int {{ return sink.accept(take! item); }}
+             pub fnc main(): int {{
+               let Wide sink = new Taker(); return send(sink, new Item(7));
+             }}"
+        )
+    };
+    assert_eq!(run(&source("mut Item")), Some(8));
+    for child in ["Item", "rebind Item", "rebind mut Item"] {
+        refuses(&source(child), "two different signatures");
+    }
+}
+
+#[test]
 fn generic_copies_and_methods_follow_the_same_rule() {
     let source = |argument: &str| {
         format!(
@@ -296,6 +318,18 @@ fn a_body_that_fails_both_ways_reports_its_own_error() {
          fnc twice(mut Item item): Item { val b = take! item; return take! item; }
          pub fnc main(): int { return 0; }",
         "in callable twice",
+    );
+}
+
+#[test]
+fn a_missing_method_is_reported_when_a_body_calls_it() {
+    refuses(
+        "define class Item as pub let int x; end
+         define interface Sink as accept(mut Item item): int; end
+         define class Empty implements Sink as pub let int n; end
+         fnc send(mut Sink sink, mut Item item): int { return sink.accept(take! item); }
+         pub fnc main(): int { return 0; }",
+        "missing interface implementation accept",
     );
 }
 
