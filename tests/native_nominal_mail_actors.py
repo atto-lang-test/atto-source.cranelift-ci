@@ -33,6 +33,8 @@ EXPECTED = {
     "out-of-line-methods": (0, ("2", "4")),
     "output-keeps-turn": (0, [letter + str(i) for i in range(40) for letter in "abcd"]),
     "overlapping-receives": (0, ["start 300", "start 150", "start 20", "end 20 done 1", "end 150 done 2", "end 300 done 3"]),
+    "pass-target-lists": (0, ["111"] * 4),
+    "restart-fields": (0, ["5", "1", "110", "7", "2", "120"]),
     "private-heaps": (0, ("a19:a", "b19:b")),
     "references-and-union-mail": (0, ("number:1#0", "two:0#1", "number:3#2", "boss done")),
     "restart-budget": (2, []),
@@ -64,6 +66,9 @@ REJECTED = {
     "targets-state-read": "E_SEALED", "targets-unused-report": "E_UNUSED",
     "targets-without-effect": "using state.read", "targets-wrong-actor": "does not receive",
     "targets-wrong-payload": "type mismatch",
+    "init-sets-on-one-path": "on every path or on none",
+    "targets-taken-in-loop": "loop-carried", "targets-unmarked-slot": "copy! or take!",
+    "targets-unmarked-spawn": "copy! or take!", "targets-used-after-take": "use after move",
 }
 
 

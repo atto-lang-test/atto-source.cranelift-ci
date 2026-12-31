@@ -91,7 +91,7 @@ pub(crate) enum CliOp {
     MailReserve(usize),
     /// Whether this start hook follows a restart, and whether its state
     /// writes then outlive the stored state.
-    MailRestarted(bool),
+    MailRestarted,
     MailStart,
     MailSlotDrop,
     MailTargets,
