@@ -1,7 +1,39 @@
 use std::{env, fs, path::PathBuf, process::Command};
+#[path = "src/sha256.rs"]
+mod sha256;
+
+fn verify_counter_sources() {
+    for (path, expected) in [
+        (
+            "stdlib/core/counter_math.atto",
+            "656ca62fe419e11c2462f02d83765520ebc5ae21d95f826962971c39b82b5f5a",
+        ),
+        (
+            "stdlib/std/sharded_counter.atto",
+            "59a520a87bd3b376e2d8faa85f287409e77e1d04818b61f64a903c04e8be1f0e",
+        ),
+        (
+            "shared/counter_v1/mod.rs",
+            "e6a664fce3c0d5d64834316ae99f8a4b5ee7a13e89cae50dff815bda471b8dd3",
+        ),
+        (
+            "shared/counter_v1/runtime.rs",
+            "b51dc561e689e843a16c51fa1fdf159d6afca17b4a286617fc19534aaf8bb747",
+        ),
+    ] {
+        println!("cargo:rerun-if-changed={path}");
+        let bytes = fs::read(path).expect("read counter source");
+        assert_eq!(
+            sha256::hex_digest(&bytes),
+            expected,
+            "shared counter source drift in {path}"
+        );
+    }
+}
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    verify_counter_sources();
     if env::var_os("CARGO_FEATURE_NATIVE_SESSION_V1").is_none() {
         return;
     }

@@ -34,6 +34,10 @@ int64_t ores_record_new_mutable(int64_t schema, int64_t fields, const int64_t *v
 int64_t ores_record_new(int64_t schema, int64_t fields, const int64_t *values) {
     return ores_record_new_mutable(schema, fields, values, 0);
 }
+int64_t ores_record_schema(int64_t handle) {
+    if (handle < 1 || handle > count) abort();
+    return records[handle - 1].schema;
+}
 int64_t ores_record_check(int64_t handle, int64_t schema) { find(handle, schema); return 0; }
 int64_t ores_record_check_shape(int64_t handle, int64_t schema, int64_t fields) {
     if (find(handle, schema)->fields != fields) abort();

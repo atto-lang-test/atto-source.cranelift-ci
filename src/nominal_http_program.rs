@@ -2339,7 +2339,7 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
         | Guest::SumUnwrap(_, _, value)
         | Guest::Print(_, _, _, value)
         | Guest::ToText(_, value)
-        | Guest::InterfaceCast(_, _, value)
+        | Guest::InterfaceCast(value)
         | Guest::Await(_, value)
         | Guest::ArrayPop(_, value) => local_reads(value, reads),
         Guest::Binary(_, lhs, rhs)
@@ -2363,7 +2363,7 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
             local_reads(yes, reads);
             local_reads(no, reads);
         }
-        Guest::InterfaceCall(_, _, receiver, args) => {
+        Guest::InterfaceCall(_, receiver, args) => {
             local_reads(receiver, reads);
             for arg in args {
                 local_reads(arg, reads);
@@ -3778,7 +3778,7 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
         | Guest::SumUnwrap(_, _, value)
         | Guest::Print(_, _, _, value)
         | Guest::ToText(_, value)
-        | Guest::InterfaceCast(_, _, value)
+        | Guest::InterfaceCast(value)
         | Guest::Await(_, value)
         | Guest::ArrayPop(_, value) => http_expression_ops(value, ops),
         Guest::Binary(_, a, b)
@@ -3802,7 +3802,7 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
             http_expression_ops(b, ops);
             http_expression_ops(c, ops);
         }
-        Guest::InterfaceCall(_, _, receiver, args) => {
+        Guest::InterfaceCall(_, receiver, args) => {
             http_expression_ops(receiver, ops);
             for arg in args {
                 http_expression_ops(arg, ops);
@@ -4482,6 +4482,27 @@ mod tests {
         let program = nominal_frontend::parse(&source, &[]).expect("typed actor source");
         let object = super::super::emit(&program).expect("native actor object");
         assert!(object.len() > 1000);
+
+        // A bare handle_state is the same intrinsic, also when the file has a
+        // function of that name; it never reaches that function or an import.
+        let bare = source.replace("self.handle_state(", "handle_state(");
+        assert_ne!(bare, source);
+        let outside = "fnc handle_state(int x): int { return x; }\n";
+        for text in [bare.clone(), format!("{outside}{bare}")] {
+            let program = nominal_frontend::parse(&text, &[]).expect("bare handle_state");
+            let bare_object = super::super::emit(&program).expect("native actor object");
+            assert!(bare_object.len() > 1000);
+        }
+        for wrong in [
+            "handle_state(1)",
+            "imports::handle_state(critical-read |s| -> s.count)",
+        ] {
+            let text = format!(
+                "{outside}{}",
+                bare.replace("await sleep(1ms);", &format!("val z = {wrong};"))
+            );
+            assert!(nominal_frontend::parse(&text, &[]).is_err(), "{wrong}");
+        }
     }
 
     #[test]
