@@ -783,6 +783,16 @@ impl<'a> Parser<'a> {
             // Distinguish contextual bangs from comparisons.
             let suffix = &self.input[self.pos..];
             let comparison = is_comparison_bang(suffix);
+            if matches!(self.current, Token::Word("lt" | "lifetime"))
+                && suffix
+                    .strip_prefix('!')
+                    .is_some_and(|rest| rest.trim_ascii_start().starts_with('('))
+            {
+                *failure = Some(("E_LIFETIME_CONTEXT", start..self.pos + 1));
+                return Err(format!(
+                    "E_LIFETIME_CONTEXT: declare lt! a in the signature and use lt=a on borrowed types at byte {start}"
+                ));
+            }
             if self.current == Token::Word("seq") && !comparison && b.get(self.pos) == Some(&b'!') {
                 self.pos += 1;
                 self.current = Token::Word("seq!");
@@ -7003,6 +7013,35 @@ end"#;
         let commented = parse("fnc main():int{return 42;} // define model Fake").unwrap();
         assert_eq!(eval(&commented.result, &[]), Ok(42));
     }
+
+    #[test]
+    fn classifier_acceptance_snippet_fails_closed_with_the_model_diagnostic() {
+        // Acceptance snippet from the define-model rollout (contract
+        // fixtures/accept_classifier.ores). Stage-0 Cranelift must reject at
+        // the declaration with the same DECL_KIND_UNSUPPORTED: model
+        // diagnostic as the minimal forms — the body is never reached.
+        let decl = "define model Classifier as Dense(784, 512) ReLU() Dense(512, 10) end";
+        let error = parse(decl).unwrap_err();
+        assert!(error.contains("DECL_KIND_UNSUPPORTED: model"), "{error}");
+        assert!(error.contains("nominal/ownership lowering"), "{error}");
+
+        // The full marketing snippet (model declaration plus the
+        // ml.trainer/ml.pipeline sketch) must also fail closed. The model
+        // declaration precedes the sketch here because the sketch's object
+        // literals fail closed on their own (E_UNSUPPORTED_INDEX_WRITE) in
+        // stage-0; either way the snippet is rejected, never lowered.
+        let full = "define model Classifier as Dense(784, 512) ReLU() Dense(512, 10) end
+        const trainer = ml.trainer({
+            pipeline: ml.pipeline({
+                stages: [\"fill\", \"drain\"],
+            }),
+            model: Classifier,
+            optimizer: AdamW({ lr: 0.001 }),
+            loss: CrossEntropy(),
+        });";
+        let error = parse(full).unwrap_err();
+        assert!(error.contains("DECL_KIND_UNSUPPORTED: model"), "{error}");
+    }
     #[test]
     fn precedence_and_arguments() {
         let p = parse("define pub fnc main(x:int,y:int):int{return (x+2)*y-1;}").unwrap();
@@ -7103,6 +7142,17 @@ end"#;
         // Comments are non-executable text and can contain a percent sign.
         assert!(parse("fnc main():int{return 42;} // 100% comment").is_ok());
     }
+    #[test]
+    fn lifetime_calls_have_a_distinct_diagnostic() {
+        for keyword in ["lt!", "lifetime!"] {
+            for gap in ["", " ", "\n"] {
+                let src = format!("fnc main():int{{ {keyword}{gap}(x,result); return 42; }}");
+                assert!(parse(&src).unwrap_err().contains("E_LIFETIME_CONTEXT"));
+            }
+        }
+        assert!(parse("fnc main():int{return 42;} // lt!(x, result)").is_ok());
+    }
+
     #[test]
     fn exceptional_bang_keywords_fail_closed_before_clif() {
         for op in ["trap!", "throw!", "raise!", "panic!"] {
