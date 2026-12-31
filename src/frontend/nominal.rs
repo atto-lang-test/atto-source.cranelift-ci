@@ -276,6 +276,9 @@ pub(crate) enum SupervisorSelection {
     Workers,
 }
 
+/// One arm of a channel write or `Result` match: tag, binding and body.
+type OutcomeArm = (i64, Option<String>, Vec<Stmt>);
+
 #[derive(Clone, Debug)]
 struct SelectArmSyntax {
     future: bool,
@@ -313,7 +316,7 @@ enum Stmt {
     Panic(Expr),
     Throw(Expr),
     ActorMatch(Expr, Vec<(TypeSyntax, String, Vec<Stmt>)>),
-    TryWriteMatch(Expr, Vec<(i64, Option<String>, Vec<Stmt>)>),
+    TryWriteMatch(Expr, Vec<OutcomeArm>),
     EnumMatch(Expr, Vec<(enums::Pattern, Vec<Stmt>)>),
     WriteChannel(Expr, Expr),
     Cooperate,
@@ -1441,10 +1444,7 @@ impl Parser {
         Ok(body)
     }
     /// The arms of a channel write outcome or a `Result`.
-    fn outcome_arms(
-        &mut self,
-        depth: usize,
-    ) -> Result<Vec<(i64, Option<String>, Vec<Stmt>)>, String> {
+    fn outcome_arms(&mut self, depth: usize) -> Result<Vec<OutcomeArm>, String> {
         let result_arms = self
             .tokens
             .get(self.at + 1)

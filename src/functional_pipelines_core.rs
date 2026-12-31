@@ -152,9 +152,8 @@ fn lex_scalar(text: &str, linked_text: bool) -> Result<Vec<String>, String> {
             }
         } else if bytes[i..].starts_with(b"<<<") || bytes[i..].starts_with(b">>>") {
             i += 3;
-        } else if bytes[i..].starts_with(b"<-") && follows_set_target(&tokens) {
-            i += 2;
-        } else if bytes[i..].starts_with(b"|>")
+        } else if (bytes[i..].starts_with(b"<-") && follows_set_target(&tokens))
+            || bytes[i..].starts_with(b"|>")
             || bytes[i..].starts_with(b"<|")
             || bytes[i..].starts_with(b"->")
             || bytes[i..].starts_with(b"&&")
