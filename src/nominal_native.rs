@@ -204,7 +204,7 @@ impl Imports<FuncId> {
             ..
         } = *program;
         let http = http_ops
-            .map(|used| HttpImports::declare(module, used))
+            .map(|used| HttpImports::declare(module, used, program))
             .transpose()?;
         let stdout_write = if uses_stdout {
             let mut signature = module.make_signature();

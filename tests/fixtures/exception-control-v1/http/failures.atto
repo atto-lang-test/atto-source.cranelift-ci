@@ -1,0 +1,96 @@
+// get: /caught 200 caught too many
+// get: /loop 200 0ff2ff
+// get: /overflow 200 integer overflow
+// get: /return 200 returned
+// get: /raise 500 500
+// get: /panic 500 500
+// get: /caught 200 caught too many
+// get: /stop 200 ok
+// out: inner cleanup
+// out: outer cleanup
+// out: cleanup before the end
+// exit: 0
+fnc checked(int n): int {
+  if n > 2 do throw! new Error("too many"); fi
+  return n;
+}
+define actor Failures as
+  susp receive(ActorMail<String> mail): void {
+    val request = http.claim(mail.value);
+    let String text = "";
+    if request.target == "/caught" {
+      try {
+        await sleep(2ms);
+        val int n = checked(5);
+        set text <- "WRONG";
+      } catch (err) {
+        await sleep(2ms);
+        set text <- "caught " + err.message;
+      }
+      await request.respond(200, "text/plain", text);
+      return;
+    }
+    if request.target == "/loop" {
+      for (let int i = 0; i < 5; set i <- i + 1) {
+        try {
+          await sleep(1ms);
+          if i == 1 do continue; fi
+          if i == 3 do break; fi
+          set text <- text + to_string(i);
+        } finally {
+          await sleep(1ms);
+          set text <- text + "f";
+        }
+      }
+      await request.respond(200, "text/plain", text);
+      return;
+    }
+    if request.target == "/overflow" {
+      let int big = 9223372036854775807;
+      try { await sleep(1ms); set big <- big + 1; } catch (err) { set text <- err.message; }
+      await request.respond(200, "text/plain", text);
+      return;
+    }
+    if request.target == "/return" {
+      defer stdio.println("outer cleanup");
+      try {
+        await sleep(1ms);
+        await request.respond(200, "text/plain", "returned");
+        return;
+      } finally {
+        stdio.println("inner cleanup");
+      }
+    }
+    if request.target == "/raise" {
+      defer stdio.println("cleanup before the end");
+      try {
+        await sleep(1ms);
+        raise! new Error("not for catch");
+      } catch (err) {
+        stdio.println("WRONG caught");
+      }
+    }
+    if request.target == "/panic" {
+      defer stdio.println("WRONG cleanup after a panic");
+      await sleep(1ms);
+      panic! new Error("an actor panics");
+    }
+    await request.respond(404, "text/plain", "none");
+    return;
+  }
+end
+pub susp fnc main(): void {
+  val server = http.listen("127.0.0.1", 0, 16, 1024, 60000);
+  stdio.println(server.port);
+  val failures = http.handler("Failures");
+  while true do
+    val request = await server.accept();
+    if request.target == "/stop" {
+      await request.respond(200, "text/plain", "ok");
+      break;
+    }
+    failures.dispatch(take! request);
+  done
+  await server.shutdown(300);
+  return;
+}
