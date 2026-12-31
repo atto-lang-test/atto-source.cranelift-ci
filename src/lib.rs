@@ -142,6 +142,10 @@ pub mod execution_credit_broker;
 pub mod stdin_byte_framer;
 /// Serialized descriptor-local stdin broker, not guest lowering.
 pub mod stdin_descriptor_broker;
+
+/// Bounded atomic storage for a trusted host scheduler.
+#[cfg(target_has_atomic = "64")]
+pub mod sharded_counter;
 /// Trusted owner-lane stdin descriptor lease; not native guest lowering.
 pub mod stdin_lease_host;
 
