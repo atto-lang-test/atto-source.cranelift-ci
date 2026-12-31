@@ -473,3 +473,77 @@ fn a_row_is_not_borrowed_across_a_suspension() {
     ))
     .unwrap();
 }
+
+#[test]
+fn handles_follow_named_arguments_recursion_and_other_callers() {
+    check(
+        &format!(
+            "{POINT}
+             define interface Total as total(int k): int; end
+             define class Grid implements Total as
+               val mut InvertedArray<Point> ps = new InvertedArray<Point>();
+               pub fill(mut self)(int n): void {{ for (let int i = 0; i < n; i++) {{ self.ps.push(i, i * 2); }} return; }}
+               pub total(int k): int {{ return down(self.ps, k); }}
+             end
+             fnc down(InvertedArray<Point> ps, int i): int {{
+               if (i < 0) {{ return 0; }}
+               return ps[i].y + down(ps, i - 1);
+             }}
+             fnc climb(Point p, InvertedArray<Point> all, int i): int {{
+               if (i == all.size) {{ return p.x; }}
+               return all[i].x * p.y + climb(all[i], all, i + 1);
+             }}
+             fnc mix(int a, Point p, InvertedArray<Point> all, Point q): int {{
+               return a * 1000 + p.x * 100 + all[1].y * 10 + q.y;
+             }}
+             fnc made(int n): InvertedArray<Point> {{
+               const mut ps = new InvertedArray<Point>(); ps.push(n, n + 1); return take! ps;
+             }}
+             fnc first(InvertedArray<Point> ps): int {{ return ps[0].x * 10 + ps[0].y; }}
+             pub fnc main(): int {{
+               const mut grid = new Grid(); grid.fill(4);
+               const mut ps = new InvertedArray<Point>(); ps.push(1, 2); ps.push(3, 4);
+               val named = mix(q: ps[1], all: ps, a: 1, p: ps[0]);
+               val climbed = climb(ps[0], ps, 0);
+               val held = made(5);
+               let int again = 0;
+               for (let int i = 0; i < 3; i++) {{ val turn = made(i); again = again * 10 + turn[0].y; }}
+               val any: Total = new Grid();
+               return named * 100000000 + grid.total(3) * 1000000 + climbed * 10000 + first(held) * 100 + again + any.total(0 - 1);
+             }}"
+        ),
+        // named 1000 + 100 + 40 + 4; total 0 + 2 + 4 + 6;
+        // climbed 1*2 + (3*2 + 3) = 11; held 56; again 123
+        114_412_115_723,
+    );
+}
+
+#[test]
+fn sixteen_columns_and_a_suspending_caller() {
+    let names: Vec<String> = (0..16).map(|at| format!("f{at}")).collect();
+    let fields: String = names
+        .iter()
+        .map(|name| format!("let {name}: int; "))
+        .collect();
+    let values: Vec<String> = (0..16).map(|at| at.to_string()).collect();
+    let sum: Vec<String> = names.iter().map(|name| format!("w.{name}")).collect();
+    let program = |head: &str, pause: &str| {
+        format!(
+            "define inverted struct Wide as {fields} end
+             fnc sum(Wide w): int {{ return {}; }}
+             fnc all(InvertedArray<Wide> ws): int {{
+               let int total = 0; for (const w of ws) {{ total = total + sum(w); }} return total;
+             }}
+             {head} main(): int {{
+               const mut ws = new InvertedArray<Wide>();
+               ws.push({v}); ws.push({v}); ws[1].f15 = 100; {pause}
+               return all(ws) * 1000 + sum(ws[1]);
+             }}",
+            sum.join(" + "),
+            v = values.join(", ")
+        )
+    };
+    // 0..=15 is 120; the second row has 100 for 15
+    check(&program("pub fnc", ""), 325_205);
+    compile(&program("pub susp fnc", "await process.sleep_async(1);")).unwrap();
+}

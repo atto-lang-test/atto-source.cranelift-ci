@@ -23,6 +23,8 @@ pub(crate) use nio::{BytesOp, NIO_PAIR_SCHEMA, NioOp};
 mod enums;
 #[path = "nominal_actor.rs"]
 mod generic_actor;
+#[path = "nominal_columns.rs"]
+mod columns;
 #[path = "nominal_inverted.rs"]
 mod inverted;
 #[path = "nominal_mail.rs"]
@@ -8533,6 +8535,12 @@ fn checked(
         serve_callbacks.extend(checker.serve_callbacks);
     }
     purity::check(&declarations, &functions, &tasks)?;
+    columns::load_once(
+        &declarations,
+        &mut functions,
+        &tasks,
+        serve_callbacks.iter().copied().chain(entry),
+    );
     let channels = declarations
         .channel_types
         .borrow()

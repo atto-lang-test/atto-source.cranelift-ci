@@ -9,6 +9,7 @@ struct Effects<'a> {
     /// First operation that only the program root or its tasks may run.
     rooted: Option<&'static str>,
     calls: BTreeSet<usize>,
+    dispatched: BTreeSet<usize>,
     conditionals: Vec<&'a Value>,
 }
 impl<'a> Effects<'a> {
@@ -115,6 +116,7 @@ impl<'a> Effects<'a> {
             Value::InterfaceCall(_, targets, receiver, args) => {
                 for (_, function) in targets {
                     self.calls.insert(*function);
+                    self.dispatched.insert(*function);
                 }
                 if targets.is_empty() {
                     self.mark("unresolved interface dispatch");
@@ -359,6 +361,19 @@ fn verify_choice(
         }
     }
     Ok(())
+}
+
+/// Every function `function` may call.
+pub(super) fn called(function: &Function) -> BTreeSet<usize> {
+    let mut summary = Effects::default();
+    summary.statements(&function.body);
+    summary.calls
+}
+/// Functions reached through an interface, whose signature is shared.
+pub(super) fn dispatched(function: &Function) -> BTreeSet<usize> {
+    let mut summary = Effects::default();
+    summary.statements(&function.body);
+    summary.dispatched
 }
 
 pub(super) fn check(
