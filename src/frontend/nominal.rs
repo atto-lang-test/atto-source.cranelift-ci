@@ -107,6 +107,32 @@ enum Loan {
     Take,
     Default,
 }
+/// How a method declares the object it is called on. The receiver is never part
+/// of the arity or the overload key.
+#[derive(Clone)]
+struct Receiver {
+    name: String,
+    mode: ReceiverMode,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiverMode {
+    /// Nothing written: the body decides whether the method needs a writable
+    /// object.
+    Implicit,
+    /// `(self)`: a checked promise that the method changes nothing.
+    Read,
+    /// `(mut self)`.
+    Write,
+}
+impl Receiver {
+    fn implicit() -> Self {
+        Self {
+            name: "self".into(),
+            mode: ReceiverMode::Implicit,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Parameter {
     name: String,
@@ -155,7 +181,7 @@ struct RawConstructor {
 struct RawFunction {
     name: String,
     public: bool,
-    receiver_mut: bool,
+    receiver: Receiver,
     routine: bool,
     suspends: bool,
     static_method: bool,
@@ -366,26 +392,30 @@ impl Parser {
         }
         Ok(TypeSyntax { name, args })
     }
-    fn parameters(&mut self, method: bool) -> Result<(Vec<Parameter>, bool), String> {
+    /// The receiver may have its own list, `(mut this)(int n)`, where it can
+    /// take any name, or lead the argument list as `(mut self, int n)`. There
+    /// only `self` is a receiver, because another name would be a parameter
+    /// without a type.
+    fn parameters(&mut self, method: bool) -> Result<(Vec<Parameter>, Receiver), String> {
         self.need("(")?;
-        let mut receiver_mut = false;
-        let explicit_self = method
-            && (self.peek() == "self"
-                || (self.peek() == "mut"
-                    && self
-                        .tokens
-                        .get(self.at + 1)
-                        .is_some_and(|token| token == "self")));
-        if explicit_self {
-            receiver_mut = self.eat("mut");
-            self.need("self")?;
+        let mut receiver = Receiver::implicit();
+        let token = |offset: usize| self.tokens.get(self.at + offset).map(String::as_str);
+        let named = usize::from(self.peek() == "mut");
+        let own_list = token(named + 1) == Some(")") && token(named + 2) == Some("(");
+        if method && (own_list || token(named) == Some("self")) {
+            receiver.mode = if self.eat("mut") {
+                ReceiverMode::Write
+            } else {
+                ReceiverMode::Read
+            };
+            receiver.name = self.name()?;
             if self.eat(")") {
                 let params = if self.peek() == "(" {
                     self.parameters(false)?.0
                 } else {
                     Vec::new()
                 };
-                return Ok((params, receiver_mut));
+                return Ok((params, receiver));
             }
             self.need(",")?;
         }
@@ -420,7 +450,7 @@ impl Parser {
             }
         }
         self.need(")")?;
-        Ok((params, receiver_mut))
+        Ok((params, receiver))
     }
     fn arguments(&mut self, depth: usize) -> Result<Vec<Expr>, String> {
         self.need("(")?;
@@ -828,7 +858,7 @@ impl Parser {
         method: bool,
         routine: bool,
     ) -> Result<RawFunction, String> {
-        let (params, receiver_mut) = self.parameters(method)?;
+        let (params, receiver) = self.parameters(method)?;
         if !self.eat(":") {
             self.need("->")?;
         }
@@ -846,7 +876,7 @@ impl Parser {
         Ok(RawFunction {
             name,
             public,
-            receiver_mut,
+            receiver,
             routine,
             suspends: false,
             static_method: false,
@@ -957,7 +987,7 @@ impl Parser {
         while !self.eat("end") {
             self.eat("pub");
             let name = self.name()?;
-            let (params, receiver_mut) = self.parameters(true)?;
+            let (params, receiver) = self.parameters(true)?;
             if !self.eat(":") {
                 self.need("->")?;
             }
@@ -965,7 +995,7 @@ impl Parser {
             self.need(";")?;
             methods.push(RawInterfaceMethod {
                 name,
-                receiver_mut,
+                receiver_mut: receiver.mode == ReceiverMode::Write,
                 params,
                 result,
             });
@@ -1057,7 +1087,7 @@ impl Parser {
                 RawFunction {
                     name: "$on_start".into(),
                     public: false,
-                    receiver_mut: false,
+                    receiver: Receiver::implicit(),
                     routine: false,
                     suspends: false,
                     static_method: false,
@@ -1096,7 +1126,7 @@ impl Parser {
                 RawFunction {
                     name,
                     public: false,
-                    receiver_mut: false,
+                    receiver: Receiver::implicit(),
                     routine: false,
                     suspends,
                     static_method: false,
@@ -1120,7 +1150,7 @@ impl Parser {
         let receive = RawFunction {
             name: "$receive".into(),
             public: false,
-            receiver_mut: false,
+            receiver: Receiver::implicit(),
             routine: false,
             suspends,
             static_method: false,
@@ -1600,6 +1630,8 @@ struct Signature {
     routine: bool,
     suspends: bool,
     actor: Option<usize>,
+    /// `params[0]` is a receiver whose loan is still to be read off the body.
+    implicit_receiver: bool,
     params: Vec<Formal>,
     result: Ty,
     body: Vec<Stmt>,
@@ -1883,13 +1915,16 @@ impl Declarations {
             return Err(error("function graph limit"));
         }
         let mut params = Vec::new();
+        let implicit_receiver = owner.is_some()
+            && !function.static_method
+            && function.receiver.mode == ReceiverMode::Implicit;
         if let Some(class) = owner
             && !function.static_method
         {
             params.push(Formal {
-                name: "self".into(),
+                name: function.receiver.name,
                 ty: Ty::Class(class),
-                loan: if function.receiver_mut {
+                loan: if function.receiver.mode == ReceiverMode::Write {
                     Loan::BorrowMut
                 } else {
                     Loan::Borrow
@@ -1960,6 +1995,7 @@ impl Declarations {
             routine: function.routine,
             suspends: function.suspends,
             actor: None,
+            implicit_receiver,
             params,
             result,
             body: function.body,
@@ -2133,7 +2169,7 @@ impl Declarations {
                         RawFunction {
                             name: "$constructor".into(),
                             public: constructor.public,
-                            receiver_mut: false,
+                            receiver: Receiver::implicit(),
                             routine: false,
                             suspends: false,
                             static_method: true,
@@ -2239,37 +2275,11 @@ impl Declarations {
                     if !result.implements.insert((id, interface)) {
                         return Err(error("duplicate implemented interface"));
                     }
-                    for ((name, arity), contract) in &result.interfaces[interface].methods {
-                        let function = *result
-                            .method_names
-                            .get(&(id, name.clone(), *arity))
-                            .ok_or_else(|| {
-                                error(format!("missing interface implementation {name}"))
-                            })?;
-                        let implementation = &result.functions[function];
-                        let receiver = if contract.receiver_mut {
-                            Loan::BorrowMut
-                        } else {
-                            Loan::Borrow
-                        };
-                        if !implementation.public
-                            || implementation.params.first().map(|param| param.loan)
-                                != Some(receiver)
-                            || implementation.result != contract.result
-                            || implementation.params[1..].iter().zip(&contract.params).any(
-                                |(actual, expected)| {
-                                    actual.ty != expected.ty || actual.loan != expected.loan
-                                },
-                            )
-                        {
-                            return Err(error(format!(
-                                "interface implementation signature mismatch {name}"
-                            )));
-                        }
-                    }
                 }
             }
         }
+        result.infer_receivers();
+        result.check_implementations()?;
         for interface in &result.interfaces {
             for method in interface.methods.values() {
                 result.validate_frozen_type(method.result)?;
@@ -2280,6 +2290,91 @@ impl Declarations {
         }
         Ok(result)
     }
+    /// Give every unwritten receiver the loan its body needs. Each body is
+    /// checked once with a writable receiver, noting whether it writes through
+    /// the receiver and which methods it calls on it; the answer then travels
+    /// from those methods to their callers, so recursion needs no special case.
+    /// Errors are left for the ordinary check, which runs with the final loans.
+    fn infer_receivers(&mut self) {
+        let types = (
+            self.array_types.borrow().len(),
+            self.product_types.borrow().len(),
+            self.option_types.borrow().len(),
+            self.result_types.borrow().len(),
+            self.future_types.borrow().len(),
+        );
+        let mut callers: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut writers = Vec::new();
+        for (index, signature) in self.functions.iter().enumerate() {
+            if !signature.implicit_receiver {
+                continue;
+            }
+            let mut checker = Checker::new(self, signature);
+            checker.receiver_effects = Some(ReceiverEffects::default());
+            let _ = checker.callable();
+            let effects = checker.receiver_effects.unwrap_or_default();
+            if effects.writes {
+                writers.push(index);
+            }
+            for callee in effects.calls {
+                callers.entry(callee).or_default().push(index);
+            }
+        }
+        // Inference must not change the numbering of structural types.
+        self.array_types.borrow_mut().truncate(types.0);
+        self.product_types.borrow_mut().truncate(types.1);
+        self.option_types.borrow_mut().truncate(types.2);
+        self.result_types.borrow_mut().truncate(types.3);
+        self.future_types.borrow_mut().truncate(types.4);
+        while let Some(index) = writers.pop() {
+            if self.functions[index].params[0].loan == Loan::BorrowMut {
+                continue;
+            }
+            self.functions[index].params[0].loan = Loan::BorrowMut;
+            writers.extend(callers.remove(&index).unwrap_or_default());
+        }
+    }
+    fn check_implementations(&self) -> Result<(), String> {
+        let mut implements: Vec<_> = self.implements.iter().copied().collect();
+        implements.sort_unstable();
+        for (class, interface) in implements {
+            for ((name, arity), contract) in &self.interfaces[interface].methods {
+                let function = *self
+                    .method_names
+                    .get(&(class, name.clone(), *arity))
+                    .ok_or_else(|| error(format!("missing interface implementation {name}")))?;
+                let implementation = &self.functions[function];
+                let receiver = if contract.receiver_mut {
+                    Loan::BorrowMut
+                } else {
+                    Loan::Borrow
+                };
+                if !implementation.public
+                    || implementation.params.first().map(|param| param.loan) != Some(receiver)
+                    || implementation.result != contract.result
+                    || implementation.params[1..].iter().zip(&contract.params).any(
+                        |(actual, expected)| {
+                            actual.ty != expected.ty || actual.loan != expected.loan
+                        },
+                    )
+                {
+                    return Err(error(format!(
+                        "interface implementation signature mismatch {name}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a method body does with an unwritten receiver.
+#[derive(Default)]
+struct ReceiverEffects {
+    writes: bool,
+    /// Methods called on the receiver, or on an object it holds, whose own
+    /// receiver is unwritten as well.
+    calls: HashSet<usize>,
 }
 
 #[derive(Clone)]
@@ -2292,6 +2387,8 @@ struct Binding {
     loan_root: Option<usize>,
 }
 type Scope = HashMap<String, Binding>;
+/// Formals are bound first, so a method's receiver is always local 0.
+const RECEIVER: usize = 0;
 struct Checker<'a> {
     declarations: &'a Declarations,
     signature: &'a Signature,
@@ -2312,8 +2409,76 @@ struct Checker<'a> {
     loop_depth: usize,
     temporary_loans: HashSet<usize>,
     temporary_exclusive: HashSet<usize>,
+    /// Present only while `infer_receivers` reads the body.
+    receiver_effects: Option<ReceiverEffects>,
 }
-impl Checker<'_> {
+impl<'d> Checker<'d> {
+    fn new(declarations: &'d Declarations, signature: &'d Signature) -> Self {
+        Self {
+            declarations,
+            signature,
+            locals: 0,
+            local_types: Vec::new(),
+            uses_text: false,
+            uses_arrays: false,
+            uses_stdout: false,
+            uses_process: false,
+            uses_http: false,
+            uses_pop: false,
+            serve_callbacks: HashSet::new(),
+            claimed_http: false,
+            state_guard: None,
+            actor_member_stack: Vec::new(),
+            member_effects: None,
+            member_suspends: None,
+            loop_depth: 0,
+            temporary_loans: HashSet::new(),
+            temporary_exclusive: HashSet::new(),
+            receiver_effects: None,
+        }
+    }
+    /// Check one callable from its formals to its last statement.
+    fn callable(&mut self) -> Result<(Vec<Instruction>, bool), String> {
+        let signature = self.signature;
+        let mut scope = Scope::new();
+        for (position, param) in signature.params.iter().enumerate() {
+            let loan = if position == RECEIVER && self.receiver_effects.is_some() {
+                Loan::BorrowMut
+            } else {
+                param.loan
+            };
+            self.bind(
+                &mut scope,
+                param.name.clone(),
+                param.ty,
+                if param.ty.owner() {
+                    if loan == Loan::Take {
+                        Access::Own
+                    } else if loan == Loan::BorrowMut {
+                        Access::Write
+                    } else {
+                        Access::Read
+                    }
+                } else {
+                    Access::Copy
+                },
+                if loan == Loan::BorrowMut || loan == Loan::Take {
+                    BindingFlavor::MutableValue
+                } else {
+                    BindingFlavor::Read
+                },
+                None,
+            )?;
+        }
+        if let Some(class) = signature.constructor {
+            self.constructor_body(&mut scope, class)
+                .map(|body| (body, true))
+                .map_err(|err| format!("{err} in constructor"))
+        } else {
+            self.statements(&mut scope, &signature.body)
+                .map_err(|err| format!("{err} in callable {}", signature.name))
+        }
+    }
     fn can_suspend(&self) -> bool {
         self.member_suspends.unwrap_or(self.signature.suspends)
     }
@@ -2431,6 +2596,11 @@ impl Checker<'_> {
             }
             self.temporary_loans.remove(&root);
             self.temporary_exclusive.insert(root);
+        }
+        if value.root == Some(RECEIVER)
+            && let Some(effects) = &mut self.receiver_effects
+        {
+            effects.writes = true;
         }
         value.access = Access::Write;
         Ok(value)
@@ -3627,6 +3797,11 @@ impl Checker<'_> {
                     }
                     if self.declarations.functions[index].params[0].loan == Loan::BorrowMut {
                         receiver = self.acquire_write(scope, receiver, &previous_reads)?;
+                    } else if receiver.root == Some(RECEIVER)
+                        && self.declarations.functions[index].implicit_receiver
+                        && let Some(effects) = &mut self.receiver_effects
+                    {
+                        effects.calls.insert(index);
                     }
                     actuals.push(receiver.value);
                     index
@@ -4156,64 +4331,8 @@ fn checked(
     let mut uses_pop = false;
     let mut serve_callbacks = HashSet::new();
     for signature in &declarations.functions {
-        let mut checker = Checker {
-            declarations: &declarations,
-            signature,
-            locals: 0,
-            local_types: Vec::new(),
-            uses_text: false,
-            uses_arrays: false,
-            uses_stdout: false,
-            uses_process: false,
-            uses_http: false,
-            uses_pop: false,
-            serve_callbacks: HashSet::new(),
-            claimed_http: false,
-            state_guard: None,
-            actor_member_stack: Vec::new(),
-            member_effects: None,
-            member_suspends: None,
-            loop_depth: 0,
-            temporary_loans: HashSet::new(),
-            temporary_exclusive: HashSet::new(),
-        };
-        let mut scope = Scope::new();
-        for param in &signature.params {
-            checker.bind(
-                &mut scope,
-                param.name.clone(),
-                param.ty,
-                if param.ty.owner() {
-                    if param.loan == Loan::Take {
-                        Access::Own
-                    } else if param.loan == Loan::BorrowMut {
-                        Access::Write
-                    } else {
-                        Access::Read
-                    }
-                } else {
-                    Access::Copy
-                },
-                if param.loan == Loan::BorrowMut || param.loan == Loan::Take {
-                    BindingFlavor::MutableValue
-                } else {
-                    BindingFlavor::Read
-                },
-                None,
-            )?;
-        }
-        let (mut body, returned) = if let Some(class) = signature.constructor {
-            (
-                checker
-                    .constructor_body(&mut scope, class)
-                    .map_err(|err| format!("{err} in constructor"))?,
-                true,
-            )
-        } else {
-            checker
-                .statements(&mut scope, &signature.body)
-                .map_err(|err| format!("{err} in callable {}", signature.name))?
-        };
+        let mut checker = Checker::new(&declarations, signature);
+        let (mut body, returned) = checker.callable()?;
         if !returned {
             if signature.result != Ty::Void {
                 return Err(error("missing return on a control-flow path"));
