@@ -24,6 +24,7 @@ mod index_scalar_cfg;
 pub mod layout;
 mod linked_native;
 mod module_link;
+mod module_names;
 mod namespace_provider;
 #[path = "frontend/nominal.rs"]
 mod nominal_frontend;

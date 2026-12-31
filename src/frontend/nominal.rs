@@ -259,9 +259,10 @@ struct Parser {
     at: usize,
 }
 impl Parser {
-    fn new(source: &str) -> Result<Self, String> {
+    fn new(source: &str, imports: &[LinkedUnit]) -> Result<Self, String> {
+        let modules = imports.iter().map(|unit| unit.local_name.as_str());
         Ok(Self {
-            tokens: lex(source)?,
+            tokens: crate::module_names::normalize(lex(source)?, modules).map_err(error)?,
             at: 0,
         })
     }
@@ -299,7 +300,7 @@ impl Parser {
             .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
             || !value
                 .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
             || matches!(
                 value,
                 "define"
@@ -1297,7 +1298,7 @@ impl ModuleGraph {
             if let Some(index) = self.libraries.get(&unit.exported_name).copied() {
                 return Ok(index);
             }
-            let mut parsed = Parser::new(&unit.source)?.unit(true, false)?;
+            let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(true, false)?;
             Self::validate_export(&parsed, unit)?;
             parsed.imports = self.imports(&unit.imports)?;
             let index = self.units.len();
@@ -1313,7 +1314,7 @@ impl ModuleGraph {
             Self::validate_export(&self.units[index], unit)?;
             return Ok(index);
         }
-        let mut parsed = Parser::new(&unit.source)?.unit(true, false)?;
+        let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(true, false)?;
         Self::validate_export(&parsed, unit)?;
         parsed.imports = self.imports(&unit.imports)?;
         let index = self.units.len();
@@ -4092,7 +4093,7 @@ fn checked(
     require_entry: bool,
 ) -> Result<Option<Program>, String> {
     let mut graph = ModuleGraph::default();
-    let mut root = Parser::new(source)?.unit(false, !require_entry)?;
+    let mut root = Parser::new(source, imports)?.unit(false, !require_entry)?;
     let library_module = root.module.is_some();
     if !require_entry
         && !library_module
