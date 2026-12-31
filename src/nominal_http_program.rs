@@ -2138,6 +2138,8 @@ fn emit_root(
     let dispatch = builder.create_block();
     let start = builder.create_block();
     let fail = builder.create_block();
+    let uncaught = builder.create_block();
+    builder.append_block_param(uncaught, I64);
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     builder.seal_block(entry);
@@ -2201,8 +2203,8 @@ fn emit_root(
         breaks: Vec::new(),
         continues: Vec::new(),
         fail,
-        exception: None,
-        raised: None,
+        exception: program.uses_cli.then_some(uncaught),
+        raised: program.uses_cli.then_some(uncaught),
         protects: Vec::new(),
     };
     let mut root = RootLower {
@@ -2228,6 +2230,19 @@ fn emit_root(
         .map_err(|error| format!("{error} in root main"))?
     {
         return Err("E_HTTP_ROOT_MISSING_TERMINATOR".into());
+    }
+    if program.uses_cli {
+        // The root has no parent: record what ended it for the report.
+        let lower = &mut root.lower;
+        lower.builder.switch_to_block(uncaught);
+        lower.builder.seal_block(uncaught);
+        lower.exception = None;
+        lower.raised = None;
+        let error = lower.builder.block_params(uncaught)[0];
+        let error = lower.caught_error(error)?;
+        let report = lower.imports.cli.as_ref().ok_or("E_CLI_RUNTIME")?.root_error;
+        call(lower.builder, report, &[error]);
+        lower.builder.ins().jump(fail, &[]);
     }
     let resumes = root.resumes;
     resumes.dispatch(&mut builder, dispatch, start, pc, fail);

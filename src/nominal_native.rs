@@ -2398,7 +2398,7 @@ pub(crate) fn emit(program: &Program) -> Result<Vec<u8>, String> {
     validate_calls(&edges, &program.functions)?;
     let mut reachable = vec![false; program.functions.len()];
     let mut pending = vec![program.entry];
-    if !program.tasks.is_empty() {
+    if !program.tasks.is_empty() || program.uses_cli {
         control::error_texts(&mut literals);
     }
     for task in &program.tasks {

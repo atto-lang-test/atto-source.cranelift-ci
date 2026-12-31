@@ -8100,6 +8100,15 @@ fn checked(
         uses_cli = true;
         uses_text = true;
     }
+    // A function joins the tasks it started before it returns. That scope is
+    // part of the typed task runtime, which also carries array access.
+    if functions
+        .iter()
+        .enumerate()
+        .any(|(index, function)| function.spawns_tasks && Some(index) != entry)
+    {
+        uses_arrays = true;
+    }
     let channels = declarations
         .channel_types
         .borrow()
