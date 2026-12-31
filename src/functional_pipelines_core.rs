@@ -1463,6 +1463,7 @@ impl<'a> Parser<'a> {
             .map(|(functions, route, _)| (functions, route))
     }
     /// The same parse with a probe at every hook. Imports are not accepted.
+    #[allow(dead_code)] // used by the CLI, not the library build
     fn parse_with_coverage(mut self) -> Result<(Vec<Fn>, Vec<CoverSite>), String> {
         self.cover = Some(CoverPlan::default());
         let functions = self.functions("<eof>")?.0;
