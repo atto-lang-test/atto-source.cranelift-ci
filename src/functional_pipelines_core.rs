@@ -403,6 +403,12 @@ impl<'a> Parser<'a> {
     }
     fn with_scope(src: &str, max_arity: usize, link_scope: LinkScope<'a>) -> Result<Self, String> {
         let tokens = lex_scalar(src, !matches!(link_scope, LinkScope::Standalone))?;
+        let modules = match link_scope {
+            LinkScope::Entry { aliases, .. } | LinkScope::Module { aliases, .. } => Some(aliases),
+            LinkScope::Standalone | LinkScope::File => None,
+        };
+        let modules = modules.into_iter().flatten().map(String::as_str);
+        let tokens = crate::module_names::normalize(tokens, modules)?;
         Ok(Self {
             link_scope,
             ..Self::from_tokens(tokens, max_arity)
@@ -477,7 +483,7 @@ impl<'a> Parser<'a> {
             .bytes()
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-            || !word.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || !word.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
             || matches!(
                 word,
                 "pub"
