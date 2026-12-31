@@ -7013,6 +7013,38 @@ end"#;
         let commented = parse("fnc main():int{return 42;} // define model Fake").unwrap();
         assert_eq!(eval(&commented.result, &[]), Ok(42));
     }
+
+    #[test]
+    fn classifier_acceptance_snippet_fails_closed_with_the_model_diagnostic() {
+        // Acceptance snippet from the define-model rollout (contract
+        // fixtures/accept_classifier.ores). Stage-0 Cranelift must reject at
+        // the declaration with the same DECL_KIND_UNSUPPORTED: model
+        // diagnostic as the minimal forms — the body is never reached.
+        let decl = "define model Classifier as Dense(784, 512) ReLU() Dense(512, 10) end";
+        let error = parse(decl).unwrap_err();
+        assert!(error.contains("DECL_KIND_UNSUPPORTED: model"), "{error}");
+        assert!(
+            error.contains("nominal/ownership lowering"),
+            "{error}"
+        );
+
+        // The full marketing snippet (model declaration plus the
+        // ml.trainer/ml.pipeline sketch) must also fail closed. The model
+        // declaration precedes the sketch here because the sketch's object
+        // literals fail closed on their own (E_UNSUPPORTED_INDEX_WRITE) in
+        // stage-0; either way the snippet is rejected, never lowered.
+        let full = "define model Classifier as Dense(784, 512) ReLU() Dense(512, 10) end
+        const trainer = ml.trainer({
+            pipeline: ml.pipeline({
+                stages: [\"fill\", \"drain\"],
+            }),
+            model: Classifier,
+            optimizer: AdamW({ lr: 0.001 }),
+            loss: CrossEntropy(),
+        });";
+        let error = parse(full).unwrap_err();
+        assert!(error.contains("DECL_KIND_UNSUPPORTED: model"), "{error}");
+    }
     #[test]
     fn precedence_and_arguments() {
         let p = parse("define pub fnc main(x:int,y:int):int{return (x+2)*y-1;}").unwrap();
