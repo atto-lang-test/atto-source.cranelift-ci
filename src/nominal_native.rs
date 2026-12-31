@@ -38,6 +38,8 @@ mod actor_v2;
 use crate::nominal_frontend::ActorValueLayout;
 #[path = "nominal_mail_native.rs"]
 mod mail;
+#[path = "nominal_mail_schema_native.rs"]
+mod mail_schema;
 use actor_v2::{AccessIds, ChannelProbeImports, LayoutData, PipeImports, V2Imports};
 use mail::MailImports;
 
