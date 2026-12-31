@@ -107,8 +107,18 @@ fn parse_import_line(line: &str) -> Result<NamedImport, String> {
     let (name, path) = remainder
         .split_once(" from ")
         .ok_or("E_LINK_IMPORT_SYNTAX")?;
-    let (exported_name, local_name) = name.split_once(" as ").unwrap_or((name, name));
-    if !valid_identifier(exported_name) || !valid_identifier(local_name) {
+    let (exported_name, alias) = match name.split_once(" as ") {
+        Some((exported, alias)) => (exported, Some(alias)),
+        None => (name, None),
+    };
+    let local_name = alias.unwrap_or(exported_name);
+    // Only a module may have a dotted name. An alias is always one identifier.
+    let valid_export = if kind == LinkedImportKind::Module && !namespace {
+        crate::module_names::valid(exported_name)
+    } else {
+        valid_identifier(exported_name)
+    };
+    if !valid_export || !alias.is_none_or(valid_identifier) {
         return Err("E_LINK_IMPORT_NAME".into());
     }
     if functional_pipelines::reserved_sum_name(exported_name)
