@@ -2,7 +2,9 @@
 # Runs the throw/raise/panic/cleanup programs on one native backend.
 #   native_exception_control.sh cranelift|llvm COMPILER NATIVE_BUILDER [WORK_DIR]
 # Each program states its own expectation: `// exit:` (a number, `nonzero` or
-# `any`), one `// out:` per stdout line, or `// reject:` for a diagnostic.
+# `any`), one `// out:` per stdout line, `// err:` for text in stderr,
+# `// signal:` for a signal sent after its first output, or `// reject:` for a
+# diagnostic.
 # CARRIERS and JOBS override the defaults.
 set -euo pipefail
 export BACKEND=$1 COMPILER=$2 BUILDER=$3
@@ -20,7 +22,7 @@ compile() { # source, object
   fi
 }
 check() {
-  local source=$1 name dir want got code
+  local source=$1 name dir want got code signal pid
   name=$(basename "$(dirname "$source")")/$(basename "$source" .atto)
   dir=$WORK/$name; mkdir -p "$dir"
   want=$(sed -n 's|^// reject: ||p' "$source")
@@ -37,10 +39,23 @@ check() {
   bash "$BUILDER" "$dir/guest.o" "$dir/bin" >"$dir/link" 2>&1 ||
     { echo "FAIL $name: link, see $dir/link"; return 1; }
   code=0
-  timeout 60 "$dir/bin/native-cli" --carriers "$CARRIERS" -- >"$dir/stdout" 2>"$dir/stderr" </dev/null || code=$?
+  signal=$(sed -n 's|^// signal: ||p' "$source")
+  : >"$dir/stdout"
+  # In the foreground, so that timeout passes a signal on only once.
+  timeout --foreground 60 "$dir/bin/native-cli" --carriers "$CARRIERS" -- >"$dir/stdout" 2>"$dir/stderr" </dev/null &
+  pid=$!
+  if [ -n "$signal" ]; then
+    for _ in $(seq 300); do [ -s "$dir/stdout" ] && break; sleep 0.1; done
+    kill "-$signal" "$pid"
+  fi
+  wait "$pid" || code=$?
   sed -n 's|^// out: ||p' "$source" >"$dir/expected"
   if ! cmp -s "$dir/expected" "$dir/stdout"; then
     echo "FAIL $name: output"; diff "$dir/expected" "$dir/stdout" || true; tail -2 "$dir/stderr"; return 1
+  fi
+  want=$(sed -n 's|^// err: ||p' "$source")
+  if [ -n "$want" ] && ! grep -qF "$want" "$dir/stderr"; then
+    echo "FAIL $name: stderr"; tail -2 "$dir/stderr"; return 1
   fi
   want=$(sed -n 's|^// exit: ||p' "$source")
   case $want in
