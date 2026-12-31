@@ -1965,6 +1965,7 @@ fn emit_root(
         locals: LocalStorage::Root(storage, 0),
         array_context,
         actor_heap: None,
+        counters: Counters::Refused,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -2161,6 +2162,7 @@ fn emit_serve_lane(
         locals: LocalStorage::Root(storage, 0),
         array_context,
         actor_heap: None,
+        counters: Counters::Refused,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -2483,6 +2485,7 @@ fn live_before(
                 live = joined;
             }
             Instruction::Loop(body, _) => live = loop_live(body, &live),
+            Instruction::Cover(_) => {}
             Instruction::Break | Instruction::Continue => live = break_exit.clone(),
             // These general loop/catch forms are not yet suspendable actor
             // control regions. Keep their analysis conservative.
@@ -3448,6 +3451,7 @@ fn emit_actor<'a>(
         },
         array_context,
         actor_heap: Some([heap, domain, epoch]),
+        counters: Counters::Refused,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -3583,6 +3587,7 @@ fn emit_actor<'a>(
             locals: LocalStorage::Ssa(locals),
             array_context: None,
             actor_heap: Some(heap),
+            counters: Counters::Refused,
             depth,
             breaks: Vec::new(),
             continues: Vec::new(),
@@ -3873,7 +3878,10 @@ fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
                 http_statement_ops(body, ops);
                 http_statement_ops(catch, ops);
             }
-            Instruction::Return(None) | Instruction::Break | Instruction::Continue => {}
+            Instruction::Return(None)
+            | Instruction::Break
+            | Instruction::Continue
+            | Instruction::Cover(_) => {}
         }
     }
 }
@@ -4014,6 +4022,7 @@ fn emit_task(
         locals: LocalStorage::Root(storage, 0),
         array_context,
         actor_heap: None,
+        counters: Counters::Refused,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -4253,6 +4262,7 @@ pub(super) fn emit_pipe_receive(
         locals: LocalStorage::Root(storage, 0),
         array_context: Some(arrays),
         actor_heap: None,
+        counters: Counters::Refused,
         depth,
         breaks: vec![],
         continues: vec![],

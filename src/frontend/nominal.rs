@@ -15,6 +15,9 @@ mod purity;
 pub(crate) use http::HttpOp;
 #[path = "nominal_cli.rs"]
 mod cli;
+#[path = "nominal_coverage.rs"]
+mod coverage;
+pub(crate) use coverage::parse_covered;
 #[path = "nominal_nio.rs"]
 mod nio;
 pub(crate) use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
@@ -51,6 +54,10 @@ fn error(detail: impl std::fmt::Display) -> String {
 }
 
 fn lex(source: &str) -> Result<Vec<String>, String> {
+    lex_at(source).map(|(tokens, _)| tokens)
+}
+/// The tokens and the byte each one starts at.
+fn lex_at(source: &str) -> Result<(Vec<String>, Vec<usize>), String> {
     use crate::frontend::{line_break_width, quoted_source, skip_block_comment};
     if source.len() > MAX_SOURCE {
         return Err(error("source limit"));
@@ -58,6 +65,7 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
     crate::frontend::reject_source_unicode_controls(source)?;
     let bytes = source.as_bytes();
     let mut tokens = Vec::new();
+    let mut starts = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
         let newline = line_break_width(bytes, at);
@@ -138,9 +146,11 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
             return Err(error(format!("unexpected lexical token at byte {at}")));
         }
         tokens.push(source[begin..at].to_owned());
+        starts.push(begin);
     }
     tokens.push("<eof>".into());
-    Ok(tokens)
+    starts.push(source.len());
+    Ok((tokens, starts))
 }
 
 #[derive(Clone, Debug)]
@@ -267,6 +277,8 @@ enum Expr {
     /// Postfix `?`.
     Early(Box<Expr>),
     Match(Option<TypeSyntax>, Box<Expr>, Vec<(enums::Pattern, Expr)>),
+    /// The value of a match arm, after its coverage counter.
+    Cover(u32, Box<Expr>),
 }
 /// Hosted migration profile: selection is resolved authority, not a value
 /// that the guest can fabricate or send through a DATA channel.
@@ -305,7 +317,8 @@ enum Stmt {
     TupleLet(Vec<String>, Expr, BindingFlavor),
     Set(Expr, Expr),
     InitField(String, Expr),
-    For(Box<Stmt>, Expr, Box<Stmt>, Vec<Stmt>),
+    // The step is one statement, after its counter in a coverage build.
+    For(Box<Stmt>, Expr, Vec<Stmt>, Vec<Stmt>),
     ForEach(String, Expr, Vec<Stmt>),
     Loop(Vec<Stmt>),
     Break,
@@ -321,6 +334,8 @@ enum Stmt {
     Return(Option<Expr>),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     Eval(Expr),
+    /// Counts one coverage site. Only a coverage build has these.
+    Cover(u32),
 }
 
 /// Whether every path through a guard failure block leaves the guard. A jump that
@@ -391,6 +406,9 @@ struct Parser {
     named_signature: bool,
     elided_borrow_result: bool,
     in_constructor: bool,
+    /// Token of the last expression's outermost operator, or its first token.
+    root: usize,
+    cover: Option<coverage::Plan>,
 }
 impl Parser {
     fn new(source: &str, imports: &[LinkedUnit]) -> Result<Self, String> {
@@ -403,6 +421,8 @@ impl Parser {
             named_signature: false,
             elided_borrow_result: false,
             in_constructor: false,
+            root: 0,
+            cover: None,
         })
     }
     fn peek(&self) -> &str {
@@ -690,6 +710,7 @@ impl Parser {
         if depth > MAX_DEPTH {
             return Err(error("expression nesting limit"));
         }
+        let mut root = self.at;
         let mut value = if self.peek() == "self"
             && self
                 .tokens
@@ -780,6 +801,7 @@ impl Parser {
             } else {
                 self.expr(0, depth + 1)?
             };
+            self.cover_refuse("a lambda");
             Expr::Lambda(name, asynchronous, Box::new(body))
         } else if self.eat("#") {
             Expr::Symbol(self.name()?)
@@ -1034,6 +1056,7 @@ impl Parser {
                 return Err(error("expression chain limit"));
             }
             if self.eat(".") {
+                root = self.at - 1;
                 let member = if self.eat("end") {
                     "end".into()
                 } else {
@@ -1096,6 +1119,7 @@ impl Parser {
                 continue;
             }
             if precedence == 0 && self.eat("?") {
+                root = self.at - 1;
                 let yes = self.expr(0, depth + 1)?;
                 self.need(":")?;
                 let no = self.expr(0, depth + 1)?;
@@ -1109,10 +1133,12 @@ impl Parser {
                 break;
             }
             let op = self.peek().to_owned();
+            root = self.at;
             self.at += 1;
             let rhs = self.expr(level + 1, depth + 1)?;
             value = Expr::Binary(op, Box::new(value), Box::new(rhs));
         }
+        self.root = root;
         Ok(value)
     }
     /// `do`, or `; do`. A semicolon can only be followed by `do`.
@@ -1135,32 +1161,42 @@ impl Parser {
         self.need(end)?;
         Ok(body)
     }
-    fn branch(&mut self, depth: usize) -> Result<Stmt, String> {
+    /// `head` is the token of the `if` that this branch belongs to.
+    fn branch(&mut self, depth: usize, head: usize) -> Result<Stmt, String> {
+        let start = self.at;
         let condition = self.expr(0, 0)?;
+        let arm = self.cover_condition(start);
+        let guard = self.cover_guard();
         if self.block_do()? {
-            let yes = self.statements(&["elif", "else", "fi"], depth + 1)?;
+            let mut yes = self.statements(&["elif", "else", "fi"], depth + 1)?;
+            self.cover_arm(guard, arm, &mut yes);
             let no = if self.eat("elif") {
-                vec![self.branch(depth + 1)?]
+                vec![self.branch(depth + 1, head)?]
             } else if self.eat("else") {
-                let no = self.statements(&["fi"], depth + 1)?;
+                let guard = self.cover_guard();
+                let mut no = self.statements(&["fi"], depth + 1)?;
+                self.cover_arm(guard, head, &mut no);
                 self.need("fi")?;
                 no
             } else {
                 self.need("fi")?;
-                Vec::new()
+                self.cover_missing_else(head)
             };
             Ok(Stmt::If(condition, yes, no))
         } else {
             self.need("{")?;
-            let yes = self.statements(&["}"], depth + 1)?;
+            let mut yes = self.statements(&["}"], depth + 1)?;
+            self.cover_arm(guard, arm, &mut yes);
             self.need("}")?;
             let no = if self.eat("else") {
                 self.need("{")?;
-                let no = self.statements(&["}"], depth + 1)?;
+                let guard = self.cover_guard();
+                let mut no = self.statements(&["}"], depth + 1)?;
+                self.cover_arm(guard, head, &mut no);
                 self.need("}")?;
                 no
             } else {
-                Vec::new()
+                self.cover_missing_else(head)
             };
             Ok(Stmt::If(condition, yes, no))
         }
@@ -1168,6 +1204,7 @@ impl Parser {
     /// `guard test, test { ... }` or `guard test, test else ... end`: an `if` on the
     /// failed tests whose block leaves on every path (atto-spec 29).
     fn guard_statement(&mut self, depth: usize) -> Result<Stmt, String> {
+        let head = self.at - 1;
         let mut test = self.expr(0, 0)?;
         while self.eat(",") {
             test = Expr::Binary("&&".into(), Box::new(test), Box::new(self.expr(0, 0)?));
@@ -1178,7 +1215,9 @@ impl Parser {
             self.need("{")?;
             "}"
         };
-        let failure = self.statements(&[end], depth + 1)?;
+        let guard = self.cover_guard();
+        let mut failure = self.statements(&[end], depth + 1)?;
+        self.cover_arm(guard, head, &mut failure);
         self.need(end)?;
         if !leaves_guard(&failure) || failure.iter().any(fails) {
             return Err(error(
@@ -1188,7 +1227,7 @@ impl Parser {
         Ok(Stmt::If(
             Expr::Prefix("!".into(), Box::new(test)),
             failure,
-            Vec::new(),
+            self.cover_missing_else(head),
         ))
     }
     fn binding_decl(&mut self) -> Result<Stmt, String> {
@@ -1249,7 +1288,8 @@ impl Parser {
         };
         Ok(Stmt::Set(target, value))
     }
-    fn for_statement(&mut self, depth: usize) -> Result<Stmt, String> {
+    /// `before` gets the counter of the init clause, which runs once.
+    fn for_statement(&mut self, depth: usize, before: &mut Vec<Stmt>) -> Result<Stmt, String> {
         self.need("(")?;
         if self.peek() == "const"
             && self
@@ -1264,24 +1304,41 @@ impl Parser {
             self.need(")")?;
             return Ok(Stmt::ForEach(name, array, self.loop_body(depth)?));
         }
+        before.extend(self.cover_statement(self.at));
         let init = self.binding_decl()?;
         self.need(";")?;
         let condition = self.expr(0, 0)?;
+        self.cover_guard();
         self.need(";")?;
+        let step_at = self.at;
         let step = self.set_statement()?;
         self.need(")")?;
         let body = self.loop_body(depth)?;
-        Ok(Stmt::For(Box::new(init), condition, Box::new(step), body))
+        // The step is numbered after the body it precedes.
+        let step = self
+            .cover_statement(step_at)
+            .into_iter()
+            .chain([step])
+            .collect();
+        Ok(Stmt::For(Box::new(init), condition, step, body))
     }
     fn statements(&mut self, terminators: &[&str], depth: usize) -> Result<Vec<Stmt>, String> {
         if depth > MAX_DEPTH {
             return Err(error("statement nesting limit"));
         }
         let mut body = Vec::new();
+        // A counter can precede each statement, and a `for` has two.
+        let limit = if self.cover.is_some() {
+            3 * MAX_LOCALS
+        } else {
+            MAX_LOCALS
+        };
         while !terminators.contains(&self.peek()) {
-            if body.len() == MAX_LOCALS {
+            if body.len() >= limit {
                 return Err(error("statement limit"));
             }
+            let head = self.at;
+            body.extend(self.cover_statement(head));
             let statement = if matches!(self.peek(), "val" | "const" | "let") {
                 let stmt = self.binding_decl()?;
                 self.need(";")?;
@@ -1325,9 +1382,10 @@ impl Parser {
                 self.need(";")?;
                 stmt
             } else if self.eat("for") {
-                self.for_statement(depth)?
+                self.for_statement(depth, &mut body)?
             } else if self.eat("while") {
                 let condition = self.expr(0, 0)?;
+                self.cover_guard();
                 if !self.block_do()? {
                     self.need("do")?;
                 }
@@ -1394,6 +1452,7 @@ impl Parser {
                 self.need(";")?;
                 Stmt::Panic(failure)
             } else if self.eat("return") || self.eat("^") {
+                self.cover_return();
                 let void = self.eat("void");
                 let value = if void || self.peek() == ";" {
                     None
@@ -1409,11 +1468,12 @@ impl Parser {
                 }
                 Stmt::Return(value)
             } else if self.eat("if") {
-                self.branch(depth)?
+                self.branch(depth, head)?
             } else if self.eat("guard") {
                 self.guard_statement(depth)?
             } else {
                 let expr = self.expr(0, 0)?;
+                self.cover_expression(head);
                 self.need(";")?;
                 Stmt::Eval(expr)
             };
@@ -1470,11 +1530,13 @@ impl Parser {
             self.need(">")?;
         }
         let target = self.expr(0, 0)?;
+        self.cover_guard();
         self.need("over")?;
         // Channel receipts and typed mail both have an `on` introducer.
         // Only the type pattern narrows a borrowed message payload.
         if self.peek() == "on" && !self.tokens.get(self.at + 1).is_some_and(|v| v == "is") {
             let start = self.at;
+            let mark = self.cover_mark();
             return match self.outcome_arms(depth) {
                 Ok(arms) => Ok(Stmt::TryWriteMatch(target, arms)),
                 // An enum may reuse an outcome name for one of its variants.
@@ -1484,6 +1546,7 @@ impl Parser {
                         Some("Accepted" | "Full" | "Closed" | "Ok" | "Err")
                     );
                     self.at = start;
+                    self.cover_rewind(mark);
                     match self.enum_arms(depth) {
                         Ok(arms) => Ok(Stmt::EnumMatch(target, arms)),
                         Err(_) if outcome => Err(failure),
@@ -1519,6 +1582,7 @@ impl Parser {
         method: bool,
         routine: bool,
     ) -> Result<RawFunction, String> {
+        let name_at = self.at - 1;
         let mut lifetimes = Vec::new();
         let mut type_parameter = None;
         if self.eat("<") {
@@ -1559,6 +1623,7 @@ impl Parser {
         }
         self.named_signature = !lifetimes.is_empty();
         let (params, receiver_mut) = self.parameters(method)?;
+        let entry = self.cover_entry(&name, params.len(), name_at);
         if !self.eat(":") {
             self.need("->")?;
         }
@@ -1566,16 +1631,20 @@ impl Parser {
         let result = self.ty(0)?;
         self.named_signature = false;
         self.elided_borrow_result = false;
-        let body = if self.eat("{") {
+        let mut body = if self.eat("{") {
             let body = self.statements(&["}"], 0)?;
             self.need("}")?;
             body
         } else {
             self.need("->")?;
+            let site = self.cover_statement(self.at);
             let value = self.expr(0, 0)?;
             self.need(";")?;
-            vec![Stmt::Return(Some(value))]
+            site.into_iter()
+                .chain([Stmt::Return(Some(value))])
+                .collect()
         };
+        body.splice(0..0, entry);
         Ok(RawFunction {
             name,
             type_parameter,
@@ -1592,6 +1661,9 @@ impl Parser {
     }
     fn class(&mut self, public: bool) -> Result<RawClass, String> {
         let name = self.name()?;
+        if let Some(plan) = &mut self.cover {
+            plan.class = Some(name.clone());
+        }
         let mut implements = Vec::new();
         if self.eat("implements") {
             loop {
@@ -1645,10 +1717,13 @@ impl Parser {
                         "multiple explicit constructors require overload lowering",
                     ));
                 }
+                let head = self.at - 1;
                 let (params, _) = self.parameters(false)?;
+                let entry = self.cover_entry("constructor", params.len(), head);
                 self.need("{")?;
                 self.in_constructor = true;
-                let body = self.statements(&["}"], 0)?;
+                let mut body = self.statements(&["}"], 0)?;
+                body.splice(0..0, entry);
                 self.in_constructor = false;
                 self.need("}")?;
                 constructor = Some(RawConstructor {
@@ -1673,6 +1748,9 @@ impl Parser {
                     return Err(error("method limit"));
                 }
             }
+        }
+        if let Some(plan) = &mut self.cover {
+            plan.class = None;
         }
         Ok(RawClass {
             name,
@@ -2508,6 +2586,8 @@ pub(crate) enum Instruction {
     Return(Option<Value>),
     If(Value, Vec<Instruction>, Vec<Instruction>),
     Eval(Value),
+    /// Counts one coverage site.
+    Cover(u32),
 }
 pub(crate) fn loop_can_exit(body: &[Instruction]) -> bool {
     body.iter().any(|instruction| match instruction {
@@ -5342,6 +5422,7 @@ impl Checker<'_> {
         let result = match expr {
             Expr::Match(..) => return self.expression_expected(scope, expr, None),
             Expr::Type(_) => return Err(error("a generic type is not a value")),
+            Expr::Cover(..) => return Err(error("a counter is not a value")),
             Expr::Early(operand) => {
                 if self.can_suspend() {
                     return Err(error("bind the result of this postfix ? to a local first"));
@@ -7252,7 +7333,7 @@ impl Checker<'_> {
             Stmt::Set(target, expression) => {
                 Self::expression_may_use(target, name) || Self::expression_may_use(expression, name)
             }
-            Stmt::Return(None) => false,
+            Stmt::Return(None) | Stmt::Cover(_) => false,
             _ => true,
         }
     }
@@ -7308,6 +7389,7 @@ impl Checker<'_> {
             let early = self.early_statement(scope, statement, &mut result)?;
             let statement = early.as_ref().unwrap_or(statement);
             match statement {
+                Stmt::Cover(site) => result.push(Instruction::Cover(*site)),
                 Stmt::TupleLet(names, value, flavor) => {
                     result.extend(self.nio_destructure(scope, names, value, *flavor)?)
                 }
@@ -7556,8 +7638,7 @@ impl Checker<'_> {
                             "tail snapshot iteration cannot retain transient text in outer local",
                         ));
                     }
-                    let (step, _) =
-                        self.statements(&mut loop_scope, std::slice::from_ref(step.as_ref()))?;
+                    let (step, _) = self.statements(&mut loop_scope, step)?;
                     self.loan_control_depth -= 1;
                     // A backedge must preserve live outer owners. A break
                     // may consume one, so its state is joined at loop exit.
@@ -8032,6 +8113,11 @@ impl Checker<'_> {
         }
         let mut object = None;
         for (at, stmt) in self.signature.body.iter().enumerate() {
+            // A counter must not decide when the object is allocated.
+            if let Stmt::Cover(site) = stmt {
+                body.push(Instruction::Cover(*site));
+                continue;
+            }
             self.temporary_loans.clear();
             self.temporary_field_loans.clear();
             self.temporary_exclusive.clear();
@@ -8188,10 +8274,19 @@ fn checked(
     source: &str,
     imports: &[LinkedUnit],
     require_entry: bool,
+    report: Option<&mut BorrowReport<'_>>,
+) -> Result<Option<Program>, String> {
+    let root = Parser::new(source, imports)?.unit(false, !require_entry)?;
+    checked_root(root, imports, require_entry, report)
+}
+
+fn checked_root(
+    mut root: RawUnit,
+    imports: &[LinkedUnit],
+    require_entry: bool,
     mut report: Option<&mut BorrowReport<'_>>,
 ) -> Result<Option<Program>, String> {
     let mut graph = ModuleGraph::default();
-    let mut root = Parser::new(source, imports)?.unit(false, !require_entry)?;
     let library_module = root.module.is_some();
     if !require_entry
         && !library_module
@@ -9425,7 +9520,10 @@ mod library_checks {
         let canonical = "use namespace nats.core; pub fnc main(): int { return 0; }";
         let alternate = "namespace nats.core; pub fnc main(): int { return 0; }";
         for source in [canonical, alternate] {
-            let unit = Parser::new(source, &[]).unwrap().unit(false, false).unwrap();
+            let unit = Parser::new(source, &[])
+                .unwrap()
+                .unit(false, false)
+                .unwrap();
             assert_eq!(unit.namespace.as_deref(), Some("nats.core"));
             assert!(check(source, &[]).is_ok());
         }
