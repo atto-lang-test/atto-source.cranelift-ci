@@ -533,6 +533,7 @@ impl<'a, 'b: 'a> Control<'a, 'b> for Lower<'a, 'b> {
     fn complete(&mut self, value: Option<Value>) -> Result<(), String> {
         let value = value.unwrap_or_else(|| constant(self.builder, 0));
         let success = self.builder.ins().iconst(I32, 0);
+        self.counters.call(self.builder, CallEvent::Normal);
         self.builder.ins().return_(&[value, success]);
         Ok(())
     }
