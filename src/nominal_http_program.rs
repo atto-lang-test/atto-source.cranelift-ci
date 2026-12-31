@@ -1045,16 +1045,18 @@ impl RootLower<'_, '_, '_> {
             }
         }
     }
-    /// The helper's last step ends when it returns or throws.
+    /// The helper's last step ends when it returns, throws or raises.
     fn await_helper(&mut self, index: usize, args: &[Guest]) -> Result<Value, String> {
         if self.lower.imports.mail.is_none() {
             return self.inline_suspend(index, args);
         }
-        let outer = self.lower.exception;
-        let thrown = self.lower.builder.create_block();
-        self.lower.exception = thrown;
+        let thrown = self.lower.error_block();
+        let raised = self.lower.error_block();
+        let outer_exception = self.lower.exception.replace(thrown);
+        let outer_raised = self.lower.raised.replace(raised);
         let value = self.inline_suspend(index, args)?;
-        self.lower.exception = outer;
+        self.lower.exception = outer_exception;
+        self.lower.raised = outer_raised;
         let ready = constant(self.lower.builder, AWAIT_READY);
         self.lower.await_commit(ready);
         let done = self.lower.builder.create_block();
@@ -1063,11 +1065,15 @@ impl RootLower<'_, '_, '_> {
             .builder
             .ins()
             .jump(done, &[BlockArg::Value(value)]);
-        self.lower.builder.switch_to_block(thrown);
-        self.lower.builder.seal_block(thrown);
-        let failed = constant(self.lower.builder, AWAIT_THROW);
-        self.lower.await_commit(failed);
-        self.lower.builder.ins().jump(outer, &[]);
+        for (left, outer) in [(thrown, outer_exception), (raised, outer_raised)] {
+            self.lower.builder.switch_to_block(left);
+            self.lower.builder.seal_block(left);
+            let error = self.lower.builder.block_params(left)[0];
+            let failed = constant(self.lower.builder, AWAIT_THROW);
+            self.lower.await_commit(failed);
+            let (target, args) = self.lower.edge(outer, error);
+            self.lower.builder.ins().jump(target, &args);
+        }
         self.lower.builder.switch_to_block(done);
         self.lower.builder.seal_block(done);
         Ok(self.lower.builder.block_params(done)[0])
