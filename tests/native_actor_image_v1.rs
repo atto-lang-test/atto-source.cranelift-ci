@@ -1,0 +1,338 @@
+//! The shared native actor image: exported words, both entry points, and every
+//! way a host can refuse a step. `scripts/test-native-actor-image-llvm-host.sh`
+//! runs the same images inside the real LLVM runtime.
+
+#![cfg(unix)]
+
+use orescranelift::actor_scalar_profile_v1::{
+    IMAGE_MAGIC, IMAGE_VERSION, emit_native_image, fnv1a64,
+};
+use std::{
+    ffi::{CString, c_void},
+    os::unix::ffi::OsStrExt,
+    path::Path,
+    process::Command,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+const COUNTER: &str = include_str!("fixtures/native-actor-image/counter-v1.atto");
+
+/// Three fields: assigned by on_start, immutable, and a plain literal.
+const LEDGER: &str = "
+define actor Ledger as
+  let int total = 1;
+  val int step;
+  let int seen = -7;
+  on_start(): void {
+    self.handle_state(critical-write |s| -> { s.step = 10; s.total = s.step * 3; });
+    return;
+  }
+  receive(ActorMail<int> mail): void {
+    self.handle_state(critical-write |s| -> {
+      s.total = s.total + mail.value * s.step;
+      s.seen = s.total + 1;
+    });
+    self.send(self.handle_state(critical-read |s| -> s.total * 2 + s.seen));
+    return;
+  }
+end
+";
+
+fn receive_only(body: &str) -> String {
+    format!(
+        "define actor T as let int a = 1; let int b = 2;
+         receive(ActorMail<int> mail): void {{ {body} return; }} end"
+    )
+}
+
+/// An image linked with the stand-in runtime, for one actor type.
+struct Image {
+    handle: *mut c_void,
+    actor: &'static str,
+}
+
+impl Drop for Image {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from a successful dlopen and is closed once.
+        unsafe { libc::dlclose(self.handle) };
+    }
+}
+
+impl Image {
+    fn load(source: &str, actor: &'static str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("atto-native-image-{}-{id}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (object, module) = (dir.join("actor.o"), dir.join("actor.module"));
+        std::fs::write(&object, emit_native_image(source).unwrap()).unwrap();
+        let host =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/native-actor-image/host.c");
+        let linked = Command::new("cc")
+            .args(["-std=c11", "-Wall", "-Werror", "-shared", "-fPIC", "-o"])
+            .args([&module, &host, &object])
+            .status()
+            .unwrap();
+        assert!(linked.success());
+        let path = CString::new(module.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the module holds only code this test just compiled.
+        let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        assert!(!handle.is_null(), "dlopen failed");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let image = Image { handle, actor };
+        image.host("host_reset");
+        image
+    }
+
+    fn symbol(&self, name: &str) -> *mut c_void {
+        let symbol = CString::new(name).unwrap();
+        // SAFETY: the handle stays open while `self` is alive.
+        let address = unsafe { libc::dlsym(self.handle, symbol.as_ptr()) };
+        assert!(!address.is_null(), "missing {name}");
+        address
+    }
+
+    fn words(&self, table: &str, count: usize) -> Vec<u64> {
+        let at = self.symbol(&format!("atto_actor_{}_{table}_v1", self.actor)) as *const u64;
+        assert!(at.is_aligned());
+        // SAFETY: the callers know how many words each table has.
+        unsafe { std::slice::from_raw_parts(at, count) }.to_vec()
+    }
+
+    fn host(&self, name: &str) -> i32 {
+        // SAFETY: a host.c control without parameters that returns int.
+        unsafe { std::mem::transmute::<*mut c_void, extern "C" fn() -> i32>(self.symbol(name))() }
+    }
+
+    fn begin(&self, refuse: i32) {
+        // SAFETY: matches host_begin in host.c.
+        unsafe {
+            std::mem::transmute::<*mut c_void, extern "C" fn(i32)>(self.symbol("host_begin"))(
+                refuse,
+            )
+        }
+    }
+
+    fn heap(&self) -> *mut c_void {
+        // SAFETY: matches host_heap in host.c.
+        unsafe {
+            std::mem::transmute::<*mut c_void, extern "C" fn() -> *mut c_void>(
+                self.symbol("host_heap"),
+            )()
+        }
+    }
+
+    fn init(&self) {
+        type Init = extern "C" fn(*mut c_void, u64, u64);
+        let entry = self.symbol(&format!("oreslang_actor_{}_init", self.actor));
+        // SAFETY: the image format fixes this signature.
+        unsafe { std::mem::transmute::<*mut c_void, Init>(entry)(self.heap(), 11, 22) }
+    }
+
+    fn message(&self, value: i64) -> i64 {
+        type Message = extern "C" fn(*mut c_void, u64, u64, i64) -> i64;
+        let entry = self.symbol(&format!("oreslang_actor_{}_on_message", self.actor));
+        // SAFETY: the image format fixes this signature.
+        unsafe { std::mem::transmute::<*mut c_void, Message>(entry)(self.heap(), 11, 22, value) }
+    }
+
+    fn state(&self, fields: i32) -> Vec<i64> {
+        // SAFETY: matches host_value in host.c.
+        let value: extern "C" fn(i32) -> i64 =
+            unsafe { std::mem::transmute(self.symbol("host_value")) };
+        (0..fields).map(|at| value(at)).collect()
+    }
+}
+
+#[test]
+fn the_exported_words_describe_the_actor() {
+    let image = Image::load(LEDGER, "Ledger");
+    assert_eq!(
+        image.words("abi", 8),
+        [
+            IMAGE_MAGIC,
+            IMAGE_VERSION,
+            3,
+            fnv1a64("atto.actor.state.v1|Ledger|0:total:int:mut|1:step:int:let|2:seen:int:mut|"),
+            fnv1a64("atto.actor.protocol.v1|Ledger|on_message(int)->void"),
+            0,
+            fnv1a64(
+                "atto.actor.control.v1|parent=runtime-root|child=Ledger|emits=ready,stopped,panic|accepts=init,stop|restart=new-incarnation"
+            ),
+            3,
+        ]
+    );
+    // Only `seen` has a constant an upgraded actor may take: an upgrade does
+    // not run on_start, which assigns the other two.
+    let (total, step, seen) = (fnv1a64("total"), fnv1a64("step"), fnv1a64("seen"));
+    assert_eq!(
+        image.words("fields", 16),
+        [
+            3,
+            total,
+            0,
+            1,
+            0,
+            0, //
+            step,
+            0,
+            0,
+            0,
+            0, //
+            seen,
+            0,
+            1,
+            1,
+            (-7_i64).cast_unsigned(),
+        ]
+    );
+}
+
+#[test]
+fn an_incarnation_starts_once_and_runs_messages_in_order() {
+    let image = Image::load(LEDGER, "Ledger");
+    image.init();
+    assert_eq!(image.state(3), [30, 10, -7]);
+    assert_eq!(image.host("host_panics"), 0);
+    // SAFETY: matches host_writable in host.c.
+    let writable: extern "C" fn(i32) -> i32 =
+        unsafe { std::mem::transmute(image.symbol("host_writable")) };
+    assert_eq!([0, 1, 2].map(|at| writable(at)), [1, 0, 1]);
+
+    image.begin(0);
+    assert_eq!(image.message(2), 50 * 2 + 51, "assignments apply in order");
+    assert_eq!(image.state(3), [50, 10, 51]);
+    assert_eq!(image.host("host_writes"), 2, "the val field is not written");
+    assert_eq!(image.host("host_frame_live"), 0);
+}
+
+#[test]
+fn a_turn_that_overflows_panics_and_writes_nothing() {
+    // The first assignment is fine; the second and the send overflow.
+    for body in [
+        "self.handle_state(critical-write |s| -> { s.a = s.a + 1; s.b = mail.value + 1; });",
+        "self.handle_state(critical-write |s| -> { s.a = s.a + 1; }); self.send(mail.value + 1);",
+    ] {
+        let image = Image::load(&receive_only(body), "T");
+        image.init();
+        image.begin(0);
+        assert_eq!(image.message(i64::MAX), 0);
+        assert_eq!(image.host("host_panics"), 1);
+        assert_eq!(image.host("host_writes"), 0);
+        assert_eq!(image.state(2), [1, 2]);
+    }
+}
+
+#[test]
+fn a_panic_in_on_start_initializes_no_field() {
+    let image = Image::load(
+        "define actor T as let int a = 9223372036854775807; let int b = 0;
+         on_start(): void { self.handle_state(critical-write |s| -> { s.b = s.a + 1; }); return; }
+         receive(ActorMail<int> mail): void { return; } end",
+        "T",
+    );
+    image.init();
+    assert_eq!(image.host("host_panics"), 1);
+    assert_eq!(image.host("host_calls"), 0, "no field call was made");
+}
+
+#[test]
+fn every_refused_host_call_ends_the_turn() {
+    let image = Image::load(COUNTER, "Counter");
+    image.init();
+    image.begin(0);
+    assert_eq!(image.message(5), 5);
+    let steps = image.host("host_calls");
+    assert_eq!(steps, 6, "push, store, load, read, write, pop");
+    for refused in 1..=steps {
+        let before = image.state(1);
+        image.begin(refused);
+        assert_eq!(image.message(5), 0, "step {refused}");
+        assert_eq!(image.host("host_calls"), refused, "nothing runs after it");
+        // The host records a refused frame call itself. A refused field call is
+        // reported by the image, exactly once.
+        let field = (4..=5).contains(&refused);
+        assert_eq!(
+            image.host("host_panics"),
+            i32::from(field),
+            "step {refused}"
+        );
+        let written = i32::from(refused == steps);
+        assert_eq!(image.host("host_writes"), written, "step {refused}");
+        assert_eq!(image.state(1)[0] - before[0], i64::from(written) * 5);
+    }
+}
+
+#[test]
+fn a_refused_field_initialization_is_a_panic() {
+    let image = Image::load(LEDGER, "Ledger");
+    for refused in 1..=3 {
+        image.host("host_reset");
+        image.begin(refused);
+        image.init();
+        assert_eq!(image.host("host_calls"), refused);
+        assert_eq!(image.host("host_panics"), 1);
+    }
+}
+
+#[test]
+fn what_the_format_cannot_express_is_refused() {
+    let receive = "receive(ActorMail<int> mail): void { return; }";
+    for (source, why) in [
+        (
+            format!("define actor T as let int a; {receive} end"),
+            "field a is never initialized",
+        ),
+        (
+            format!(
+                "define actor T as let int a; let int b;
+                 on_start(): void {{ self.handle_state(critical-write |s| -> {{ s.b = s.a; s.a = 1; }}); return; }}
+                 {receive} end"
+            ),
+            "on_start reads field a before it has a value",
+        ),
+        (
+            format!(
+                "define actor T as let int a = 0; {receive}
+                 upgrade from (int old_a) as |old, s| -> {{ s.a = old.old_a; }} end"
+            ),
+            "cannot carry upgrade/downgrade blocks",
+        ),
+        (format!("define actor T as {receive} end"), "1..=3 int fields"),
+    ] {
+        let refusal = emit_native_image(&source).unwrap_err();
+        assert!(refusal.contains(why), "{refusal}");
+    }
+}
+
+#[test]
+fn an_image_is_deterministic() {
+    assert_eq!(emit_native_image(LEDGER), emit_native_image(LEDGER));
+}
+
+#[test]
+fn the_command_writes_a_new_object_or_nothing() {
+    let dir = std::env::temp_dir().join(format!("atto-native-image-cli-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let run = |source: &Path, output: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_orescranelift"))
+            .arg("emit-native-actor-image-v1")
+            .args([source, output])
+            .output()
+            .unwrap()
+    };
+    let (good, bad) = (dir.join("good.atto"), dir.join("bad.atto"));
+    std::fs::write(&good, COUNTER).unwrap();
+    std::fs::write(&bad, COUNTER.replace("= 0", "")).unwrap();
+    let object = dir.join("counter.o");
+    assert!(!run(&bad, &object).status.success());
+    assert!(!object.exists());
+    assert!(run(&good, &object).status.success());
+    assert_eq!(
+        std::fs::read(&object).unwrap(),
+        emit_native_image(COUNTER).unwrap()
+    );
+    assert!(!run(&good, &object).status.success(), "never overwrites");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

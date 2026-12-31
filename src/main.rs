@@ -232,6 +232,25 @@ fn run() -> Result<(), String> {
         }
         return Ok(());
     }
+    if mode == "emit-native-actor-image-v1" {
+        let usage = "emit-native-actor-image-v1 <source.atto> <new-object-file>";
+        let source = std::path::PathBuf::from(argv.next().ok_or(usage)?);
+        let output = std::path::PathBuf::from(argv.next().ok_or(usage)?);
+        if argv.next().is_some() || source.extension().is_none_or(|ext| ext != "atto") {
+            return Err(usage.into());
+        }
+        let mut text = String::new();
+        open_source_file(&source)?
+            .take(65537)
+            .read_to_string(&mut text)
+            .map_err(|e| e.to_string())?;
+        let object = orescranelift::actor_scalar_profile_v1::emit_native_image(&text)?;
+        // Nothing is created unless the whole image compiled. Never overwrite.
+        std::fs::File::create_new(&output)
+            .and_then(|mut file| file.write_all(&object))
+            .map_err(|e| format!("{}: {e}", output.display()))?;
+        return Ok(());
+    }
     if mode == "emit-actor-bundle-v1" {
         let usage = "emit-actor-bundle-v1 <source.atto> <fresh-directory>";
         let source = std::path::PathBuf::from(argv.next().ok_or(usage)?);

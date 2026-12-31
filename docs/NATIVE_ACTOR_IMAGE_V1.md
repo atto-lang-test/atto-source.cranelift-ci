@@ -1,0 +1,65 @@
+# Native actor image v1
+
+Compiles one scalar actor to the native code image that
+[atto-source.llvm](https://github.com/atto-lang/atto-source.llvm/blob/main/docs/ATTO_ACTOR_HOT_DEPLOY_V1.md)
+emits and loads. A host built on the LLVM actor runtime can link the object as
+its running image, or load it as a module and hot-swap a live actor to it. It
+does not matter which of the two compilers built the other image.
+
+```sh
+orescranelift emit-native-actor-image-v1 counter.atto counter.o
+cc -shared counter.o -o counter.so   # macOS: add -undefined dynamic_lookup
+```
+
+The command creates a new file or nothing. It never overwrites.
+
+## What the object exports
+
+| Symbol | Meaning |
+| --- | --- |
+| `atto_actor_<T>_abi_v1` | 8 native-endian `u64`: magic `ATTOACT1`, version 1, field count, state schema ID, DATA protocol ID, flags, CONTROL contract ID, heap slot capacity |
+| `atto_actor_<T>_fields_v1` | field count, then five words per field: name ID, type (0 = int), mutable, has a constant, the constant |
+| `oreslang_actor_<T>_init(heap, domain, epoch)` | runs once per incarnation, before the first message |
+| `oreslang_actor_<T>_on_message(heap, domain, epoch, message)` | runs one message, and returns the value passed to `self.send`, or 0 |
+
+IDs are FNV-1a-64 of strings that every backend shares. They detect
+incompatibility. They do not authenticate an image.
+
+The object imports the runtime's field, frame and panic calls, so it only loads
+into a host that defines them. The host owns the actor's state.
+
+## Rules
+
+- A turn computes every value before it writes any. If its arithmetic
+  overflows or divides by zero, it writes nothing and reports a panic. The host
+  then retires that incarnation.
+- If the host refuses a call, the turn ends there and returns 0.
+- `on_start` runs before the fields are initialized, so a panic in it leaves
+  none of them set.
+
+## What is refused
+
+| Source | Reason |
+| --- | --- |
+| `upgrade from` / `downgrade to` blocks | the image has no place for them, and the host would derive a different migration |
+| a field with no literal that `on_start` does not assign | a supervisor restart runs this image's own `init` |
+| `on_start` reading a field before it has a value | same |
+| anything outside the scalar actor profile | see `src/actor_scalar_profile_v1.rs`: 1 to 3 int fields and `receive(ActorMail<int>)` |
+
+This is a separate format from `emit_image`, whose manifest and migration
+blocks only this repository's own host understands.
+
+## Tests
+
+`cargo test --test native_actor_image_v1` links images with a small stand-in
+host and refuses each host call in turn.
+
+`scripts/test-native-actor-image-llvm-host.sh` needs a built atto-source.llvm.
+It compares the exported words of both compilers, then runs LLVM's unmodified
+hot-deploy test host for all four pairings of running image and upgrade: canary,
+promote, supervisor restart, rollback and derived state migration, in one
+process, under ASan and UBSan. CI does not run this script yet, because it needs
+both compilers.
+
+Executed on macOS arm64 against atto-source.llvm `642a1dbe1`. Linux and x86-64
+have not been executed.
