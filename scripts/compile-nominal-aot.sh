@@ -7,9 +7,25 @@ set -eu
 [ "$#" -eq 3 ] || { echo "usage: $0 COMPILER SOURCE OUTPUT" >&2; exit 2; }
 runtime=${ATTO_NATIVE_RUNTIME:?set ATTO_NATIVE_RUNTIME to the native runtime directory}
 [ -f "$runtime/NativeRecordRegion.c" ] || { echo "no NativeRecordRegion.c in $runtime" >&2; exit 2; }
-work=$(mktemp -d)
+# The compiler does not follow links, and macOS puts temporary files behind one.
+work=$(cd "$(mktemp -d)" && pwd -P)
 trap 'rm -rf "$work"' EXIT
-"$1" emit-hosted-nominal-object-v1 "$2" > "$work/guest.o"
+source=$2
+# A file import needs a package. A program outside one becomes its own.
+in_package() {
+    directory=$(cd "$(dirname "$1")" && pwd -P)
+    while [ ! -e "$directory/.atto.pkg.toml" ] && [ ! -e "$directory/.ores.pkg.toml" ]; do
+        [ "$directory" != / ] || return 1
+        directory=$(dirname "$directory")
+    done
+}
+if grep -Eq '^import .*from ["'"'"']\./' "$source" && ! in_package "$source"; then
+    mkdir "$work/package"
+    cp "$(dirname "$source")"/*.atto "$work/package/"
+    printf '[package]\nname = "program"\nversion = "0.0.0"\n' > "$work/package/.atto.pkg.toml"
+    source=$work/package/$(basename "$source")
+fi
+"$1" emit-hosted-nominal-object-v1 "$source" > "$work/guest.o"
 cat > "$work/host.c" <<'C'
 #include <stdint.h>
 #include <stdio.h>

@@ -1,5 +1,6 @@
 //! Compiles a nominal program to a native object, links it with a small C host
 //! and runs it.
+#![allow(dead_code)] // each test file uses its own part of this module
 use std::{
     fs,
     process::Command,
@@ -120,9 +121,21 @@ fn scratch() -> std::path::PathBuf {
 }
 
 pub fn compile(source: &str) -> Result<Vec<u8>, String> {
+    compile_package(source, &[])
+}
+
+/// Compiles `source` as `guest.atto` in a package with these other files.
+pub fn compile_package(source: &str, others: &[(&str, &str)]) -> Result<Vec<u8>, String> {
     let directory = scratch();
     let path = directory.join("guest.atto");
     fs::write(&path, source).unwrap();
+    if !others.is_empty() {
+        let manifest = "[package]\nname = \"guest\"\nversion = \"0.0.0\"\n";
+        fs::write(directory.join(".atto.pkg.toml"), manifest).unwrap();
+    }
+    for (name, text) in others {
+        fs::write(directory.join(name), text).unwrap();
+    }
     let out = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
         .arg("emit-hosted-nominal-object-v1")
         .arg(&path)
@@ -138,7 +151,13 @@ pub fn compile(source: &str) -> Result<Vec<u8>, String> {
 
 /// `None` is a checked guest failure.
 pub fn run(source: &str) -> Option<i64> {
-    let object = compile(source).unwrap_or_else(|error| panic!("{source}\n{error}"));
+    run_package(source, &[])
+}
+
+/// `None` is a checked guest failure.
+pub fn run_package(source: &str, others: &[(&str, &str)]) -> Option<i64> {
+    let object =
+        compile_package(source, others).unwrap_or_else(|error| panic!("{source}\n{error}"));
     let directory = scratch();
     let file = |name: &str| directory.join(name);
     fs::write(file("host.c"), HOST).unwrap();

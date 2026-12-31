@@ -1907,6 +1907,11 @@ impl Parser {
             None
         };
         let module = if module {
+            if !self.at_module() {
+                return Err(error(
+                    "an imported module file must start with its module; import a file without one as a namespace",
+                ));
+            }
             self.need("define")?;
             let public = self.eat("pub");
             self.need("module")?;
@@ -2108,7 +2113,7 @@ impl ModuleGraph {
         self.units.len() - 1
     }
     fn imported(&mut self, unit: &LinkedUnit) -> Result<usize, String> {
-        if unit.kind != LinkedImportKind::Module {
+        if unit.kind == LinkedImportKind::Function {
             return Err(error("nominal module imports only"));
         }
         if unit.compiler_owned {
@@ -2140,7 +2145,8 @@ impl ModuleGraph {
             Self::validate_export(&self.units[index], unit)?;
             return Ok(index);
         }
-        let mut parsed = Parser::new(&unit.source)?.unit(true, false)?;
+        let module = unit.kind == LinkedImportKind::Module;
+        let mut parsed = Parser::new(&unit.source)?.unit(module, false)?;
         Self::validate_export(&parsed, unit)?;
         parsed.imports = self.imports(&unit.imports)?;
         let index = self.units.len();
@@ -2148,7 +2154,43 @@ impl ModuleGraph {
         self.paths.insert(path.clone(), index);
         Ok(index)
     }
+    /// A namespace import binds one file, so no other file of the program may
+    /// add to that file's namespace (atto-spec package-sources-and-authority-v1).
+    fn check_whole_namespaces(&self, root: usize) -> Result<(), String> {
+        for (index, unit) in self.units.iter().enumerate() {
+            if index == root || unit.module.is_some() {
+                continue;
+            }
+            if let Some(name) = &unit.namespace
+                && self
+                    .units
+                    .iter()
+                    .enumerate()
+                    .any(|(other, unit)| other != index && unit.namespace.as_ref() == Some(name))
+            {
+                return Err(error(format!(
+                    "E_NAMESPACE_PARTIAL: more than one file adds to namespace {name}"
+                )));
+            }
+        }
+        Ok(())
+    }
     fn validate_export(parsed: &RawUnit, unit: &LinkedUnit) -> Result<(), String> {
+        if unit.kind == LinkedImportKind::Namespace {
+            if parsed.module.is_some() || !parsed.file_modules.is_empty() {
+                return Err(error(
+                    "a file that declares modules cannot be imported as a namespace yet",
+                ));
+            }
+            // A file without a header has no name of its own.
+            return match &parsed.namespace {
+                Some(name) if *name != unit.exported_name => Err(error(format!(
+                    "E_NAMESPACE: the file declares namespace {name}, not {}",
+                    unit.exported_name
+                ))),
+                _ => Ok(()),
+            };
+        }
         if parsed.module.as_ref().is_none_or(|(name, public)| {
             name != &unit.exported_name || (!public && !unit.compiler_owned)
         }) {
@@ -8316,6 +8358,7 @@ fn checked(
         }
     }
     let root_id = graph.add_root(root);
+    graph.check_whole_namespaces(root_id)?;
     let declarations = Declarations::build(graph.units)?;
     let entry = if library_module {
         None
