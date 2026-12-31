@@ -14,6 +14,7 @@ PROGRAMS = Path(__file__).resolve().parent / "fixtures/mail-actors-v1"
 LONG = "abcdefghijklmnopqrstuvwxyz0123456789-é"
 # name: (exit code, lines in order, or a tuple in any order when actors may interleave)
 EXPECTED = {
+    "await-steps": (0, ("1: 99", "2: 99", "3: 99", "4: 99", "5: 99", "6: 100", "7: 100", "printing is not an await")),
     "commit-order": (0, ["400", "0"]),
     "restart-skips-init": (0, ["init", "1110", "1211"]),
     "target-list-errors": (1, ["0", "1", "0", "3"]),
