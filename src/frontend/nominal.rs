@@ -203,6 +203,8 @@ struct RawInterfaceMethod {
 #[derive(Clone)]
 struct RawConstructor {
     public: bool,
+    /// Written `private`: only the class itself may call it.
+    class_only: bool,
     params: Vec<Parameter>,
     body: Vec<Stmt>,
 }
@@ -1581,9 +1583,7 @@ impl Parser {
         let mut constructor = None;
         while !self.eat("end") {
             let member_public = self.eat("pub");
-            if !member_public {
-                self.eat("private");
-            }
+            let class_only = !member_public && self.eat("private");
             if matches!(self.peek(), "val" | "final" | "let") {
                 let mutable = self.eat("let");
                 let permits_mut = mutable || self.eat("val");
@@ -1627,6 +1627,7 @@ impl Parser {
                 self.need("}")?;
                 constructor = Some(RawConstructor {
                     public: member_public,
+                    class_only,
                     params,
                     body,
                 });
@@ -2759,6 +2760,7 @@ struct Declarations {
     called_copies: RefCell<BTreeSet<usize>>,
     static_names: HashMap<(usize, String, usize), usize>,
     constructors: HashMap<usize, usize>,
+    class_only_constructors: HashSet<usize>,
     array_types: RefCell<Vec<Ty>>,
     product_types: RefCell<Vec<(Ty, usize)>>,
     option_types: RefCell<Vec<Ty>>,
@@ -3703,6 +3705,7 @@ impl Declarations {
             called_copies: RefCell::new(BTreeSet::new()),
             static_names: HashMap::new(),
             constructors: HashMap::new(),
+            class_only_constructors: HashSet::new(),
             array_types: RefCell::new(Vec::new()),
             product_types: RefCell::new(Vec::new()),
             option_types: RefCell::new(Vec::new()),
@@ -3928,6 +3931,9 @@ impl Declarations {
                     )?;
                     result.functions[index].constructor = Some(id);
                     result.constructors.insert(id, index);
+                    if constructor.class_only {
+                        result.class_only_constructors.insert(id);
+                    }
                 }
                 // An interface call may reach every method.
                 let on_call = class.copy && class.implements.is_empty();
@@ -5734,7 +5740,10 @@ impl Checker<'_> {
                 };
                 if let Some(constructor) = self.declarations.constructors.get(&class).copied() {
                     let signature = &self.declarations.functions[constructor];
-                    if !signature.public && self.signature.owner != Some(class) {
+                    // Like a function, a constructor without `pub` belongs to its module.
+                    let own_module = signature.unit == self.signature.unit
+                        && !self.declarations.class_only_constructors.contains(&class);
+                    if !signature.public && !own_module && self.signature.owner != Some(class) {
                         return Err(error("private explicit constructor"));
                     }
                     if arguments.len() != signature.params.len() {
