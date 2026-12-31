@@ -157,7 +157,9 @@ pub fn compile_package(source: &str, others: &[(&str, &str)]) -> Result<Vec<u8>,
         fs::write(directory.join(".atto.pkg.toml"), manifest).unwrap();
     }
     for (name, text) in others {
-        fs::write(directory.join(name), text).unwrap();
+        let file = directory.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
     }
     let out = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
         .arg("emit-hosted-nominal-object-v1")

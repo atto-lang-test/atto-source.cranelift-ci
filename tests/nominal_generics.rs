@@ -287,3 +287,29 @@ fn what_is_not_supported_is_rejected() {
         assert!(!error.contains("panicked"), "{source}\n{error}");
     }
 }
+
+/// `replace_copy` cannot copy a `Point`, and nothing calls it for one. Working
+/// out what `refill` writes must not count as a call.
+#[test]
+fn unwritten_receivers_of_generic_methods_are_inferred() {
+    let source = |main: &str| {
+        with_holder(&format!(
+            "define class Point as pub val int x; end
+             pub mtd (Holder<T>) refill(T next): void {{ self.replace_copy(next); return; }}
+             pub mtd (Holder<T>) drain(): Option<T> {{ return self.empty(); }}
+             fnc look(Holder<int> h): void {{ {main} return; }}
+             pub fnc main(): int {{
+               let mut Holder<int> number = new Holder<int>();
+               number.refill(7);
+               let Point first = new Point(4);
+               let mut Holder<Point> point = holding<Point>(take! first);
+               if point.drain().is_none() || point.is_full() do return 0; fi
+               return number.drain().unwrap_or(0);
+             }}"
+        ))
+    };
+    assert_eq!(run(&source("")), Some(7));
+    // Both writes reach the caller, so a read-only borrow cannot call them.
+    let error = compile(&source("h.refill(1);")).unwrap_err();
+    assert!(error.contains("E_BORROW"), "{error}");
+}
