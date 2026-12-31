@@ -30,6 +30,8 @@ mod generic_actor;
 mod generics;
 #[path = "nominal_mail.rs"]
 mod mail;
+#[path = "nominal_migration.rs"]
+mod migration;
 #[path = "nominal_stream.rs"]
 mod stream;
 #[path = "nominal_targets.rs"]
@@ -39,6 +41,7 @@ pub(crate) use generic_actor::{
     PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
 };
 pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
+pub(crate) use migration::{MailDefault, MailField};
 pub(crate) use stream::StreamStage;
 
 const MAX_SOURCE: usize = 64 * 1024;
@@ -309,6 +312,7 @@ struct RawActor {
     init_written: bool,
     retire: Option<(RawFunction, (bool, bool))>,
     members: Vec<(RawFunction, (bool, bool))>,
+    migrations: Vec<migration::RawMigration>,
 }
 
 #[derive(Clone, Debug)]
@@ -1096,6 +1100,8 @@ impl Parser {
             Expr::PipeBuffer(ty, Box::new(args.pop().unwrap()))
         } else if self.peek() == "match" {
             self.value_match(depth)?
+        } else if let Some(negated) = self.conditional_head() {
+            self.value_if(negated, depth)?
         } else if self.eat("new") {
             let ty = self.ty(0)?;
             Expr::New(ty, self.arguments(depth + 1)?)
@@ -1245,6 +1251,28 @@ impl Parser {
         }
         self.root = root;
         Ok(value)
+    }
+    /// `if c then a elif d then b else c fi` as a value (atto-spec chapter 27).
+    fn value_if(&mut self, negated: bool, depth: usize) -> Result<Expr, String> {
+        let mut condition = self.expr(0, depth + 1)?;
+        if negated {
+            condition = Expr::Prefix("!".into(), Box::new(condition));
+        }
+        self.need("then")?;
+        let yes = self.expr(0, depth + 1)?;
+        let no = if self.eat("elif") {
+            self.value_if(false, depth + 1)?
+        } else {
+            self.need("else")?;
+            let no = self.expr(0, depth + 1)?;
+            self.need("fi")?;
+            no
+        };
+        Ok(Expr::Choose(
+            Box::new(condition),
+            Box::new(yes),
+            Box::new(no),
+        ))
     }
     /// `do`, or `; do`. A semicolon can only be followed by `do`.
     fn block_do(&mut self) -> Result<bool, String> {
@@ -2093,8 +2121,13 @@ impl Parser {
         self.need("as")?;
         let mut fields = Vec::new();
         let mut members = Vec::new();
+        let mut migrations = Vec::new();
         let (mut init, mut on_start, mut receive, mut retire) = (None, None, None, None);
         while !self.eat("end") {
+            if self.at_migration() {
+                migrations.push(self.migration()?);
+                continue;
+            }
             if self.peek() == "state" && self.tokens.get(self.at + 1).is_some_and(|t| t == "{") {
                 self.at += 2;
                 while !self.eat("}") {
@@ -2188,6 +2221,7 @@ impl Parser {
             init_written,
             retire,
             members,
+            migrations,
         })
     }
     fn actor_effects(&mut self) -> Result<(bool, bool), String> {
@@ -4383,6 +4417,11 @@ impl Declarations {
                     result.register_mail_actor(unit, qualified, actor)?;
                     continue;
                 }
+                if !actor.migrations.is_empty() {
+                    return Err(error(format!(
+                        "actor {qualified}: only a general actor, whose receive takes ActorMail<T>, can migrate its state yet"
+                    )));
+                }
                 if actor.on_start.is_some() {
                     return Err(error("actor declares both init and on_start"));
                 }
@@ -4883,6 +4922,8 @@ struct Checker<'a> {
     /// Inside the `init` of a general actor.
     in_init: bool,
     state_guard: Option<(String, bool)>,
+    /// Old state that a migration block has read into locals.
+    migration_source: Option<migration::OldState>,
     actor_member_stack: Vec<String>,
     member_effects: Option<(bool, bool)>,
     member_suspends: Option<bool>,
@@ -4932,6 +4973,7 @@ impl<'d> Checker<'d> {
             state_initialized: HashSet::new(),
             in_init: false,
             state_guard: None,
+            migration_source: None,
             actor_member_stack: Vec::new(),
             member_effects: None,
             member_suspends: None,
@@ -5653,6 +5695,18 @@ impl<'d> Checker<'d> {
             value: Value::Choose(Box::new(condition), Box::new(yes.value), Box::new(no.value)),
         })
     }
+    /// `Integer` names the built-in module, not something this unit declares.
+    fn builtin_integer(&self, receiver: &Expr) -> bool {
+        let unit = self.signature.unit;
+        matches!(receiver, Expr::Name(module) if module == "Integer")
+            && !self.declarations.units[unit]
+                .imports
+                .contains_key("Integer")
+            && !self
+                .declarations
+                .class_names
+                .contains_key(&(unit, "Integer".into()))
+    }
     fn state_member(
         &self,
         receiver: &Expr,
@@ -6149,6 +6203,9 @@ impl<'d> Checker<'d> {
                     return self.enum_case_member(id, ordinal, binding.index, name);
                 }
                 if let Some(value) = self.pipe_mail_member(scope, receiver, name, false)? {
+                    return Ok(value);
+                }
+                if let Some(value) = self.old_state(receiver, name) {
                     return Ok(value);
                 }
                 if let Some(value) = self.mail_member(scope, receiver, name)? {
@@ -7028,16 +7085,7 @@ impl<'d> Checker<'d> {
                 {
                     return self.http_client_global(scope, name, args);
                 }
-                if matches!(receiver.as_ref(), Expr::Name(module) if module == "Integer")
-                    && !scope.contains_key("Integer")
-                    && !self.declarations.units[unit]
-                        .imports
-                        .contains_key("Integer")
-                    && !self
-                        .declarations
-                        .class_names
-                        .contains_key(&(unit, "Integer".into()))
-                {
+                if self.builtin_integer(receiver) && !scope.contains_key("Integer") {
                     let op = match name.as_str() {
                         "div_trunc" => Binary::Div,
                         "rem" => Binary::Rem,
