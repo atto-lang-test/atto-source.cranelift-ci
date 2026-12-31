@@ -782,6 +782,7 @@ pub(crate) fn parse_cli_file_modules(source: &str) -> Result<Option<Vec<Fn>>, St
         Ok(tokens) => tokens,
         Err(_) => return Ok(None),
     };
+    let tokens = crate::module_names::normalize(tokens, [])?;
     let is_module = |at: usize| {
         tokens.get(at).is_some_and(|t| t == "define")
             && (tokens.get(at + 1).is_some_and(|t| t == "module")
