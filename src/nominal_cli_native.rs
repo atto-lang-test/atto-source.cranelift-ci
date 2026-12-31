@@ -261,7 +261,12 @@ impl Lower<'_, '_> {
         }
         ptr
     }
-    fn cli_error(&mut self, schema: i64, error: Value, offset: i32) -> Result<Value, String> {
+    pub(super) fn cli_error(
+        &mut self,
+        schema: i64,
+        error: Value,
+        offset: i32,
+    ) -> Result<Value, String> {
         let code = self
             .builder
             .ins()
@@ -343,8 +348,29 @@ impl Lower<'_, '_> {
         self.builder.ins().jump(join, &[BlockArg::Value(result)]);
         self.builder.switch_to_block(failure);
         self.builder.seal_block(failure);
-        let admitted = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 2);
-        guard(self.builder, admitted, self.fail);
+        // `trap!` observes a thrown error only. A raised one keeps going.
+        if error_schema == crate::nominal_frontend::ERROR_SCHEMA {
+            let caught = self.builder.create_block();
+            let other = self.builder.create_block();
+            let admitted = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 2);
+            self.builder.ins().brif(admitted, caught, &[], other, &[]);
+            self.builder.switch_to_block(other);
+            self.builder.seal_block(other);
+            let raised = self.builder.create_block();
+            let is_raised = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 3);
+            self.builder
+                .ins()
+                .brif(is_raised, raised, &[], self.fail, &[]);
+            self.builder.switch_to_block(raised);
+            self.builder.seal_block(raised);
+            let payload = self.cli_error(error_schema, error, 0)?;
+            self.raise(payload);
+            self.builder.switch_to_block(caught);
+            self.builder.seal_block(caught);
+        } else {
+            let admitted = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 2);
+            guard(self.builder, admitted, self.fail);
+        }
         let payload = self.cli_error(error_schema, error, 0)?;
         let tag = constant(self.builder, 0);
         let result = self.allocate_record(schema, 0, &[tag, payload])?;

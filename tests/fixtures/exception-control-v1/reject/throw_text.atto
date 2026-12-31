@@ -1,0 +1,2 @@
+// reject: expected Error, found Int
+pub fnc main(): int { throw! 42; }

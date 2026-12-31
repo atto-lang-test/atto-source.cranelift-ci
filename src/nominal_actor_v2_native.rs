@@ -27,6 +27,7 @@ v2_imports! {
     scope_begin:"ores_source_cli_task_scope_begin",1;
     scope_finish:"ores_source_cli_task_scope_finish",2;
     scope_result:"ores_source_cli_task_scope_result",0;
+    task_in_actor:"ores_source_cli_task_in_actor",1;
     stream_subscribe:"ores_source_cli_stream_subscribe",3;
     stream_request:"ores_source_cli_stream_request",3;
     stream_next:"ores_source_cli_stream_next",2;
@@ -305,7 +306,9 @@ impl AccessIds<FuncId> {
                 breaks: vec![],
                 continues: vec![],
                 fail,
-                exception: fail,
+                exception: None,
+                raised: None,
+                protects: Vec::new(),
             };
             match kind {
                 0 => {
@@ -899,7 +902,7 @@ fn callback(
     one_guard(&mut b, storage, fail);
     let arrays = b.ins().iadd_imm_s(storage, array_offset);
     let state = b.ins().iadd_imm_s(storage, state_offset);
-    let depth = constant(&mut b, 0);
+    let depth = constant(&mut b, control::IN_ACTOR);
     let mut lower = Lower {
         builder: &mut b,
         imports: refs,
@@ -918,7 +921,9 @@ fn callback(
         breaks: vec![],
         continues: vec![],
         fail,
-        exception: fail,
+        exception: None,
+        raised: None,
+        protects: Vec::new(),
     };
     match kind {
         CallbackKind::Prepare => {
