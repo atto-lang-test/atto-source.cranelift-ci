@@ -14,6 +14,40 @@ pub(crate) struct CoverSite {
     pub(crate) key: String,
     pub(crate) line: usize,
     pub(crate) column: usize,
+    /// The innermost guard around the site, by its number in the function.
+    pub(crate) guard: Option<usize>,
+}
+
+/// The condition of an arm, a loop or a match: `<fn>/g<number>`.
+pub(crate) struct CoverGuard {
+    pub(crate) function: String,
+    pub(crate) number: usize,
+    pub(crate) parent: Option<usize>,
+    pub(crate) form: &'static str,
+    pub(crate) arm: usize,
+    pub(crate) line: usize,
+    pub(crate) column: usize,
+    pub(crate) text: String,
+    /// The earlier arms of the same `if`, which must have failed.
+    pub(crate) negates: Vec<usize>,
+}
+
+/// A function as it was declared.
+pub(crate) struct Signature {
+    pub(crate) function: String,
+    pub(crate) class: Option<String>,
+    pub(crate) receiver: Option<String>,
+    /// Name and type of each parameter.
+    pub(crate) params: Vec<(String, String)>,
+    pub(crate) result: String,
+}
+
+/// What the plan of one source knows. A function's entry site comes before its
+/// other sites.
+pub(crate) struct Inventory {
+    pub(crate) sites: Vec<CoverSite>,
+    pub(crate) guards: Vec<CoverGuard>,
+    pub(crate) signatures: Vec<Signature>,
 }
 
 /// Words with no coverage lowering yet. A source that uses one is refused.
@@ -61,7 +95,14 @@ struct Ordinals {
 pub(super) struct Plan {
     /// Line and column of every token, counted from 1.
     positions: Vec<(usize, usize)>,
+    source: String,
+    /// Where every token starts in the source.
+    starts: Vec<usize>,
     sites: Vec<CoverSite>,
+    guards: Vec<CoverGuard>,
+    signatures: Vec<Signature>,
+    /// The guards around the current token, as indexes of `guards`.
+    open: Vec<usize>,
     pub(super) class: Option<String>,
     function: String,
     next: Ordinals,
@@ -71,7 +112,24 @@ pub(super) struct Plan {
 }
 
 /// What to put back when the parser tries a second reading of the same tokens.
-pub(super) struct Mark(usize, Ordinals, bool);
+pub(super) struct Mark {
+    sites: usize,
+    guards: usize,
+    open: usize,
+    next: Ordinals,
+    refused: bool,
+}
+
+/// A type as the index names it: `Result<int,string>`.
+fn type_name(ty: &TypeSyntax) -> String {
+    let args: Vec<_> = ty.args.iter().map(type_name).collect();
+    match ty.name.join(".").as_str() {
+        "$product" => format!("({})", args.join(",")),
+        "$union" => args.join("|"),
+        name if args.is_empty() => name.into(),
+        name => format!("{name}<{}>", args.join(",")),
+    }
+}
 
 fn unsupported(what: &str) -> String {
     format!("E_COVERAGE_UNSUPPORTED: {what}")
@@ -99,7 +157,12 @@ impl Plan {
             .collect();
         Ok(Self {
             positions,
+            source: source.into(),
+            starts: starts.to_vec(),
             sites: Vec::new(),
+            guards: Vec::new(),
+            signatures: Vec::new(),
+            open: Vec::new(),
             class: None,
             function: String::new(),
             next: Ordinals::default(),
@@ -116,9 +179,16 @@ impl Plan {
             key: format!("{}{key}", self.function),
             line,
             column,
+            guard: self.open.last().map(|&open| self.guards[open].number),
         });
         // MAX_TOKENS bounds the number of sites.
         Stmt::Cover((self.sites.len() - 1) as u32)
+    }
+    /// The source from one token up to another, without the space between.
+    fn text(&self, from: usize, to: usize) -> String {
+        let start = self.starts.get(from).copied().unwrap_or(0);
+        let end = self.starts.get(to).copied().unwrap_or(self.source.len());
+        self.source.get(start..end).unwrap_or("").trim_end().into()
     }
 }
 
@@ -170,13 +240,19 @@ impl Parser {
     }
     /// A `match` uses one guard number, whatever its arms. The arms of a
     /// returned match count as statements; other value matches are refused.
-    pub(super) fn cover_value_match(&mut self) {
-        self.cover_guard();
+    pub(super) fn cover_value_match(&mut self, head: usize, subject: usize) {
+        self.cover_match(head, subject);
         if let Some(plan) = self.cover.as_mut()
             && !std::mem::take(&mut plan.returned_match)
         {
             self.cover_refuse("'match' used inside an expression");
         }
+    }
+    /// Opens the guard of a match. A returned match is reported at its
+    /// `return`.
+    pub(super) fn cover_match(&mut self, head: usize, subject: usize) {
+        let returned = head > 0 && matches!(self.peek_at(head - 1), "return" | "^");
+        self.cover_guard("match", head - usize::from(returned), subject);
     }
     pub(super) fn cover_value(
         &mut self,
@@ -190,19 +266,83 @@ impl Parser {
             _ => value,
         })
     }
-    /// Reserves an arm's number before its body is parsed. A loop condition
-    /// uses one too, but has no arms.
-    pub(super) fn cover_guard(&mut self) -> usize {
+    /// Reserves an arm's number before its body is parsed, and opens the guard.
+    /// Loops and matches use one too, but count no arms. The guard is reported
+    /// at `token`; its text runs from `text` to the next token.
+    pub(super) fn cover_guard(&mut self, form: &'static str, token: usize, text: usize) -> usize {
+        let to = self.at;
         self.cover.as_mut().map_or(0, |plan| {
+            let (line, column) = plan.positions.get(token).copied().unwrap_or((0, 0));
+            plan.guards.push(CoverGuard {
+                function: plan.function.clone(),
+                number: plan.next.guard,
+                parent: plan.open.last().map(|&open| plan.guards[open].number),
+                form,
+                arm: 0,
+                line,
+                column,
+                text: plan.text(text, to),
+                negates: Vec::new(),
+            });
             plan.next.guard += 1;
-            plan.next.guard - 1
+            plan.open.push(plan.guards.len() - 1);
+            plan.guards.len() - 1
         })
     }
-    /// Counts an arm. Its event comes after the events of its body.
-    pub(super) fn cover_arm(&mut self, guard: usize, token: usize, body: &mut Vec<Stmt>) {
+    /// As `cover_guard`, for an arm that runs when `previous` did not.
+    pub(super) fn cover_next_arm(
+        &mut self,
+        previous: usize,
+        form: &'static str,
+        token: usize,
+        text: usize,
+    ) -> usize {
+        let guard = self.cover_guard(form, token, text);
         if let Some(plan) = self.cover.as_mut() {
-            let hit = plan.hit("branch", format!("/g{guard}"), token);
+            let before = &plan.guards[previous];
+            let negates = [before.negates.as_slice(), &[before.number]].concat();
+            plan.guards[guard].arm = negates.len();
+            plan.guards[guard].negates = negates;
+            if form == "else" {
+                plan.guards[guard].text = form.into();
+            }
+        }
+        guard
+    }
+    /// Ends the guard that was opened last.
+    pub(super) fn cover_close(&mut self) {
+        if let Some(plan) = self.cover.as_mut() {
+            plan.open.pop();
+        }
+    }
+    /// Counts an arm and closes its guard. Its event comes after the events of
+    /// its body.
+    pub(super) fn cover_arm(&mut self, guard: usize, token: usize, body: &mut Vec<Stmt>) {
+        self.cover_close();
+        if let Some(plan) = self.cover.as_mut() {
+            let key = format!("/g{}", plan.guards[guard].number);
+            let hit = plan.hit("branch", key, token);
             body.insert(0, hit);
+        }
+    }
+    /// Notes the declaration of the function that was entered last.
+    pub(super) fn cover_signature(
+        &mut self,
+        receiver: Option<&Receiver>,
+        params: &[Parameter],
+        result: Option<&TypeSyntax>,
+    ) {
+        if let Some(plan) = self.cover.as_mut() {
+            plan.signatures.push(Signature {
+                function: plan.function.clone(),
+                class: plan.class.clone(),
+                receiver: receiver.map(|receiver| receiver.name.clone()),
+                params: params
+                    .iter()
+                    .map(|param| (param.name.clone(), type_name(&param.ty)))
+                    .collect(),
+                result: result.map_or_else(|| "void".into(), type_name),
+            });
         }
     }
     pub(super) fn cover_missing_else(&mut self, token: usize) -> Vec<Stmt> {
@@ -241,13 +381,21 @@ impl Parser {
     }
     pub(super) fn cover_mark(&self) -> Option<Mark> {
         let plan = self.cover.as_ref()?;
-        Some(Mark(plan.sites.len(), plan.next, plan.refused.is_some()))
+        Some(Mark {
+            sites: plan.sites.len(),
+            guards: plan.guards.len(),
+            open: plan.open.len(),
+            next: plan.next,
+            refused: plan.refused.is_some(),
+        })
     }
     pub(super) fn cover_rewind(&mut self, mark: Option<Mark>) {
-        if let (Some(plan), Some(Mark(sites, next, refused))) = (self.cover.as_mut(), mark) {
-            plan.sites.truncate(sites);
-            plan.next = next;
-            if !refused {
+        if let (Some(plan), Some(mark)) = (self.cover.as_mut(), mark) {
+            plan.sites.truncate(mark.sites);
+            plan.guards.truncate(mark.guards);
+            plan.open.truncate(mark.open);
+            plan.next = mark.next;
+            if !mark.refused {
                 plan.refused = None;
             }
         }
@@ -255,7 +403,7 @@ impl Parser {
 }
 
 /// The same program as `parse`, with an `Instruction::Cover` at every site.
-pub(crate) fn parse_covered(source: &str) -> Result<(Program, Vec<CoverSite>), String> {
+pub(crate) fn parse_covered(source: &str) -> Result<(Program, Inventory), String> {
     let (tokens, starts) = lex_at(source)?;
     let mut parser = Parser::new(source, &[])?;
     if parser.tokens != tokens {
@@ -272,7 +420,12 @@ pub(crate) fn parse_covered(source: &str) -> Result<(Program, Vec<CoverSite>), S
         .map_err(|e| unsupported(&format!("no place for a counter: {e}")))?
         .ok_or_else(|| error("main is missing"))?;
     require_all(&program, &plan.sites)?;
-    Ok((program, plan.sites))
+    let inventory = Inventory {
+        sites: plan.sites,
+        guards: plan.guards,
+        signatures: plan.signatures,
+    };
+    Ok((program, inventory))
 }
 
 /// A function that counts its entry must count all of its sites. Otherwise a
