@@ -1786,7 +1786,13 @@ impl RootLower<'_, '_, '_> {
         self.lower.cli_success(status);
         Ok(())
     }
-    fn println_value(&mut self, ty: Ty, stderr: bool, value: Value) -> Result<(), String> {
+    fn print_value(
+        &mut self,
+        ty: Ty,
+        stderr: bool,
+        newline: bool,
+        value: Value,
+    ) -> Result<(), String> {
         let stdout = self
             .lower
             .imports
@@ -1801,7 +1807,10 @@ impl RootLower<'_, '_, '_> {
         };
         one_guard(self.lower.builder, text, self.lower.fail);
         if self.lower.imports.cli.is_some() {
-            return self.cli_write(if stderr { 2 } else { 1 }, true, text);
+            return self.cli_write(if stderr { 2 } else { 1 }, newline, text);
+        }
+        if !newline {
+            return Err(WHOLE_LINES.into());
         }
         let (pc, resume) = self.resumes.add(self.lower.builder)?;
         let pc = constant(self.lower.builder, pc);
@@ -1856,16 +1865,16 @@ impl RootLower<'_, '_, '_> {
                     let text = self.root_value(text)?;
                     self.cli_write(*channel, *newline, text)?;
                 }
-                Instruction::Eval(Guest::Print(ty, stderr, expression)) => {
+                Instruction::Eval(Guest::Print(ty, stderr, newline, expression)) => {
                     let value = self.root_value(expression)?;
-                    self.println_value(*ty, *stderr, value)?;
+                    self.print_value(*ty, *stderr, *newline, value)?;
                 }
                 Instruction::Eval(Guest::Call(function, args))
                     if self.lower.prepared_outputs[*function].is_some() =>
                 {
                     let output = self.lower.prepared_outputs[*function].unwrap();
                     let value = self.lower.call_guest(*function, args)?;
-                    self.println_value(output.ty, output.stderr, value)?;
+                    self.print_value(output.ty, output.stderr, output.newline, value)?;
                 }
                 Instruction::Eval(value) if self.suspends(value) => {
                     self.root_value(value)?;
@@ -2144,6 +2153,7 @@ impl<'a, 'b: 'a> Control<'a, 'b> for RootLower<'a, 'b, '_> {
         Ok(())
     }
 }
+const WHOLE_LINES: &str = "E_HTTP_STDIO_PRINT: this runtime writes whole lines; use stdio.println";
 
 fn refs_for_helpers(
     module: &mut ObjectModule,
@@ -2687,9 +2697,9 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
         | Guest::TextFromCodepoints(_, value)
         | Guest::SumTest(_, _, value)
         | Guest::SumUnwrap(_, _, value)
-        | Guest::Print(_, _, value)
+        | Guest::Print(_, _, _, value)
         | Guest::ToText(_, value)
-        | Guest::InterfaceCast(_, _, value)
+        | Guest::InterfaceCast(value)
         | Guest::Await(_, value)
         | Guest::ArrayPop(_, value) => local_reads(value, reads),
         Guest::Binary(_, lhs, rhs)
@@ -2699,7 +2709,9 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
         | Guest::SumUnwrapOr(_, lhs, rhs)
         | Guest::ArrayAdd(lhs, rhs, _)
         | Guest::FlatArrayAdd(_, lhs, rhs)
-        | Guest::StartsWith(lhs, rhs) => {
+        | Guest::StartsWith(lhs, rhs)
+        | Guest::TextContains(lhs, rhs)
+        | Guest::TextSplit(lhs, rhs) => {
             local_reads(lhs, reads);
             local_reads(rhs, reads);
         }
@@ -2711,7 +2723,7 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
             local_reads(yes, reads);
             local_reads(no, reads);
         }
-        Guest::InterfaceCall(_, _, receiver, args) => {
+        Guest::InterfaceCall(_, receiver, args) => {
             local_reads(receiver, reads);
             for arg in args {
                 local_reads(arg, reads);
@@ -2836,7 +2848,7 @@ fn live_before(
                 live.clear();
                 local_reads(value, &mut live);
             }
-            Instruction::SetField(_, _, _, receiver, value) => {
+            Instruction::SetField(_, _, _, receiver, value, _) => {
                 local_reads(receiver, &mut live);
                 local_reads(value, &mut live);
             }
@@ -3284,13 +3296,17 @@ impl ActorLower<'_, '_, '_> {
             _ => Err(format!("E_HTTP_ACTOR_AWAIT_TYPE {ty:?}")),
         }
     }
-    fn println_value(
+    fn print_value(
         &mut self,
         ty: Ty,
         stderr: bool,
+        newline: bool,
         value: Value,
         live_after: &BTreeSet<usize>,
     ) -> Result<(), String> {
+        if !newline {
+            return Err(WHOLE_LINES.into());
+        }
         let output = self
             .lower
             .imports
@@ -3429,16 +3445,16 @@ impl ActorLower<'_, '_, '_> {
                 Instruction::Eval(Guest::ActorInline(body, value)) => {
                     self.inline_actor_member(body, value, &live)?;
                 }
-                Instruction::Eval(Guest::Print(ty, stderr, expression)) => {
+                Instruction::Eval(Guest::Print(ty, stderr, newline, expression)) => {
                     let value = self.lower.expression(expression)?;
-                    self.println_value(*ty, *stderr, value, &live)?;
+                    self.print_value(*ty, *stderr, *newline, value, &live)?;
                 }
                 Instruction::Eval(Guest::Call(function, args))
                     if self.lower.prepared_outputs[*function].is_some() =>
                 {
                     let output = self.lower.prepared_outputs[*function].unwrap();
                     let value = self.lower.call_guest(*function, args)?;
-                    self.println_value(output.ty, output.stderr, value, &live)?;
+                    self.print_value(output.ty, output.stderr, output.newline, value, &live)?;
                 }
                 Instruction::Let(index, value) | Instruction::Set(index, value) => {
                     let value = self.lower.expression(value)?;
@@ -4193,9 +4209,9 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
         | Guest::TextFromCodepoints(_, value)
         | Guest::SumTest(_, _, value)
         | Guest::SumUnwrap(_, _, value)
-        | Guest::Print(_, _, value)
+        | Guest::Print(_, _, _, value)
         | Guest::ToText(_, value)
-        | Guest::InterfaceCast(_, _, value)
+        | Guest::InterfaceCast(value)
         | Guest::Await(_, value)
         | Guest::ArrayPop(_, value) => http_expression_ops(value, ops),
         Guest::Binary(_, a, b)
@@ -4205,7 +4221,9 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
         | Guest::SumUnwrapOr(_, a, b)
         | Guest::ArrayAdd(a, b, _)
         | Guest::FlatArrayAdd(_, a, b)
-        | Guest::StartsWith(a, b) => {
+        | Guest::StartsWith(a, b)
+        | Guest::TextContains(a, b)
+        | Guest::TextSplit(a, b) => {
             http_expression_ops(a, ops);
             http_expression_ops(b, ops);
         }
@@ -4217,7 +4235,7 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
             http_expression_ops(b, ops);
             http_expression_ops(c, ops);
         }
-        Guest::InterfaceCall(_, _, receiver, args) => {
+        Guest::InterfaceCall(_, receiver, args) => {
             http_expression_ops(receiver, ops);
             for arg in args {
                 http_expression_ops(arg, ops);
@@ -4287,7 +4305,7 @@ fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
             | Instruction::Panic(value)
             | Instruction::Raise(value)
             | Instruction::Throw(value) => http_expression_ops(value, ops),
-            Instruction::SetField(_, _, _, receiver, value) => {
+            Instruction::SetField(_, _, _, receiver, value, _) => {
                 http_expression_ops(receiver, ops);
                 http_expression_ops(value, ops);
             }
@@ -4969,6 +4987,27 @@ mod tests {
         let program = nominal_frontend::parse(&source, &[]).expect("typed actor source");
         let object = super::super::emit(&program).expect("native actor object");
         assert!(object.len() > 1000);
+
+        // A bare handle_state is the same intrinsic, also when the file has a
+        // function of that name; it never reaches that function or an import.
+        let bare = source.replace("self.handle_state(", "handle_state(");
+        assert_ne!(bare, source);
+        let outside = "fnc handle_state(int x): int { return x; }\n";
+        for text in [bare.clone(), format!("{outside}{bare}")] {
+            let program = nominal_frontend::parse(&text, &[]).expect("bare handle_state");
+            let bare_object = super::super::emit(&program).expect("native actor object");
+            assert!(bare_object.len() > 1000);
+        }
+        for wrong in [
+            "handle_state(1)",
+            "imports::handle_state(critical-read |s| -> s.count)",
+        ] {
+            let text = format!(
+                "{outside}{}",
+                bare.replace("await sleep(1ms);", &format!("val z = {wrong};"))
+            );
+            assert!(nominal_frontend::parse(&text, &[]).is_err(), "{wrong}");
+        }
     }
 
     #[test]

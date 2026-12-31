@@ -51,7 +51,7 @@ const MAX_LOCALS: usize = 64;
 // Git blob bba9e091c0ad1c9b75e0c61e9dd173fcc18a236a.
 // This only rejects reserved names in the narrow scalar parameter grammar.
 // It does not claim parity of native lexer tokens, parser, or guest runtime.
-const JAVA_V1_RESERVED_PARAMETER_NAMES: [&str; 93] = [
+const JAVA_V1_RESERVED_PARAMETER_NAMES: [&str; 92] = [
     "abstract",
     "actor",
     "arr",
@@ -125,7 +125,6 @@ const JAVA_V1_RESERVED_PARAMETER_NAMES: [&str; 93] = [
     "shared",
     "spawn",
     "static",
-    "stop",
     "struct",
     "super",
     "suspends",
@@ -784,6 +783,16 @@ impl<'a> Parser<'a> {
             // Distinguish contextual bangs from comparisons.
             let suffix = &self.input[self.pos..];
             let comparison = is_comparison_bang(suffix);
+            if matches!(self.current, Token::Word("lt" | "lifetime"))
+                && suffix
+                    .strip_prefix('!')
+                    .is_some_and(|rest| rest.trim_ascii_start().starts_with('('))
+            {
+                *failure = Some(("E_LIFETIME_CONTEXT", start..self.pos + 1));
+                return Err(format!(
+                    "E_LIFETIME_CONTEXT: declare lt! a in the signature and use lt=a on borrowed types at byte {start}"
+                ));
+            }
             if self.current == Token::Word("seq") && !comparison && b.get(self.pos) == Some(&b'!') {
                 self.pos += 1;
                 self.current = Token::Word("seq!");
@@ -962,10 +971,13 @@ impl<'a> Parser<'a> {
             if matches!(
                 self.current,
                 Token::Word("proxy")
-                    | Token::Word("stop")
                     | Token::Word("ActorRef")
                     | Token::Word("ActorId" | "Supervisor" | "SupervisorId" | "SupervisorRef")
             ) || (!self.protocol_client && self.current == Token::Word("spawn"))
+                // Only the bang spelling is the stop operation. Bare `stop` is a name.
+                || (self.current == Token::Word("stop")
+                    && b.get(self.pos) == Some(&b'!')
+                    && !comparison)
             {
                 return Err(
                     "actor and supervisor capabilities are unsupported in Cranelift stage-0".into(),
@@ -2368,7 +2380,7 @@ impl<'a> Parser<'a> {
                 let operation = self.name()?;
                 if !matches!(
                     operation.as_str(),
-                    "bitXor" | "bitAnd" | "bitOr" | "rem" | "mod" | "pow"
+                    "bitXor" | "bitAnd" | "bitOr" | "rem" | "mod" | "div_trunc" | "pow"
                 ) {
                     return Err(format!("unsupported Integer operation: {operation}"));
                 }
@@ -2385,6 +2397,7 @@ impl<'a> Parser<'a> {
                     "bitOr" => Expr::BitOr(lhs, rhs),
                     "rem" => Expr::NamedRem(lhs, rhs),
                     "mod" => Expr::NamedMod(lhs, rhs),
+                    "div_trunc" => Expr::Div(lhs, rhs),
                     "pow" => Expr::NamedPow(lhs, rhs),
                     _ => unreachable!(),
                 })
@@ -3657,7 +3670,6 @@ impl<'a> Parser<'a> {
                             | "recover"
                             | "defer"
                             | "spawn"
-                            | "stop"
                             | "select"
                             | "match"
                             | "switch"
@@ -6424,7 +6436,7 @@ mod tests {
     #[test]
     fn strict_refinement_admission() {
         let pre = "type Bounded = int where self >= 1 and self <= 42;";
-        for expr in ["40+2", "84/2", "42 as Bounded"] {
+        for expr in ["40+2", "84/2", "Integer.div_trunc(84,2)", "42 as Bounded"] {
             assert!(
                 super::parse_verified_strict_i64(&format!(
                     "{pre} pub fnc main()->int {{return {expr};}}"
@@ -6436,6 +6448,8 @@ mod tests {
         for expr in [
             "42/0",
             "-9223372036854775808 / -1",
+            "Integer.div_trunc(42,0)",
+            "Integer.div_trunc(-9223372036854775808,-1)",
             "9223372036854775807+1",
             "(9223372036854775807+1)*0",
             "43 as Bounded",
@@ -6813,7 +6827,7 @@ end"#;
 
     #[test]
     fn pinned_java_v1_reserved_parameter_identifiers_fail_closed() {
-        assert_eq!(JAVA_V1_RESERVED_PARAMETER_NAMES.len(), 93);
+        assert_eq!(JAVA_V1_RESERVED_PARAMETER_NAMES.len(), 92);
         assert!(
             JAVA_V1_RESERVED_PARAMETER_NAMES
                 .windows(2)
@@ -6999,6 +7013,35 @@ end"#;
         let commented = parse("fnc main():int{return 42;} // define model Fake").unwrap();
         assert_eq!(eval(&commented.result, &[]), Ok(42));
     }
+
+    #[test]
+    fn classifier_acceptance_snippet_fails_closed_with_the_model_diagnostic() {
+        // Acceptance snippet from the define-model rollout (contract
+        // fixtures/accept_classifier.ores). Stage-0 Cranelift must reject at
+        // the declaration with the same DECL_KIND_UNSUPPORTED: model
+        // diagnostic as the minimal forms — the body is never reached.
+        let decl = "define model Classifier as Dense(784, 512) ReLU() Dense(512, 10) end";
+        let error = parse(decl).unwrap_err();
+        assert!(error.contains("DECL_KIND_UNSUPPORTED: model"), "{error}");
+        assert!(error.contains("nominal/ownership lowering"), "{error}");
+
+        // The full marketing snippet (model declaration plus the
+        // ml.trainer/ml.pipeline sketch) must also fail closed. The model
+        // declaration precedes the sketch here because the sketch's object
+        // literals fail closed on their own (E_UNSUPPORTED_INDEX_WRITE) in
+        // stage-0; either way the snippet is rejected, never lowered.
+        let full = "define model Classifier as Dense(784, 512) ReLU() Dense(512, 10) end
+        const trainer = ml.trainer({
+            pipeline: ml.pipeline({
+                stages: [\"fill\", \"drain\"],
+            }),
+            model: Classifier,
+            optimizer: AdamW({ lr: 0.001 }),
+            loss: CrossEntropy(),
+        });";
+        let error = parse(full).unwrap_err();
+        assert!(error.contains("DECL_KIND_UNSUPPORTED: model"), "{error}");
+    }
     #[test]
     fn precedence_and_arguments() {
         let p = parse("define pub fnc main(x:int,y:int):int{return (x+2)*y-1;}").unwrap();
@@ -7100,6 +7143,17 @@ end"#;
         assert!(parse("fnc main():int{return 42;} // 100% comment").is_ok());
     }
     #[test]
+    fn lifetime_calls_have_a_distinct_diagnostic() {
+        for keyword in ["lt!", "lifetime!"] {
+            for gap in ["", " ", "\n"] {
+                let src = format!("fnc main():int{{ {keyword}{gap}(x,result); return 42; }}");
+                assert!(parse(&src).unwrap_err().contains("E_LIFETIME_CONTEXT"));
+            }
+        }
+        assert!(parse("fnc main():int{return 42;} // lt!(x, result)").is_ok());
+    }
+
+    #[test]
     fn exceptional_bang_keywords_fail_closed_before_clif() {
         for op in ["trap!", "throw!", "raise!", "panic!"] {
             let src = format!("fnc main():int{{return {op} value;}}");
@@ -7195,9 +7249,9 @@ end"#;
     #[test]
     fn actor_control_ownership_keywords_are_not_scalar_parameters() {
         for keyword in [
-            "rt", "panic", "raise", "throw", "recover", "defer", "spawn", "stop", "select",
-            "match", "switch", "suspend", "share", "borrow", "take", "copy", "gpu", "cpu",
-            "isoactor", "let", "val", "const", "final",
+            "rt", "panic", "raise", "throw", "recover", "defer", "spawn", "select", "match",
+            "switch", "suspend", "share", "borrow", "take", "copy", "gpu", "cpu", "isoactor",
+            "let", "val", "const", "final",
         ] {
             let source = format!("fnc main({keyword}:int):int{{return {keyword};}}");
             assert!(
@@ -7206,10 +7260,26 @@ end"#;
             );
         }
         // Valid snake_case identifiers containing reserved substrings remain legal.
-        for name in ["rt_count", "panic_count", "spawn_count", "gpu_cycles"] {
+        for name in [
+            "rt_count",
+            "panic_count",
+            "spawn_count",
+            "gpu_cycles",
+            "stop",
+        ] {
             let source = format!("fnc main({name}:int):int{{return {name};}}");
             let parsed = parse(&source).unwrap();
             assert_eq!(eval(&parsed.result, &[42]), Ok(42));
+        }
+        for source in [
+            "fnc main():int{return stop! worker;}",
+            "fnc main(stop:int):int{return stop;} stop! worker;",
+        ] {
+            let error = parse(source).unwrap_err();
+            assert!(
+                error.contains("actor and supervisor capabilities are unsupported"),
+                "{error}"
+            );
         }
         let ownership = parse("fnc main():int{return rt mut share;}").unwrap_err();
         assert!(ownership.contains("SharedMutex"), "{ownership}");

@@ -219,8 +219,16 @@ fn forwarder(unit: &SourceModule<'_>) -> Result<(String, String), String> {
         return Err(format!("{PROFILE}: package module must be public"));
     }
     p.word("module")?;
-    p.binding(unit.exported_name)?;
-    p.word("as")?;
+    let mut parts = unit.exported_name.split('.');
+    p.binding(parts.next().unwrap_or_default())?;
+    for part in parts {
+        p.punct(b'.')?;
+        p.binding(part)?;
+    }
+    let braced = p.take_punct(b'{')?;
+    if !braced {
+        p.word("as")?;
+    }
     p.word("pub")?;
     p.word("fnc")?;
     let name = p.name()?;
@@ -255,7 +263,11 @@ fn forwarder(unit: &SourceModule<'_>) -> Result<(String, String), String> {
     p.punct(b')')?;
     p.punct(b';')?;
     p.punct(b'}')?;
-    p.word("end")?;
+    if braced {
+        p.punct(b'}')?;
+    } else {
+        p.word("end")?;
+    }
     p.end()?;
     Ok((name, content_type))
 }
@@ -493,13 +505,17 @@ pub(crate) fn parse(source: &str, units: &[SourceModule<'_>]) -> Result<Actor, S
             p.punct(b';')?;
             body_name = Some(body);
             actions.push(Action::Body);
-        } else if p.take_word("self")? {
+        } else if matches!(p.0.current, Token::Word(word) if word == "self" || word == "handle_state")
+        {
+            // `self.handle_state(...)` and a bare `handle_state(...)` are one intrinsic.
+            if p.take_word("self")? {
+                p.punct(b'.')?;
+            }
             if !sealed_state || !state_write {
                 return Err(format!(
                     "{PROFILE}: critical write requires declared state.write"
                 ));
             }
-            p.punct(b'.')?;
             p.word("handle_state")?;
             p.punct(b'(')?;
             p.word("critical")?;
@@ -568,9 +584,20 @@ pub(crate) fn parse(source: &str, units: &[SourceModule<'_>]) -> Result<Actor, S
             actions.push(Action::Header(key, value));
         }
     };
-    let receiver = p.name()?;
+    let root = p.name()?;
     p.punct(b'.')?;
-    let member = p.name()?;
+    let mut receiver = root.clone();
+    let mut member = p.name()?;
+    // A module name may have dots, so the last name is the member.
+    while p.take_punct(b'.')? {
+        receiver = format!("{receiver}.{member}");
+        member = p.name()?;
+    }
+    if receiver != root && (bindings.contains(&root) || field_names.contains_key(&root)) {
+        return Err(format!(
+            "E_MODULE_PATH_AMBIGUOUS: '{root}' starts a dotted module name and is also a name in this scope"
+        ));
+    }
     p.punct(b'(')?;
     let content_type = if receiver == exchange && member == "respond" {
         None
@@ -725,6 +752,22 @@ mod tests {
         ));
     }
     #[test]
+    fn dotted_helper_module_accepts_both_body_forms() {
+        let source = SOURCE.replace("wire.text", "http_kit.wire.text");
+        let helper = HELPER.replace("module wire", "module http_kit.wire");
+        let body = helper.trim_end().strip_suffix("end").unwrap();
+        let braced = format!("{}}}", body.replace("wire as", "wire {"));
+        for helper in [&helper, &braced] {
+            let module = SourceModule {
+                exported_name: "http_kit.wire",
+                local_name: "http_kit.wire",
+                ..unit(helper)
+            };
+            parse(&source, &[module]).unwrap();
+        }
+        assert!(parse(&source, &[unit(HELPER)]).is_err());
+    }
+    #[test]
     fn forged_or_escaped_authority_rejects_before_emission() {
         for (before, after) in [
             ("mail.value", "\"forged\""),
@@ -772,6 +815,12 @@ mod tests {
           }
         end"#;
         let actor = parse(source, &[]).expect("canonical sealed state actor");
+        let bare = parse(&source.replace("self.handle_state(", "handle_state("), &[])
+            .expect("bare handle_state is self.handle_state");
+        assert!(matches!(bare.actions.as_slice(), [Action::AddField(0, 1)]));
+        for other in ["imports::handle_state(", "mail.handle_state("] {
+            assert!(parse(&source.replace("self.handle_state(", other), &[]).is_err());
+        }
         assert!(matches!(actor.actions.as_slice(), [Action::AddField(0, 1)]));
         assert!(parse(&source.replace(" using state.write", ""), &[]).is_err());
         assert!(parse(&source.replace("critical-write", "critical-read"), &[]).is_err());

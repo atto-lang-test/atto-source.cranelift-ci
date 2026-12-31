@@ -35,7 +35,7 @@ run_actor(){
     ATTO_ENTRY="$dir/entry.rs" rustc -D warnings --edition 2024 -O lifecycle.rs "$@" -o "$dir/actor"
     if [ "$name" != changed ]; then
         ATTO_ENTRY="$dir/entry.rs" rustc -D warnings --edition 2024 --test lifecycle.rs "$@" -o "$dir/cancel"
-        "$dir/cancel" > "$dir/results" || { cat "$dir/results"; exit 1; }
+        timeout 90 "$dir/cancel" > "$dir/results" || { cat "$dir/results"; exit 1; }
         grep -Fx "test suspended_cancel_fences_wake_and_preserves_other_child ... ok" "$dir/results"
         grep -Fx "test direct_mail_survives_tenant_revocation ... ok" "$dir/results"
         grep -Fx "test copied_reply_outlives_retired_sender ... ok" "$dir/results"
@@ -45,6 +45,10 @@ run_actor(){
     printf '%s' "$expected" | cmp - "$dir/out"
     if [ "$name" = counter ]; then
         printf 'ready Serial\nsent\noutput\nsent\noutput\ndone\n' | cmp - "$dir/trace"
+    elif [ "$name" = independent ]; then
+        printf 'ready Concurrent\nready Serial\nsent\nsent\noutput\noutput\ndone\ndone\n' | cmp - "$dir/trace"
+    elif [ "$name" = mixed ]; then
+        printf 'ready Concurrent\nready Serial\nsent\nsent\noutput\ndone\ndone\n' | cmp - "$dir/trace"
     elif [ "$name" = siblings ]; then
         printf 'ready %s\nready %s\nsent\nsent\noutput\ndone\ndone\n' "$mode" "$mode" | cmp - "$dir/trace"
     else
@@ -56,6 +60,8 @@ run_actor counter 742 Serial counter.atto
 run_actor ordinary 42 Concurrent ordinary.atto
 run_actor serial 42 Serial serial.atto
 run_actor siblings 42 Concurrent siblings.atto
+run_actor mixed 42 Mixed mixed.atto
+run_actor independent 3118 Independent independent.atto
 sed 's/A1/Counter/g;s/41/70/;s/+ 1/+ 13/' ordinary.atto > "$tmp/changed.atto"
 run_actor changed 83 Concurrent "$tmp/changed.atto"
 

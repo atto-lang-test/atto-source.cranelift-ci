@@ -78,56 +78,72 @@ impl<'a> Tokens<'a> {
 }
 #[derive(Debug)]
 pub struct Plan {
-    serial: bool,
-    stages: usize,
+    stages: Vec<(bool, i64)>,
     input: i64,
-    pub delta: i64,
     turns: Vec<i64>,
+    independent: Option<i64>,
 }
 pub fn parse(src: &str) -> Result<Plan> {
     let mut p = Tokens::lex(src)?;
-    p.require("define")?;
-    let serial = p.accept("serial");
-    p.require("actor")?;
-    let ty = p.name()?;
-    p.require("as")?;
-    let counter = p.accept("state");
-    let delta;
-    if counter {
-        if !serial {
-            return Err("E_SERIAL_REQUIRED");
+    let mut types = std::collections::BTreeMap::new();
+    let mut counter = false;
+    while p.accept("define") {
+        if types.len() == 8 {
+            return Err("E_TYPE_LIMIT");
         }
-        p.require("{ let int")?;
-        let field = p.name()?;
-        p.require(":")?;
-        delta = p.number()?;
-        p.require("; } receive ( ActorMail < int >")?;
-        let mail = p.name()?;
-        p.require(") : void { val")?;
-        let total = p.name()?;
-        p.require("= handle_state ( critical-write |")?;
-        let view = p.name()?;
-        if view == mail || mail == total || view == total {
-            return Err("E_DUPLICATE");
+        if counter {
+            return Err("E_COUNTER_CHILD");
         }
-        p.require("| -> {")?;
-        let projection = format!("{view} . {field}");
-        p.require(&format!(
-            "{projection} = {projection} + {mail} . value ; {projection} ; }} ) ;"
-        ))?;
-        p.require(&format!("self . send ( {total} ) ;"))?;
-    } else {
-        p.require("receive ( ActorMail < int >")?;
-        let mail = p.name()?;
-        p.require(") : void { self . send (")?;
-        if p.name()? != mail {
-            return Err("E_MAIL");
+        let serial = p.accept("serial");
+        p.require("actor")?;
+        let ty = p.name()?;
+        p.require("as")?;
+        counter = p.accept("state");
+        if counter && !types.is_empty() {
+            return Err("E_COUNTER_CHILD");
         }
-        p.require(". value +")?;
-        delta = p.number()?;
-        p.require(") ; self . end ( ) ;")?;
+        let delta;
+        if counter {
+            if !serial {
+                return Err("E_SERIAL_REQUIRED");
+            }
+            p.require("{ let int")?;
+            let field = p.name()?;
+            p.require(":")?;
+            delta = p.number()?;
+            p.require("; } receive ( ActorMail < int >")?;
+            let mail = p.name()?;
+            p.require(") : void { val")?;
+            let total = p.name()?;
+            p.require("= handle_state ( critical-write |")?;
+            let view = p.name()?;
+            if view == mail || mail == total || view == total {
+                return Err("E_DUPLICATE");
+            }
+            p.require("| -> {")?;
+            let projection = format!("{view} . {field}");
+            p.require(&format!(
+                "{projection} = {projection} + {mail} . value ; {projection} ; }} ) ;"
+            ))?;
+            p.require(&format!("self . send ( {total} ) ;"))?;
+        } else {
+            p.require("receive ( ActorMail < int >")?;
+            let mail = p.name()?;
+            p.require(") : void { self . send (")?;
+            if p.name()? != mail {
+                return Err("E_MAIL");
+            }
+            p.require(". value +")?;
+            delta = p.number()?;
+            p.require(") ; self . end ( ) ;")?;
+        }
+        p.require("return ; } end")?;
+        if types.insert(ty, (serial, delta)).is_some() {
+            return Err("E_DUPLICATE_ACTOR");
+        }
     }
-    p.require("return ; } end pub async routine main ( ) : void {")?;
+    p.require("pub async routine main ( ) : void {")?;
+    let mut stages = Vec::new();
     let mut workers = Vec::new();
     while p.accept("val") {
         if workers.len() == 8 {
@@ -138,9 +154,7 @@ pub fn parse(src: &str) -> Result<Plan> {
             return Err("E_DUPLICATE");
         }
         p.require("= spawn")?;
-        if p.name()? != ty {
-            return Err("E_ACTOR");
-        }
+        stages.push(*types.get(p.name()?).ok_or("E_ACTOR")?);
         p.require("( )")?;
         if p.accept("under") {
             p.require("workers")?
@@ -164,7 +178,7 @@ pub fn parse(src: &str) -> Result<Plan> {
         }
         let worker = workers[0];
         let mut turns = Vec::new();
-        let mut sum = delta;
+        let mut sum = stages[0].1;
         while p.accept(worker) {
             if turns.len() == 64 {
                 return Err("E_TURN_LIMIT");
@@ -196,16 +210,15 @@ pub fn parse(src: &str) -> Result<Plan> {
         }
         let input = *turns.first().ok_or("E_NO_TURNS")?;
         return Ok(Plan {
-            serial,
-            stages: 1,
+            stages,
             input,
-            delta,
             turns,
+            independent: None,
         });
     }
     let mut input = 0;
     let mut value = 0;
-    for &worker in &workers {
+    for (&worker, &(_, delta)) in workers.iter().zip(&stages) {
         p.require(worker)?;
         p.require(". send (")?;
         if let Some(&previous) = replies.last() {
@@ -218,7 +231,46 @@ pub fn parse(src: &str) -> Result<Plan> {
             value = input;
         }
         value = value.checked_add(delta).ok_or("E_OVERFLOW")?;
-        p.require(") ; val")?;
+        p.require(") ;")?;
+        // Independent literal sends precede both awaits. Never parallelize a reply dependency.
+        if replies.is_empty() && workers.len() == 2 && p.accept(workers[1]) {
+            p.require(". send (")?;
+            let second = p.number()?;
+            second.checked_add(stages[1].1).ok_or("E_OVERFLOW")?;
+            p.require(") ;")?;
+            for &name in &workers {
+                p.require("val")?;
+                let reply = p.name()?;
+                if workers.contains(&reply) || replies.contains(&reply) {
+                    return Err("E_DUPLICATE");
+                }
+                replies.push(reply);
+                p.require("= ( await")?;
+                p.require(name)?;
+                p.require(". outputs . next ( ) ) . value . unwrap ( ) ;")?;
+            }
+            for reply in replies {
+                p.require("stdio . stdout . write (")?;
+                p.require(reply)?;
+                p.require(". value ) ;")?;
+            }
+            for name in workers {
+                p.require("await")?;
+                p.require(name)?;
+                p.require(". get_done ( ) ;")?;
+            }
+            p.require("return ; }")?;
+            if !p.0.is_empty() {
+                return Err("E_TRAILING");
+            }
+            return Ok(Plan {
+                stages,
+                input,
+                turns: Vec::new(),
+                independent: Some(second),
+            });
+        }
+        p.require("val")?;
         let reply = p.name()?;
         if workers.contains(&reply) || replies.contains(&reply) {
             return Err("E_DUPLICATE");
@@ -241,28 +293,31 @@ pub fn parse(src: &str) -> Result<Plan> {
         return Err("E_TRAILING");
     }
     Ok(Plan {
-        serial,
-        stages: workers.len(),
+        stages,
         input,
-        delta,
         turns: Vec::new(),
+        independent: None,
     })
 }
 
 impl Plan {
     pub fn scalar(&self) -> String {
-        if !self.turns.is_empty() {
+        if !self.turns.is_empty() || self.stages.iter().any(|s| s.1 != self.stages[0].1) {
             return "pub fnc main(int payload, int prior): int { return payload + prior; }".into();
         }
         format!(
             "pub fnc main(int payload): int {{ return payload + {}; }}",
-            self.delta
+            self.stages[0].1
         )
     }
     pub fn entry(&self) -> String {
         format!(
-            "const STAGES:usize={}; const SERIAL:bool={}; const INPUT:i64={}; const DELTA:i64={}; const TURNS:&[i64]=&{:?};",
-            self.stages, self.serial, self.input, self.delta, self.turns
+            "const STAGES:usize={}; const SPECS:[(bool,i64);STAGES]={:?}; const INPUT:i64={}; const TURNS:&[i64]=&{:?}; const SECOND:Option<i64>={:?};",
+            self.stages.len(),
+            self.stages,
+            self.input,
+            self.turns,
+            self.independent
         )
     }
 }
@@ -307,8 +362,8 @@ fn strict() {
         assert!(parse(&src.replace(before, after)).is_err(), "{after}")
     }
     assert!(parse(&format!("{src} garbage")).is_err());
-    assert!(!parse(src).unwrap().serial);
-    assert!(parse(include_str!("serial.atto")).unwrap().serial);
+    assert!(!parse(src).unwrap().stages[0].0);
+    assert!(parse(include_str!("serial.atto")).unwrap().stages[0].0);
 }
 
 #[test]
@@ -335,7 +390,7 @@ fn source_limits_and_binding() {
 #[test]
 fn sibling_bindings_and_arithmetic() {
     let src = include_str!("siblings.atto");
-    assert_eq!(parse(src).unwrap().stages, 2);
+    assert_eq!(parse(src).unwrap().stages.len(), 2);
     for (from, to, err) in [
         (
             " with { supervisor = workers; }",
@@ -370,7 +425,7 @@ fn serial_counter() {
     let source = include_str!("counter.atto");
     let plan = parse(source).unwrap();
     assert_eq!(plan.turns, [4, 35]);
-    assert_eq!(plan.delta, 3);
+    assert_eq!(plan.stages[0].1, 3);
     assert!(plan.scalar().contains("payload + prior"));
     for (before, after) in [
         ("serial actor", "actor"),
@@ -391,4 +446,35 @@ fn serial_counter() {
     let expand = |n| source.replace("stop worker;", &(extra(n) + "stop worker;"));
     assert_eq!(parse(&expand(62)).unwrap().turns.len(), 64);
     assert_eq!(parse(&expand(63)).unwrap_err(), "E_TURN_LIMIT");
+}
+
+#[test]
+fn mixed_actor_types_are_bound_by_name() {
+    let src = include_str!("mixed.atto");
+    let plan = parse(src).unwrap();
+    assert_eq!(plan.stages, [(false, 3), (true, 11)]);
+    assert!(plan.scalar().contains("payload + prior"));
+    for (before, after, code) in [
+        ("actor Finish", "actor Start", "E_DUPLICATE_ACTOR"),
+        ("spawn Finish", "spawn Unknown", "E_ACTOR"),
+        ("28", "9223372036854775800", "E_OVERFLOW"),
+    ] {
+        assert_eq!(parse(&src.replace(before, after)).unwrap_err(), code);
+    }
+}
+
+#[test]
+fn independent_pair_requires_two_distinct_bound_sends() {
+    let src = include_str!("independent.atto");
+    assert_eq!(parse(src).unwrap().independent, Some(7));
+    assert_eq!(parse(include_str!("mixed.atto")).unwrap().independent, None);
+    for (old, new) in [
+        ("second.send(7)", "first.send(7)"),
+        ("second.send(7)", "second.send(intermediate.value)"),
+        ("second.send(7)", "second.send(9223372036854775807)"),
+        ("second.outputs", "first.outputs"),
+        ("write(result.value)", "write(intermediate.value)"),
+    ] {
+        assert!(parse(&src.replace(old, new)).is_err());
+    }
 }

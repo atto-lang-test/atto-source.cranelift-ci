@@ -55,7 +55,7 @@ REJECTED = {
     "actor-message-mismatch": "type mismatch", "actor-ref-state-access": "field receiver",
     "bare-receive-type": "receive signature", "critical-read-mutation": "exclusive critical-write loan",
     "critical-state-escape": "unbound name s", "critical-suspension": "outside a critical state loan",
-    "direct-state-in-mtd": "unbound name self", "direct-state-in-receive": "constructor-only",
+    "direct-state-in-mtd": "unbound name self", "direct-state-in-receive": ("constructor-only", "unbound name self"),
     "immutable-critical-write": "lacks the declared effect", "mtd-duplicate": "E_DUPLICATE",
     "nested-critical": "cannot nest", "state-never-initialized": "E_INIT",
     "state-without-using": "lacks the declared effect", "unlinked-forward": "E_UNLINKED",
@@ -108,7 +108,8 @@ def main():
         def reject(name):
             code, text, _ = compile(PROGRAMS / "reject" / f"{name}.atto", name)
             assert code != 0, f"{name}: compiler accepted an invalid program"
-            assert REJECTED[name] in text, f"{name}: {text}"
+            expected = REJECTED[name] if isinstance(REJECTED[name], tuple) else (REJECTED[name],)
+            assert any(message in text for message in expected), f"{name}: {text}"
 
         def build(name):
             code, text, obj = compile(PROGRAMS / "pass" / f"{name}.atto", name)

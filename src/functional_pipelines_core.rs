@@ -26,7 +26,11 @@ pub(crate) enum ScalarType {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ShiftOp { Left, LogicalRight, ArithmeticRight }
+pub(crate) enum ShiftOp {
+    Left,
+    LogicalRight,
+    ArithmeticRight,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Raw {
@@ -58,6 +62,9 @@ pub(crate) enum Raw {
     NamedActual(String, Box<Raw>),
     Tuple(Vec<Raw>),
     TuplePattern(Vec<Raw>, Vec<Option<String>>, Box<Raw>),
+    // Count one coverage hit, then evaluate the value. Only the coverage
+    // parse creates this; the counter is the index into CoverPlan::sites.
+    Cover(u32, Box<Raw>),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -74,6 +81,14 @@ pub(crate) struct Fn {
 // These are nominal sum types/constructors, never scalar callable aliases.
 pub(crate) fn reserved_sum_name(word: &str) -> bool {
     matches!(word, "Option" | "Result" | "Some" | "None" | "Ok" | "Err")
+}
+/// `<-` is one token only after `set name`. In an expression, `a <-1` is
+/// still a comparison with a negative number.
+fn follows_set_target(tokens: &[String]) -> bool {
+    let [.., set, target] = tokens else {
+        return false;
+    };
+    set == "set" && target.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 fn lex_scalar(text: &str, linked_text: bool) -> Result<Vec<String>, String> {
     if text.len() > MAX_SOURCE {
@@ -137,7 +152,8 @@ fn lex_scalar(text: &str, linked_text: bool) -> Result<Vec<String>, String> {
             }
         } else if bytes[i..].starts_with(b"<<<") || bytes[i..].starts_with(b">>>") {
             i += 3;
-        } else if bytes[i..].starts_with(b"|>")
+        } else if (bytes[i..].starts_with(b"<-") && follows_set_target(&tokens))
+            || bytes[i..].starts_with(b"|>")
             || bytes[i..].starts_with(b"<|")
             || bytes[i..].starts_with(b"->")
             || bytes[i..].starts_with(b"&&")
@@ -204,12 +220,16 @@ enum ReturnFlow {
         no: Option<Box<ReturnFlow>>,
         after: Option<Box<ReturnFlow>>,
     },
+    // Coverage only: count a hit, then run the flow. Without a flow it falls
+    // through, which gives the missing else an outcome of its own.
+    Cover(u32, Option<Box<ReturnFlow>>),
 }
 impl ReturnFlow {
     fn falls(&self) -> bool {
         match self {
             Self::Return(_) => false,
             Self::Bind { tail, .. } => tail.falls(),
+            Self::Cover(_, flow) => flow.as_ref().is_none_or(|flow| flow.falls()),
             Self::If { yes, no, after, .. } => {
                 (yes.falls() || no.as_ref().is_none_or(|branch| branch.falls()))
                     && after.as_ref().is_none_or(|suffix| suffix.falls())
@@ -223,6 +243,8 @@ fn raw_nodes(value: &Raw) -> usize {
     match value {
         Raw::Literal(_) | Raw::Bool(_) | Raw::Name(_) | Raw::Text(_) => 1,
         Raw::Not(v) | Raw::NamedActual(_, v) | Raw::Typed(_, v) => 1 + raw_nodes(v),
+        // Probes must not change which programs fit the expansion budget.
+        Raw::Cover(_, v) => raw_nodes(v),
         Raw::Add(a, b)
         | Raw::Sub(a, b)
         | Raw::Mul(a, b)
@@ -265,6 +287,12 @@ fn lower_return_flow<'a>(
         None => continuation.pop().ok_or("E_PIPE_PARSE expected return")?,
     };
     match flow {
+        // Same depth and budget as the plain program. Paths that share a
+        // suffix also share its counters, so clones count as one site.
+        ReturnFlow::Cover(site, flow) => Ok(Raw::Cover(
+            *site,
+            Box::new(lower_return_flow(flow.as_deref(), continuation, budget, depth)?),
+        )),
         ReturnFlow::Return(value) => {
             spend_flow_budget(budget, raw_nodes(value))?;
             Ok(value.clone())
@@ -302,6 +330,47 @@ fn lower_return_flow<'a>(
         }
     }
 }
+/// One coverage site; `key` is the unit-local atto.tool-hooks.v1 site key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CoverSite {
+    pub(crate) kind: &'static str,
+    pub(crate) function: String,
+    pub(crate) key: String,
+}
+// Ordinals of the function being parsed, counted in check order: a statement
+// before its parts, an arm after its body, a missing else after every arm.
+#[derive(Default)]
+struct CoverPlan {
+    sites: Vec<CoverSite>,
+    function: String,
+    statement: usize,
+    guard: usize,
+    event: usize,
+}
+impl CoverPlan {
+    fn push(&mut self, kind: &'static str, key: String) -> u32 {
+        self.event += 1;
+        self.sites.push(CoverSite {
+            kind,
+            function: self.function.clone(),
+            key,
+        });
+        // The unit token limit bounds the number of sites.
+        (self.sites.len() - 1) as u32
+    }
+}
+fn covered(site: Option<u32>, value: Raw) -> Raw {
+    match site {
+        Some(site) => Raw::Cover(site, Box::new(value)),
+        None => value,
+    }
+}
+fn covered_flow(site: Option<u32>, flow: ReturnFlow) -> ReturnFlow {
+    match site {
+        Some(site) => ReturnFlow::Cover(site, Some(Box::new(flow))),
+        None => flow,
+    }
+}
 enum LinkScope<'a> {
     Standalone,
     #[allow(dead_code)] // Standalone linked-text parser is CLI-owned.
@@ -320,6 +389,7 @@ enum LinkScope<'a> {
 }
 
 struct Parser<'a> {
+    cover: Option<CoverPlan>,
     tokens: Vec<String>,
     at: usize,
     max_arity: usize,
@@ -332,6 +402,12 @@ impl<'a> Parser<'a> {
     }
     fn with_scope(src: &str, max_arity: usize, link_scope: LinkScope<'a>) -> Result<Self, String> {
         let tokens = lex_scalar(src, !matches!(link_scope, LinkScope::Standalone))?;
+        let modules = match link_scope {
+            LinkScope::Entry { aliases, .. } | LinkScope::Module { aliases, .. } => Some(aliases),
+            LinkScope::Standalone | LinkScope::File => None,
+        };
+        let modules = modules.into_iter().flatten().map(String::as_str);
+        let tokens = crate::module_names::normalize(tokens, modules)?;
         Ok(Self {
             link_scope,
             ..Self::from_tokens(tokens, max_arity)
@@ -339,11 +415,49 @@ impl<'a> Parser<'a> {
     }
     fn from_tokens(tokens: Vec<String>, max_arity: usize) -> Self {
         Self {
+            cover: None,
             tokens,
             at: 0,
             max_arity,
             source_tuple_or_named: false,
             link_scope: LinkScope::Standalone,
+        }
+    }
+    fn cover_function(&mut self, name: &str, arity: usize) -> Option<u32> {
+        let plan = self.cover.as_mut()?;
+        plan.function = format!("{name}/{arity}");
+        (plan.statement, plan.guard, plan.event) = (0, 0, 0);
+        Some(plan.push("function", plan.function.clone()))
+    }
+    fn cover_statement(&mut self) -> Option<u32> {
+        let plan = self.cover.as_mut()?;
+        let key = format!("{}/site/{}", plan.function, plan.statement);
+        plan.statement += 1;
+        Some(plan.push("region", key))
+    }
+    /// Take the arm's number before its body: a nested if numbers its own.
+    fn cover_guard(&mut self) -> usize {
+        self.cover.as_mut().map_or(0, |plan| {
+            plan.guard += 1;
+            plan.guard - 1
+        })
+    }
+    fn cover_arm(&mut self, guard: usize) -> Option<u32> {
+        let plan = self.cover.as_mut()?;
+        let key = format!("{}/g{guard}", plan.function);
+        Some(plan.push("branch", key))
+    }
+    fn cover_missing_else(&mut self) -> Option<u32> {
+        let plan = self.cover.as_mut()?;
+        let key = format!("{}/coverage/{}", plan.function, plan.event);
+        Some(plan.push("branch", key))
+    }
+    fn cover_refuses(&self, construct: &str) -> Result<(), String> {
+        match self.cover {
+            Some(_) => Err(format!(
+                "E_COVERAGE_UNSUPPORTED: {construct} has no coverage hooks in this backend"
+            )),
+            None => Ok(()),
         }
     }
     fn peek(&self) -> &str {
@@ -368,7 +482,7 @@ impl<'a> Parser<'a> {
             .bytes()
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-            || !word.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            || !word.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
             || matches!(
                 word,
                 "pub"
@@ -449,6 +563,13 @@ impl<'a> Parser<'a> {
         let name = word.to_owned();
         self.at += 1;
         Ok(name)
+    }
+    /// `set x <- e` is the canonical spelling; `set x = e` is the older one.
+    fn set_arrow(&mut self) -> Result<(), String> {
+        if self.eat("<-") {
+            return Ok(());
+        }
+        self.need("=")
     }
     fn binding_name(&mut self) -> Result<String, String> {
         let name = self.name()?;
@@ -540,6 +661,7 @@ impl<'a> Parser<'a> {
         if depth > MAX_DEPTH {
             return Err("E_PIPE_DEPTH".into());
         }
+        self.cover_refuses("match")?;
         let subject = self.expr(0, depth + 1, None)?;
         self.need("over")?;
         let mut arms: [Option<Raw>; 2] = [None, None];
@@ -687,7 +809,7 @@ impl<'a> Parser<'a> {
                 Raw::Call(self.call_target(name)?, self.args(depth)?)
             } else if (name == "Integer" || !self.linked_text()) && self.eat(".") {
                 let operation = self.name()?;
-                if name != "Integer" || !matches!(operation.as_str(), "rem" | "mod") {
+                if name != "Integer" || !matches!(operation.as_str(), "rem" | "mod" | "div_trunc") {
                     return Err("E_LINK_INTRINSIC_UNSUPPORTED".into());
                 }
                 self.need("(")?;
@@ -695,7 +817,11 @@ impl<'a> Parser<'a> {
                 self.need(",")?;
                 let rhs = self.expr(0, depth + 1, None)?;
                 self.need(")")?;
-                Raw::Call(format!("Integer.{operation}"), vec![lhs, rhs])
+                if operation == "div_trunc" {
+                    Raw::Div(Box::new(lhs), Box::new(rhs))
+                } else {
+                    Raw::Call(format!("Integer.{operation}"), vec![lhs, rhs])
+                }
             } else {
                 Raw::Name(name)
             }
@@ -911,8 +1037,11 @@ impl<'a> Parser<'a> {
     ) -> Result<Raw, String> {
         // Typed val belongs to the checked binding path below. Untyped
         // legacy val retains its existing local representation.
-        while self.peek() == "val" && self.tokens.get(self.at + 1).is_some_and(|t| t != "int")
-                && self.tokens.get(self.at + 2).is_some_and(|t| t != ":") {
+        while self.peek() == "val"
+            && self.tokens.get(self.at + 1).is_some_and(|t| t != "int")
+            && self.tokens.get(self.at + 2).is_some_and(|t| t != ":")
+        {
+            let site = self.cover_statement();
             self.need("val")?;
             let typed_text = self.linked_text() && self.eat("String");
             let n = self.binding_name()?;
@@ -925,11 +1054,12 @@ impl<'a> Parser<'a> {
             if locals.len() >= FUNCTION_LOCAL_LIMIT {
                 return Err("E_PIPE_LOCAL_LIMIT".into());
             }
-            locals.push((n, value));
+            locals.push((n, covered(site, value)));
         }
         // V1 only: a terminal typed overflow handler with an empty finally.
         // The private marker is not a user-callable identifier.
         if self.eat("try") {
+            self.cover_refuses("try")?;
             self.need("{")?;
             self.need("return")?;
             let protected = self.expr(0, 0, None)?;
@@ -966,7 +1096,10 @@ impl<'a> Parser<'a> {
             self.need("{")?;
             self.need("}")?;
             self.need("}")?;
-            return Ok(Raw::Call(OVERFLOW_REGION.into(), vec![protected, Raw::Literal(fallback)]));
+            return Ok(Raw::Call(
+                OVERFLOW_REGION.into(),
+                vec![protected, Raw::Literal(fallback)],
+            ));
         }
         let mut guards = (0, 0);
         let visible: Vec<(String, bool)> = params
@@ -975,7 +1108,11 @@ impl<'a> Parser<'a> {
             .chain(locals.iter().map(|(name, _)| name.clone()))
             .map(|name| (name, false))
             .collect();
-        let flow = self.return_flow(&mut guards, 0, Some((&visible, FUNCTION_LOCAL_LIMIT - locals.len())))?;
+        let flow = self.return_flow(
+            &mut guards,
+            0,
+            Some((&visible, FUNCTION_LOCAL_LIMIT - locals.len())),
+        )?;
         if flow.falls() {
             return Err("E_PIPE_PARSE expected return".into());
         }
@@ -1014,8 +1151,14 @@ impl<'a> Parser<'a> {
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return Err("E_LINK_OVERFLOW_LITERAL".into());
         }
-        let spelling = if negative { format!("-{digits}") } else { digits.to_owned() };
-        let value = spelling.parse::<i64>().map_err(|_| "E_LINK_OVERFLOW_LITERAL")?;
+        let spelling = if negative {
+            format!("-{digits}")
+        } else {
+            digits.to_owned()
+        };
+        let value = spelling
+            .parse::<i64>()
+            .map_err(|_| "E_LINK_OVERFLOW_LITERAL")?;
         self.at += 1;
         Ok(value)
     }
@@ -1035,8 +1178,11 @@ impl<'a> Parser<'a> {
                 if remaining == 0 {
                     return Err("E_PIPE_LOCAL_LIMIT".into());
                 }
+                let site = self.cover_statement();
                 let mutable = self.eat("let");
                 let typed_prefix = if mutable {
+                    // An int has no referent, so `mut` adds nothing to `let`.
+                    self.eat("mut");
                     self.eat("int")
                 } else if self.eat("const") {
                     // This restricted binding IR infers only int; its typed
@@ -1070,7 +1216,7 @@ impl<'a> Parser<'a> {
                 let mut nested = visible.to_vec();
                 nested.push((name.clone(), mutable));
                 let tail = self.return_flow(guards, depth + 1, Some((&nested, remaining - 1)))?;
-                return Ok(ReturnFlow::Bind {
+                return Ok(covered_flow(site, ReturnFlow::Bind {
                     name,
                     init,
                     index_kind: Some(if mutable {
@@ -1079,28 +1225,29 @@ impl<'a> Parser<'a> {
                         IndexBindingKind::Immutable
                     }),
                     tail: Box::new(tail),
-                });
+                }));
             }
             if self.eat("set") {
+                let site = self.cover_statement();
                 let name = self.name()?;
                 match visible.iter().rev().find(|(n, _)| n == &name) {
                     Some((_, true)) => {}
                     Some(_) => return Err("E_IMMUTABLE".into()),
                     None => return Err("E_UNBOUND".into()),
                 }
-                self.need("=")?;
+                self.set_arrow()?;
                 let init = self.expr(0, 0, None)?;
                 self.need(";")?;
                 // The checked integer binding evaluates the initializer in
                 // the old scope, then exposes the new SSA value to the suffix.
                 // Depth and expansion bounds also limit the number of sets.
                 let tail = self.return_flow(guards, depth + 1, scope)?;
-                return Ok(ReturnFlow::Bind {
+                return Ok(covered_flow(site, ReturnFlow::Bind {
                     name,
                     init,
                     index_kind: Some(IndexBindingKind::Set),
                     tail: Box::new(tail),
-                });
+                }));
             }
         }
         if matches!(self.peek(), "^?" | "return?" | "^?=" | "return?=") {
@@ -1111,6 +1258,7 @@ impl<'a> Parser<'a> {
             if scope.is_none() {
                 return Err("E_LINK_CONDITIONAL_SCOPE".into());
             }
+            self.cover_refuses("a conditional return")?;
             guards.0 += 1;
             if guards.0 > MAX_RETURN_GUARDS {
                 return Err("E_LINK_GUARD_LIMIT".into());
@@ -1184,13 +1332,14 @@ impl<'a> Parser<'a> {
                 }),
             });
         }
+        let site = self.cover_statement();
         if !self.eat("if") {
             if !self.eat("return") {
                 self.need("^")?;
             }
             let value = self.expr(0, 0, None)?;
             self.need(";")?;
-            return Ok(ReturnFlow::Return(value));
+            return Ok(covered_flow(site, ReturnFlow::Return(value)));
         }
         let condition = self.expr(0, 0, None)?;
         let braced = self.eat("{");
@@ -1211,6 +1360,8 @@ impl<'a> Parser<'a> {
             if guards.1 > MAX_SET_JOINS {
                 return Err("E_LINK_SET_JOIN_LIMIT".into());
             }
+            let guard = self.cover_guard();
+            let assign = self.cover_statement();
             self.need("set")?;
             let name = self.name()?;
             match visible.iter().rev().find(|(n, _)| n == &name) {
@@ -1218,37 +1369,42 @@ impl<'a> Parser<'a> {
                 Some(_) => return Err("E_IMMUTABLE".into()),
                 None => return Err("E_UNBOUND".into()),
             }
-            self.need("=")?;
-            let yes = self.expr(0, 0, None)?;
+            self.set_arrow()?;
+            let yes = covered(assign, self.expr(0, 0, None)?);
             self.need(";")?;
+            let yes = covered(self.cover_arm(guard), yes);
             let no = if self.eat("else") {
+                let guard = self.cover_guard();
+                let assign = self.cover_statement();
                 self.need("set")?;
                 let other = self.name()?;
                 if other != name {
                     return Err("E_LINK_SET_JOIN_TARGET".into());
                 }
-                self.need("=")?;
-                let rhs = self.expr(0, 0, None)?;
+                self.set_arrow()?;
+                let rhs = covered(assign, self.expr(0, 0, None)?);
                 self.need(";")?;
-                rhs
+                covered(self.cover_arm(guard), rhs)
             } else {
-                Raw::Name(name.clone())
+                covered(self.cover_missing_else(), Raw::Name(name.clone()))
             };
             self.need("fi")?;
             let tail = self.return_flow(guards, depth + 1, scope)?;
             let init = Raw::If(Box::new(condition), Box::new(yes), Box::new(no));
-            return Ok(ReturnFlow::Bind {
+            return Ok(covered_flow(site, ReturnFlow::Bind {
                 name,
                 init,
                 index_kind: None,
                 tail: Box::new(tail),
-            });
+            }));
         }
         guards.0 += 1;
         if guards.0 > MAX_RETURN_GUARDS {
             return Err("E_LINK_GUARD_LIMIT".into());
         }
-        let yes = Box::new(self.return_flow(guards, depth + 1, None)?);
+        let guard = self.cover_guard();
+        let yes = self.return_flow(guards, depth + 1, None)?;
+        let yes = Box::new(covered_flow(self.cover_arm(guard), yes));
         if braced {
             self.need("}")?;
         }
@@ -1260,13 +1416,16 @@ impl<'a> Parser<'a> {
             if braced {
                 self.need("{")?;
             }
-            let branch = Box::new(self.return_flow(guards, depth + 1, None)?);
+            let guard = self.cover_guard();
+            let branch = self.return_flow(guards, depth + 1, None)?;
+            let branch = Box::new(covered_flow(self.cover_arm(guard), branch));
             if braced {
                 self.need("}")?;
             }
             Some(branch)
         } else {
-            None
+            self.cover_missing_else()
+                .map(|site| Box::new(ReturnFlow::Cover(site, None)))
         };
         if !braced {
             self.need("fi")?;
@@ -1277,12 +1436,12 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(ReturnFlow::If {
+        Ok(covered_flow(site, ReturnFlow::If {
             condition,
             yes,
             no,
             after,
-        })
+        }))
     }
     fn scalar_type(&mut self) -> Result<ScalarType, String> {
         if self.eat("int") {
@@ -1303,10 +1462,23 @@ impl<'a> Parser<'a> {
         self.parse_with_index_metadata()
             .map(|(functions, route, _)| (functions, route))
     }
+    /// The same parse with a probe at every hook. Imports are not accepted.
+    #[allow(dead_code)] // used by the CLI, not the library build
+    fn parse_with_coverage(mut self) -> Result<(Vec<Fn>, Vec<CoverSite>), String> {
+        self.cover = Some(CoverPlan::default());
+        let functions = self.functions("<eof>")?.0;
+        Ok((functions, self.cover.take().map_or_else(Vec::new, |plan| plan.sites)))
+    }
     fn parse_with_index_metadata(self) -> Result<(Vec<Fn>, bool, IndexMetadata), String> {
         self.parse_functions("<eof>")
     }
-    fn parse_functions(mut self, terminator: &str) -> Result<(Vec<Fn>, bool, IndexMetadata), String> {
+    fn parse_functions(
+        mut self,
+        terminator: &str,
+    ) -> Result<(Vec<Fn>, bool, IndexMetadata), String> {
+        self.functions(terminator)
+    }
+    fn functions(&mut self, terminator: &str) -> Result<(Vec<Fn>, bool, IndexMetadata), String> {
         let mut fns = Vec::new();
         let mut index_metadata = Vec::new();
         while self.peek() != terminator {
@@ -1352,18 +1524,29 @@ impl<'a> Parser<'a> {
             let return_type = self.scalar_type()?;
             let mut locals = Vec::new();
             let mut index_bindings = None;
+            let entry = self.cover_function(&name, params.len());
             let result = if self.eat("{") {
                 self.body(&mut locals, &params, &mut index_bindings)?
             } else if colon && self.eat("->") {
                 if self.eat("{") {
                     self.body(&mut locals, &params, &mut index_bindings)?
                 } else {
+                    let site = self.cover_statement();
                     let x = self.expr(0, 0, None)?;
                     self.need(";")?;
-                    x
+                    covered(site, x)
                 }
             } else {
                 return Err("E_PIPE_BODY".into());
+            };
+            // Locals run before the result, so entry is counted at the first.
+            let result = match locals.first_mut() {
+                Some((_, first)) if entry.is_some() => {
+                    let init = std::mem::replace(first, Raw::Bool(false));
+                    *first = covered(entry, init);
+                    result
+                }
+                _ => covered(entry, result),
             };
             index_metadata.push(index_bindings);
             fns.push(Fn {
@@ -1396,7 +1579,9 @@ pub(crate) const OVERFLOW_REGION: &str = "$closed_overflow_region";
 
 // Shared by both the executable frontend and host library parser.
 pub(crate) fn requires_overflow_recovery(functions: &[Fn]) -> bool {
-    functions.iter().any(|f| matches!(&f.result, Raw::Call(name, _) if name == OVERFLOW_REGION))
+    functions
+        .iter()
+        .any(|f| matches!(&f.result, Raw::Call(name, _) if name == OVERFLOW_REGION))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1407,6 +1592,8 @@ pub(crate) enum LinkedImportKind {
     #[allow(dead_code)]
     Function,
     Module,
+    /// The public declarations of a file that declares no module.
+    Namespace,
 }
 
 pub(crate) struct LinkedUnit {
@@ -1513,6 +1700,9 @@ impl ScalarGraph {
             if local == "main" {
                 return Err("E_LINK_IMPORTED_ENTRY".into());
             }
+            if *kind == LinkedImportKind::Namespace {
+                return Err("E_LINK_UNSUPPORTED_IMPORT_KIND: importing a file as a namespace needs the nominal front end".into());
+            }
             validate_source_envelope(text)?;
             let prefix = format!("$module_{}", self.next_id);
             self.next_id += 1;
@@ -1531,7 +1721,8 @@ impl ScalarGraph {
                 )?;
                 read_namespace(&mut parser, expected_namespace.as_deref())?;
                 parser.need("define")?;
-                if !parser.eat("pub") && !compiler_owned {
+                // Only another package needs the module to be `pub`.
+                if !parser.eat("pub") && !compiler_owned && expected_namespace.is_some() {
                     return Err("E_LINK_EXPORT_NOT_PUBLIC_OR_MISSING".into());
                 }
                 parser.need("module")?;
