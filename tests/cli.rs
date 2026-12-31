@@ -314,7 +314,7 @@ fn forge_scalar_v1_intersection() {
     }
     for source in [
         "pub fnc main(): int { return undeclared_value; }",
-        "define actor Worker as { pub fnc on_message(int n): int { return n; } } pub fnc main(): int { const worker = spawn Worker(); stop worker; return 43; }",
+        "define actor Worker as { pub fnc on_message(int n): int { return n; } } pub fnc main(): int { const worker = spawn Worker(); stop! worker; return 43; }",
         "pub async fnc main(): int { return 42; }",
         "pub fnc main(): int { return match 2 over on 2 { 42; } end; }",
     ] {

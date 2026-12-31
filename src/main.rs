@@ -285,8 +285,9 @@ fn run() -> Result<(), String> {
             .write_all(coverage_v1::capabilities().as_bytes())
             .map_err(|e| e.to_string());
     }
-    if mode == "emit-coverage-object-v1" {
-        let usage = "emit-coverage-object-v1 <source.atto> <logical-unit> <new-map.json>";
+    if mode == "emit-coverage-object-v1" || mode == "emit-coverage-nominal-object-v1" {
+        let nominal = mode == "emit-coverage-nominal-object-v1";
+        let usage = "emit-coverage-object-v1|emit-coverage-nominal-object-v1 <source.atto> <logical-unit> <new-map.json>";
         let path = std::path::PathBuf::from(argv.next().ok_or(usage)?);
         let unit = argv.next().ok_or(usage)?.into_string().map_err(|_| usage)?;
         let map_path = std::path::PathBuf::from(argv.next().ok_or(usage)?);
@@ -304,17 +305,21 @@ fn run() -> Result<(), String> {
         if module_link::source_with_import_header(&source)?.is_some() {
             return Err("E_COVERAGE_UNSUPPORTED: imported modules are not instrumented".into());
         }
-        let (object, map) = coverage_v1::emit(&source, &unit, |functions, named| {
-            if selects_linked_lane(&source, functions, named) {
-                return Ok(());
-            }
-            match frontend::parse(&source) {
-                Err(_) if has_pure_lane_syntax(&source) => {
-                    functional_pipelines::parse(&source).map(drop)
+        let (object, map) = if nominal {
+            coverage_v1::emit_nominal(&source, &unit)?
+        } else {
+            coverage_v1::emit(&source, &unit, |functions, named| {
+                if selects_linked_lane(&source, functions, named) {
+                    return Ok(());
                 }
-                parsed => parsed.map(drop),
-            }
-        })?;
+                match frontend::parse(&source) {
+                    Err(_) if has_pure_lane_syntax(&source) => {
+                        functional_pipelines::parse(&source).map(drop)
+                    }
+                    parsed => parsed.map(drop),
+                }
+            })?
+        };
         // Never overwrite: a map belongs to exactly one object.
         std::fs::File::create_new(&map_path)
             .and_then(|mut file| file.write_all(map.as_bytes()))
