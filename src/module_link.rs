@@ -1,7 +1,9 @@
 //! Bounded, explicitly-authorized source graph for the trusted scalar JIT.
 //! Declared path dependencies are admitted for the linked scalar profile.
 //! No fallback to ambient ORES_PATHS, user directories, or arbitrary imports.
-use crate::frontend::{line_break_width, quoted_source::scan_quoted, skip_block_comment};
+use crate::frontend::{
+    DEFAULT_NAMESPACE, line_break_width, quoted_source::scan_quoted, skip_block_comment,
+};
 use crate::functional_pipelines;
 use crate::functional_pipelines::{Fn as ScalarFn, LinkedImportKind, LinkedUnit};
 use crate::open_source_file;
@@ -590,7 +592,7 @@ fn parse_canonical_manifest(source: &str, directory: &Path) -> Result<PackageRoo
         for (subpath, value) in table {
             checked_relative_path(subpath)?;
             let namespace = value.as_str().ok_or(INVALID)?;
-            if namespace == "default" || !namespaces.contains_key(namespace) {
+            if namespace == DEFAULT_NAMESPACE || !namespaces.contains_key(namespace) {
                 return Err("E_PACKAGE_NAMESPACE: unknown exported namespace".into());
             }
             exports.insert(subpath.clone(), namespace.to_owned());
@@ -846,6 +848,103 @@ fn resolve_package_export(
     Ok((target, namespace.clone()))
 }
 
+/// The modules a source file declares, without parsing the rest of it. The
+/// frontend still checks the name and visibility of the one that is imported.
+fn declared_modules(source: &str) -> Result<HashSet<String>, String> {
+    let bytes = source.as_bytes();
+    let mut words: Vec<&str> = Vec::new();
+    let mut names = HashSet::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at..].starts_with(b"//") {
+            while at < bytes.len() && line_break_width(bytes, at) == 0 {
+                at += 1;
+            }
+        } else if bytes[at..].starts_with(b"/*") {
+            at = skip_block_comment(bytes, at)?;
+        } else if matches!(bytes[at], b'\'' | b'"' | b'`') {
+            at = scan_quoted(source, at)?;
+        } else if bytes[at].is_ascii_alphabetic() || bytes[at] == b'_' {
+            let start = at;
+            while at < bytes.len()
+                && (bytes[at].is_ascii_alphanumeric() || matches!(bytes[at], b'_' | b'.'))
+            {
+                at += 1;
+            }
+            let word = &source[start..at];
+            if matches!(
+                words[..],
+                [.., "define", "module"] | [.., "define", "pub", "module"]
+            ) {
+                names.insert(word.to_owned());
+            }
+            words.push(word);
+        } else {
+            at += 1;
+        }
+    }
+    Ok(names)
+}
+
+/// `import module ns1.foo from pkg '@org.team.name'` names a published
+/// namespace and a module in it. The default namespace has no prefix
+/// (atto-spec 2026-12-31-module-import-visibility). Returns the entry file, its
+/// namespace and the module's own name.
+fn resolve_package_module(
+    importer: &PackageRoot,
+    packages: &HashMap<String, PackageRoot>,
+    name: &str,
+    full_name: &str,
+    module_bytes: u64,
+) -> Result<(PathBuf, String, String), String> {
+    if !valid_scoped_name(name) || !importer.dependencies.contains_key(name) {
+        return Err("E_PACKAGE_UNDECLARED: package dependency must be declared".into());
+    }
+    let package = packages
+        .get(name)
+        .ok_or("E_PACKAGE_MISSING: package graph entry is missing")?;
+    let find = |namespace: &str, module: &str| -> Result<Option<PathBuf>, String> {
+        let Some(source) = package.namespaces.get(namespace) else {
+            return Ok(None);
+        };
+        let target = package.directory.join(source);
+        package.admit_source(&target)?;
+        require_no_nested_manifest(&package.directory, &target)?;
+        let declared = declared_modules(&load_bounded(&target, module_bytes)?)?;
+        Ok(declared.contains(module).then_some(target))
+    };
+    let mut found = None;
+    // A module name may contain dots, so every split of the path is possible.
+    let splits = full_name.match_indices('.').map(|(dot, _)| dot);
+    for (namespace, module) in std::iter::once((DEFAULT_NAMESPACE, full_name))
+        .chain(splits.map(|dot| (&full_name[..dot], &full_name[dot + 1..])))
+    {
+        if let Some(target) = find(namespace, module)? {
+            let previous = found.replace((target, namespace.to_owned(), module.to_owned()));
+            if let Some((_, first, _)) = previous {
+                return Err(format!(
+                    "E_PACKAGE_MODULE_AMBIGUOUS: {full_name} is in the namespaces {first} and {namespace} of {name}"
+                ));
+            }
+        }
+    }
+    if let Some(found) = found {
+        return Ok(found);
+    }
+    let mut namespaces: Vec<_> = package.namespaces.keys().collect();
+    namespaces.sort();
+    for namespace in namespaces {
+        if namespace != DEFAULT_NAMESPACE && find(namespace, full_name)?.is_some() {
+            return Err(format!(
+                "E_PACKAGE_NAMESPACE: {name} has no module {full_name} in its default namespace; use {namespace}.{full_name}"
+            ));
+        }
+    }
+    Err(format!(
+        "E_PACKAGE_NAMESPACE: {name} publishes no module {full_name}"
+    ))
+}
+
 /// Link explicitly named public scalar helpers and modules in a manifest-backed
 /// single-package source graph. The resulting validated graph is lowered
 /// to separate native Cranelift helper functions by the linked ABI builder.
@@ -968,13 +1067,25 @@ impl SourceGraph<'_> {
                 continue;
             }
             let root = root.ok_or("E_LINK_PACKAGE_ROOT_REQUIRED")?;
+            let mut exported_name = import.exported_name;
             let (path, namespace, owner) = if import.package {
-                let (path, namespace) =
-                    resolve_package_export(root, self.packages, &import.specifier)?;
-                let (name, _) = import
+                let name = import
                     .specifier
                     .split_once('/')
-                    .ok_or("E_PACKAGE_NAMESPACE")?;
+                    .map_or(import.specifier.as_str(), |(name, _)| name);
+                let (path, namespace) = if name == import.specifier {
+                    let (path, namespace, module) = resolve_package_module(
+                        root,
+                        self.packages,
+                        name,
+                        &exported_name,
+                        self.module_bytes,
+                    )?;
+                    exported_name = module;
+                    (path, namespace)
+                } else {
+                    resolve_package_export(root, self.packages, &import.specifier)?
+                };
                 let owner = self.packages.get(name).ok_or("E_PACKAGE_MISSING")?;
                 (path, Some(namespace), owner)
             } else {
@@ -994,7 +1105,7 @@ impl SourceGraph<'_> {
             self.visiting.remove(&path);
             units.push(LinkedUnit {
                 kind: import.kind,
-                exported_name: import.exported_name,
+                exported_name,
                 local_name: import.local_name,
                 expected_namespace: namespace,
                 compiler_owned: false,

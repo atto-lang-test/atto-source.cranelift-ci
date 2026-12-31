@@ -14,6 +14,8 @@ mod quantity_scalar;
 pub(crate) mod quoted_source;
 #[path = "frontend/unary_session.rs"]
 mod unary_session;
+/// The manifest key of a package's default namespace. Its file has no header.
+pub(crate) const DEFAULT_NAMESPACE: &str = "default";
 // Generated subset of atto-common-source diagnostics.rs
 const E_BANG_KEYWORD_WHITESPACE: &str = "E_BANG_KEYWORD_WHITESPACE";
 const E_REMOVED_RT_FAIL: &str = "E_REMOVED_RT_FAIL";

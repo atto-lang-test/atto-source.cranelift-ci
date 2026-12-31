@@ -1265,10 +1265,15 @@ version = "1.0.0"
 [namespaces]
 "routing.api" = "src/router.atto"
 "routing.internal" = "src/internal.atto"
+default = "src/lib.atto"
 [exports]
 "public/router" = "routing.api"
 "public/internal" = "routing.internal"
 "#,
+    );
+    project.write(
+        "provider/src/lib.atto",
+        "define pub module router as pub fnc twice(int n): int { return n * 3; } end\n",
     );
     project.write(
         "provider/src/internal.atto",
@@ -1287,6 +1292,20 @@ version = "1.0.0"
          pub fnc main(): int { return route.twice(21); }\n",
     );
     let native = invoke("run", &entry);
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(native.stdout, b"42\n");
+    // The package root offers the default namespace and every named one.
+    let from_root = project.write(
+        "app/from-root.atto",
+        "import module router from pkg '@acme.demo.provider';\n\
+         import module routing.api.router as api from pkg '@acme.demo.provider';\n\
+         pub fnc main(): int { return router.twice(10) + api.twice(6); }\n",
+    );
+    let native = invoke("run", &from_root);
     assert!(
         native.status.success(),
         "{}",

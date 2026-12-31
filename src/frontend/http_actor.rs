@@ -203,14 +203,16 @@ fn forwarder(unit: &SourceModule<'_>) -> Result<(String, String), String> {
     let mut p = HttpParser::new(unit.source)?;
     if p.take_word("namespace")? {
         let name = p.name()?;
-        if unit
-            .expected_namespace
-            .is_some_and(|expected| expected != name)
-        {
+        if unit.expected_namespace.is_some_and(|expected| {
+            expected != name || expected == crate::frontend::DEFAULT_NAMESPACE
+        }) {
             return Err(format!("{PROFILE}: package namespace mismatch"));
         }
         p.punct(b';')?;
-    } else if unit.expected_namespace.is_some() {
+    } else if unit
+        .expected_namespace
+        .is_some_and(|expected| expected != crate::frontend::DEFAULT_NAMESPACE)
+    {
         return Err(format!("{PROFILE}: package namespace missing"));
     }
     p.word("define")?;
