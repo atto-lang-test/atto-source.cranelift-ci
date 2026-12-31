@@ -205,7 +205,7 @@ NEGATIVES.update({
 NEGATIVES.update({
     "constructor-uninitialized": "define class C as val int x; pub constructor() {} end pub fnc main():int {val c=new C(); return 42;}",
     "constructor-double-initialized": "define class C as val int x; pub constructor(){self.x=1; self.x=2;} end pub fnc main():int {val c=new C(); return 42;}",
-    "constructor-private": "define class C as val int x; constructor(){self.x=1;} end pub fnc main():int {val c=new C(); return 42;}",
+    "constructor-private": "define class C as val int x; private constructor(){self.x=1;} end pub fnc main():int {val c=new C(); return 42;}",
     "direct-init-outside-constructor": "define class C as val int x=0; pub bad(mut self)():void {self.x=1;return;} end pub fnc main():int{return 42;}",
     "interface-signature-mismatch": "define interface I as value():int; end define class C implements I as pub value():bool{return true;} end pub fnc main():int{return 42;}",
     "interface-nominal-mismatch": "define interface I as value():int; end define class C as pub value():int{return 42;} end pub fnc main():int {val I v=new C(); return 42;}",
