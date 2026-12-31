@@ -686,21 +686,25 @@ impl Parser {
         self.need(")")?;
         Ok(args)
     }
+    fn at_tokens(&self, expected: &[&str]) -> bool {
+        self.tokens
+            .get(self.at..self.at + expected.len())
+            .is_some_and(|tokens| tokens.iter().zip(expected).all(|(token, text)| token == text))
+    }
     fn expr(&mut self, precedence: u8, depth: usize) -> Result<Expr, String> {
         if depth > MAX_DEPTH {
             return Err(error("expression nesting limit"));
         }
-        let mut value = if self.peek() == "self"
-            && self
-                .tokens
-                .get(self.at + 1)
-                .is_some_and(|token| token == ".")
-            && self
-                .tokens
-                .get(self.at + 2)
-                .is_some_and(|token| token == "handle_state")
-        {
-            self.at += 3;
+        // `handle_state(...)` and `self.handle_state(...)` are one intrinsic.
+        let guard = if self.at_tokens(&["self", ".", "handle_state"]) {
+            3
+        } else if self.at_tokens(&["handle_state", "(", "critical", "-"]) {
+            1
+        } else {
+            0
+        };
+        let mut value = if guard != 0 {
+            self.at += guard;
             self.need("(")?;
             self.need("critical")?;
             self.need("-")?;
@@ -6042,6 +6046,15 @@ impl Checker<'_> {
                 }
             }
             Expr::Call(callee, args) => {
+                // Inside an actor the name is the actor's own guard. A call that
+                // is not one is an error, not a function outside the actor.
+                if self.signature.actor.is_some()
+                    && matches!(callee.as_ref(), Expr::Name(name) if name == "handle_state")
+                {
+                    return Err(error(
+                        "E_ACTOR_STATE_GUARD: use handle_state(critical-read |s| -> ...) or handle_state(critical-write |s| -> { ... })",
+                    ));
+                }
                 if matches!(callee.as_ref(), Expr::Name(name) if matches!(name.as_str(), "Some" | "Ok" | "Err"))
                 {
                     return self.expression_expected(scope, expr, None);

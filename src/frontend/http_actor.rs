@@ -505,13 +505,16 @@ pub(crate) fn parse(source: &str, units: &[SourceModule<'_>]) -> Result<Actor, S
             p.punct(b';')?;
             body_name = Some(body);
             actions.push(Action::Body);
-        } else if p.take_word("self")? {
+        } else if matches!(p.0.current, Token::Word(word) if word == "self" || word == "handle_state") {
+            // `self.handle_state(...)` and a bare `handle_state(...)` are one intrinsic.
+            if p.take_word("self")? {
+                p.punct(b'.')?;
+            }
             if !sealed_state || !state_write {
                 return Err(format!(
                     "{PROFILE}: critical write requires declared state.write"
                 ));
             }
-            p.punct(b'.')?;
             p.word("handle_state")?;
             p.punct(b'(')?;
             p.word("critical")?;
@@ -811,6 +814,12 @@ mod tests {
           }
         end"#;
         let actor = parse(source, &[]).expect("canonical sealed state actor");
+        let bare = parse(&source.replace("self.handle_state(", "handle_state("), &[])
+            .expect("bare handle_state is self.handle_state");
+        assert!(matches!(bare.actions.as_slice(), [Action::AddField(0, 1)]));
+        for other in ["imports::handle_state(", "mail.handle_state("] {
+            assert!(parse(&source.replace("self.handle_state(", other), &[]).is_err());
+        }
         assert!(matches!(actor.actions.as_slice(), [Action::AddField(0, 1)]));
         assert!(parse(&source.replace(" using state.write", ""), &[]).is_err());
         assert!(parse(&source.replace("critical-write", "critical-read"), &[]).is_err());
