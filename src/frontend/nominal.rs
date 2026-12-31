@@ -417,9 +417,10 @@ struct Parser {
     in_constructor: bool,
 }
 impl Parser {
-    fn new(source: &str) -> Result<Self, String> {
+    fn new(source: &str, imports: &[LinkedUnit]) -> Result<Self, String> {
+        let modules = imports.iter().map(|unit| unit.local_name.as_str());
         Ok(Self {
-            tokens: lex(source)?,
+            tokens: crate::module_names::normalize(lex(source)?, modules).map_err(error)?,
             at: 0,
             guard_binding: None,
             targets: Vec::new(),
@@ -462,7 +463,7 @@ impl Parser {
             .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
             || !value
                 .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
             || matches!(
                 value,
                 "define"
@@ -2183,7 +2184,7 @@ impl ModuleGraph {
             if let Some(index) = self.libraries.get(&unit.exported_name).copied() {
                 return Ok(index);
             }
-            let mut parsed = Parser::new(&unit.source)?.unit(true, false)?;
+            let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(true, false)?;
             parsed.provider = match unit.exported_name.as_str() {
                 "fs" => Some(cli::Provider::Fs),
                 "http" => Some(cli::Provider::HttpClient),
@@ -2209,7 +2210,7 @@ impl ModuleGraph {
             return Ok(index);
         }
         let module = unit.kind == LinkedImportKind::Module;
-        let mut parsed = Parser::new(&unit.source)?.unit(module, false)?;
+        let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(module, false)?;
         Self::validate_export(&parsed, unit)?;
         parsed.imports = self.imports(&unit.imports)?;
         let index = self.units.len();
@@ -8245,7 +8246,7 @@ fn checked(
     mut report: Option<&mut BorrowReport<'_>>,
 ) -> Result<Option<Program>, String> {
     let mut graph = ModuleGraph::default();
-    let mut root = Parser::new(source)?.unit(false, !require_entry)?;
+    let mut root = Parser::new(source, imports)?.unit(false, !require_entry)?;
     let library_module = root.module.is_some();
     if !require_entry
         && !library_module
@@ -9479,7 +9480,7 @@ mod library_checks {
         let canonical = "use namespace nats.core; pub fnc main(): int { return 0; }";
         let alternate = "namespace nats.core; pub fnc main(): int { return 0; }";
         for source in [canonical, alternate] {
-            let unit = Parser::new(source).unwrap().unit(false, false).unwrap();
+            let unit = Parser::new(source, &[]).unwrap().unit(false, false).unwrap();
             assert_eq!(unit.namespace.as_deref(), Some("nats.core"));
             assert!(check(source, &[]).is_ok());
         }
