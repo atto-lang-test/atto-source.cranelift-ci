@@ -26,7 +26,11 @@ pub(crate) enum ScalarType {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ShiftOp { Left, LogicalRight, ArithmeticRight }
+pub(crate) enum ShiftOp {
+    Left,
+    LogicalRight,
+    ArithmeticRight,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Raw {
@@ -1028,8 +1032,10 @@ impl<'a> Parser<'a> {
     ) -> Result<Raw, String> {
         // Typed val belongs to the checked binding path below. Untyped
         // legacy val retains its existing local representation.
-        while self.peek() == "val" && self.tokens.get(self.at + 1).is_some_and(|t| t != "int")
-                && self.tokens.get(self.at + 2).is_some_and(|t| t != ":") {
+        while self.peek() == "val"
+            && self.tokens.get(self.at + 1).is_some_and(|t| t != "int")
+            && self.tokens.get(self.at + 2).is_some_and(|t| t != ":")
+        {
             let site = self.cover_statement();
             self.need("val")?;
             let typed_text = self.linked_text() && self.eat("String");
@@ -1085,7 +1091,10 @@ impl<'a> Parser<'a> {
             self.need("{")?;
             self.need("}")?;
             self.need("}")?;
-            return Ok(Raw::Call(OVERFLOW_REGION.into(), vec![protected, Raw::Literal(fallback)]));
+            return Ok(Raw::Call(
+                OVERFLOW_REGION.into(),
+                vec![protected, Raw::Literal(fallback)],
+            ));
         }
         let mut guards = (0, 0);
         let visible: Vec<(String, bool)> = params
@@ -1094,7 +1103,11 @@ impl<'a> Parser<'a> {
             .chain(locals.iter().map(|(name, _)| name.clone()))
             .map(|name| (name, false))
             .collect();
-        let flow = self.return_flow(&mut guards, 0, Some((&visible, FUNCTION_LOCAL_LIMIT - locals.len())))?;
+        let flow = self.return_flow(
+            &mut guards,
+            0,
+            Some((&visible, FUNCTION_LOCAL_LIMIT - locals.len())),
+        )?;
         if flow.falls() {
             return Err("E_PIPE_PARSE expected return".into());
         }
@@ -1133,8 +1146,14 @@ impl<'a> Parser<'a> {
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return Err("E_LINK_OVERFLOW_LITERAL".into());
         }
-        let spelling = if negative { format!("-{digits}") } else { digits.to_owned() };
-        let value = spelling.parse::<i64>().map_err(|_| "E_LINK_OVERFLOW_LITERAL")?;
+        let spelling = if negative {
+            format!("-{digits}")
+        } else {
+            digits.to_owned()
+        };
+        let value = spelling
+            .parse::<i64>()
+            .map_err(|_| "E_LINK_OVERFLOW_LITERAL")?;
         self.at += 1;
         Ok(value)
     }
@@ -1447,7 +1466,10 @@ impl<'a> Parser<'a> {
     fn parse_with_index_metadata(self) -> Result<(Vec<Fn>, bool, IndexMetadata), String> {
         self.parse_functions("<eof>")
     }
-    fn parse_functions(mut self, terminator: &str) -> Result<(Vec<Fn>, bool, IndexMetadata), String> {
+    fn parse_functions(
+        mut self,
+        terminator: &str,
+    ) -> Result<(Vec<Fn>, bool, IndexMetadata), String> {
         self.functions(terminator)
     }
     fn functions(&mut self, terminator: &str) -> Result<(Vec<Fn>, bool, IndexMetadata), String> {
@@ -1551,7 +1573,9 @@ pub(crate) const OVERFLOW_REGION: &str = "$closed_overflow_region";
 
 // Shared by both the executable frontend and host library parser.
 pub(crate) fn requires_overflow_recovery(functions: &[Fn]) -> bool {
-    functions.iter().any(|f| matches!(&f.result, Raw::Call(name, _) if name == OVERFLOW_REGION))
+    functions
+        .iter()
+        .any(|f| matches!(&f.result, Raw::Call(name, _) if name == OVERFLOW_REGION))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1562,6 +1586,8 @@ pub(crate) enum LinkedImportKind {
     #[allow(dead_code)]
     Function,
     Module,
+    /// The public declarations of a file that declares no module.
+    Namespace,
 }
 
 pub(crate) struct LinkedUnit {
@@ -1667,6 +1693,9 @@ impl ScalarGraph {
             }
             if local == "main" {
                 return Err("E_LINK_IMPORTED_ENTRY".into());
+            }
+            if *kind == LinkedImportKind::Namespace {
+                return Err("E_LINK_UNSUPPORTED_IMPORT_KIND: importing a file as a namespace needs the nominal front end".into());
             }
             validate_source_envelope(text)?;
             let prefix = format!("$module_{}", self.next_id);

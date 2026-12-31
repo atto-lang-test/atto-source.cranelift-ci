@@ -142,10 +142,17 @@ fn two_modern_import_spelling_guests_compile_to_real_native_clif_and_run() {
 #[test]
 fn explicit_relative_core_folder_is_a_project_module() {
     let project = Project::new();
-    project.write("src/core/utf8_width_v1.atto", "define pub module utf8_width_v1 as pub fnc answer(): int { return 42; } end");
+    project.write(
+        "src/core/utf8_width_v1.atto",
+        "define pub module utf8_width_v1 as pub fnc answer(): int { return 42; } end",
+    );
     let source = project.write("src/core-local.atto", "import module utf8_width_v1 as local from \"./core/utf8_width_v1.atto\";\nfnc main(): int { return local.answer(); }");
     let output = invoke("run", &source);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(output.stdout, b"42\n");
 }
 
@@ -1467,6 +1474,7 @@ routing = "routing"
         project.base.join("spin/src/step.atto"),
         "import module spin from \"./spin.atto\";\n\
         pub fnc increase(int n): int { return n + 1; }\n",
-    ).unwrap();
+    )
+    .unwrap();
     reject_all(&entry, "E_LINK_CYCLIC_IMPORT_UNSUPPORTED");
 }

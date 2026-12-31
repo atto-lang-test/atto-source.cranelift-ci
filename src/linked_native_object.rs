@@ -18,7 +18,11 @@ pub(crate) fn emit_coverage_object(program: &[ScalarFn], sites: usize) -> Result
     if sites == 0 {
         return Err("E_COVERAGE_UNSUPPORTED: the program has no coverage sites".into());
     }
-    emit_object(program, crate::functional_pipelines::LINKED_MAX_ARITY, sites)
+    emit_object(
+        program,
+        crate::functional_pipelines::LINKED_MAX_ARITY,
+        sites,
+    )
 }
 
 pub(super) fn emit_closed_object_with_arity(
@@ -92,7 +96,13 @@ fn emit_object(program: &[ScalarFn], cap: usize, sites: usize) -> Result<Vec<u8>
     };
     for function in program {
         let mut ctx = prepare_function_with_counters(
-            &mut module, program, function, &ids, &signatures, None, counters,
+            &mut module,
+            program,
+            function,
+            &ids,
+            &signatures,
+            None,
+            counters,
         )?;
         module
             .define_function(ids[&function.name], &mut ctx)

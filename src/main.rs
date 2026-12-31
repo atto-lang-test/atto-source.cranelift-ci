@@ -183,6 +183,54 @@ fn run() -> Result<(), String> {
     let mode = argv.next().ok_or(
         "usage: orescranelift run|run-traced|ir|isolate|check|emit-object|emit-hosted-text-object-v1|emit-hosted-http-actor-object-v1|emit-hosted-http-actor-inventory-v1|emit-hosted-nominal-object-v1|check-nominal-source-v1|check-source-http-graph-v1|emit-object-i32|emit-object-static-i32|emit-object-static-i32-scale|emit-object-u64|emit-object-strict|emit-attached-struct-object|emit-contextual-object|emit-durable-counter-object|emit-durable-scalar-object|emit-counted-static-ready-object|emit-sequence-object|emit-sequence-heap32-object-v1|emit-growing-array-object-v1 <file.atto|file.ores> [i64 args...] or hotload-capabilities",
     )?.into_string().map_err(|_| "invalid command mode encoding")?;
+    if mode == "--emit-borrow-report" {
+        let usage = "--emit-borrow-report SOURCE.atto --out REPORT --compiler-git-sha SHA";
+        let args = argv.collect::<Vec<_>>();
+        let [source, out_flag, output, sha_flag, commit] = args.as_slice() else {
+            return Err(usage.into());
+        };
+        let (source, output) = (std::path::Path::new(source), std::path::Path::new(output));
+        if out_flag != "--out"
+            || sha_flag != "--compiler-git-sha"
+            || source
+                .extension()
+                .is_none_or(|extension| extension != "atto")
+        {
+            return Err(usage.into());
+        }
+        let mut bytes = Vec::new();
+        open_source_file(source)?
+            .take(65537)
+            .read_to_end(&mut bytes)
+            .map_err(|err| err.to_string())?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| "invalid source UTF-8")?;
+        if module_link::source_with_import_header(text)?.is_some() {
+            return Err("borrow report currently requires a single-file source graph".into());
+        }
+        let report = nominal_frontend::borrow_report(
+            text,
+            source.to_str().ok_or("invalid source path")?,
+            &orescranelift::sha256::hex_digest(&bytes),
+            commit.to_str().ok_or("invalid compiler identity")?,
+            "cranelift",
+        )?;
+        std::fs::File::create_new(output)
+            .and_then(|mut file| file.write_all(report.as_bytes()))
+            .map_err(|err| err.to_string())?;
+        // Keep a report that covers only part of the source distinguishable
+        // from a complete one without reading every row.
+        let partial = report
+            .lines()
+            .filter(|row| row.contains("\"mirUnavailable\":"))
+            .count();
+        if partial != 0 {
+            eprintln!(
+                "partial borrow report: {partial} of {} functions have no ownership graph",
+                report.lines().count()
+            );
+        }
+        return Ok(());
+    }
     if mode == "emit-actor-bundle-v1" {
         let usage = "emit-actor-bundle-v1 <source.atto> <fresh-directory>";
         let source = std::path::PathBuf::from(argv.next().ok_or(usage)?);
@@ -265,7 +313,10 @@ fn run() -> Result<(), String> {
         std::fs::File::create_new(&map_path)
             .and_then(|mut file| file.write_all(map.as_bytes()))
             .map_err(|e| format!("{}: {e}", map_path.display()))?;
-        return std::io::stdout().lock().write_all(&object).map_err(|e| e.to_string());
+        return std::io::stdout()
+            .lock()
+            .write_all(&object)
+            .map_err(|e| e.to_string());
     }
     // Host-only declaration facts use the same bounded file admission as the
     // ordinary compiler, without creating executable code.
@@ -923,9 +974,7 @@ fn run() -> Result<(), String> {
     } else {
         match frontend::parse(source) {
             Ok(program) => program,
-            Err(original)
-                if has_pure_lane_syntax(source) =>
-            {
+            Err(original) if has_pure_lane_syntax(source) => {
                 // The independent pure parser must share the outer admission gates.
                 frontend::validate_source_envelope(source)?;
                 functional_pipelines::parse(source)

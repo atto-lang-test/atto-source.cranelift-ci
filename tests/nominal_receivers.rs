@@ -120,7 +120,20 @@ fn rejected(source: &str, message: &str) {
     assert!(error.contains(message), "{source}\n{error}");
 }
 
-const NEEDS_WRITE: &str = "exclusive loan requires writable object authority";
+/// Either the object is held by a read-only loan or its place is fixed.
+const NEEDS_WRITE: [&str; 2] = [
+    "E_BORROW: a readonly loan cannot acquire exclusive authority",
+    "E_MUTABILITY: exclusive loan requires writable object authority",
+];
+
+#[track_caller]
+fn denied(source: &str) {
+    let error = compile(source).expect_err(source);
+    assert!(
+        NEEDS_WRITE.iter().any(|message| error.contains(message)),
+        "{source}\n{error}"
+    );
+}
 
 /// One counter whose `bump` is written as `method`, bumped by 2 and then 5.
 fn counter(method: &str) -> String {
@@ -173,7 +186,7 @@ fn a_written_read_only_receiver_is_checked() {
         "pub bump(self)(int by): void { self.put(by); return; }
          put(int by): void { set self.count <- by; return; }",
     ] {
-        rejected(&counter(method), NEEDS_WRITE);
+        denied(&counter(method));
     }
 }
 
@@ -235,15 +248,16 @@ fn writes_through_objects_and_methods_reach_the_caller() {
         o.indirect(4);
         return o.read();
       }";
-    returns(&nested("val", main), 7);
-    rejected(&nested("final", main), NEEDS_WRITE);
+    returns(&nested("val mut", main), 7);
+    denied(&nested("final", main));
+    denied(&nested("val", main));
 }
 
 #[test]
 fn a_read_only_borrow_admits_only_methods_that_change_nothing() {
     let main = |call: &str| {
         nested(
-            "val",
+            "val mut",
             &format!(
                 "fnc look(Outer o): int {{ {call} }}
                  pub fnc main(): int {{
@@ -255,8 +269,8 @@ fn a_read_only_borrow_admits_only_methods_that_change_nothing() {
         )
     };
     returns(&main("return o.read();"), 6);
-    rejected(&main("o.direct(1); return 0;"), NEEDS_WRITE);
-    rejected(&main("o.indirect(1); return 0;"), NEEDS_WRITE);
+    denied(&main("o.direct(1); return 0;"));
+    denied(&main("o.indirect(1); return 0;"));
 }
 
 #[test]
@@ -282,7 +296,7 @@ fn recursive_methods_settle_on_one_receiver() {
         )
     };
     returns(&source("w.down(9)"), 33);
-    rejected(&source("w.even(2)"), NEEDS_WRITE);
+    denied(&source("w.even(2)"));
 }
 
 #[test]
