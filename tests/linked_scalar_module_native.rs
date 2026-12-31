@@ -310,13 +310,19 @@ fn module_imports_preserve_visibility_and_lexical_authority() {
         );
         reject_all(&entry, diagnostic);
     }
+    // A module without `pub` belongs to its package, so a path import may name it.
+    let plain = project.write(
+        "src/plain-module.atto",
+        "import module math from \"./lib/private.atto\";\npub fnc main(): int { return math.run(42); }\n",
+    );
+    let native = invoke("run", &plain);
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    assert_eq!(native.stdout, b"42\n");
     for (name, selector, file, diagnostic) in [
-        (
-            "private-module",
-            "math",
-            "private",
-            "E_LINK_EXPORT_NOT_PUBLIC_OR_MISSING",
-        ),
         (
             "wrong-name",
             "other",
@@ -1258,9 +1264,15 @@ name = "@acme.demo.provider"
 version = "1.0.0"
 [namespaces]
 "routing.api" = "src/router.atto"
+"routing.internal" = "src/internal.atto"
 [exports]
 "public/router" = "routing.api"
+"public/internal" = "routing.internal"
 "#,
+    );
+    project.write(
+        "provider/src/internal.atto",
+        "namespace routing.internal;\ndefine module internal as pub fnc one(): int { return 1; } end\n",
     );
     project.write(
         "provider/src/router.atto",
@@ -1321,6 +1333,11 @@ version = "1.0.0"
         (
             "wrong-module",
             "import module other from pkg \"@acme.demo.provider/public/router\";",
+            "E_LINK_EXPORT_NOT_PUBLIC_OR_MISSING",
+        ),
+        (
+            "plain-module",
+            "import module internal from pkg \"@acme.demo.provider/public/internal\";",
             "E_LINK_EXPORT_NOT_PUBLIC_OR_MISSING",
         ),
         (
