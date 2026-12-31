@@ -3,7 +3,7 @@
 //! All guest expressions are lowered to a typed graph before native emission.
 use crate::functional_pipelines::{LinkedImportKind, LinkedUnit};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 #[path = "nominal_borrow_audit.rs"]
 mod borrow_audit;
@@ -19,12 +19,12 @@ mod cli;
 mod nio;
 pub(crate) use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
 pub(crate) use nio::{BytesOp, NIO_PAIR_SCHEMA, NioOp};
+#[path = "nominal_columns.rs"]
+mod columns;
 #[path = "nominal_enum.rs"]
 mod enums;
 #[path = "nominal_actor.rs"]
 mod generic_actor;
-#[path = "nominal_columns.rs"]
-mod columns;
 #[path = "nominal_inverted.rs"]
 mod inverted;
 #[path = "nominal_mail.rs"]
@@ -346,7 +346,7 @@ fn fails(statement: &Stmt) -> bool {
     match statement {
         Stmt::Throw(_) | Stmt::Panic(_) => true,
         Stmt::If(_, yes, no) => yes.iter().chain(no).any(fails),
-        Stmt::Loop(body) | Stmt::For(_, _, _, body) | Stmt::ForEach(_, _, body) => {
+        Stmt::Loop(body) | Stmt::For(_, _, _, body) | Stmt::ForEach(_, _, _, body) => {
             body.iter().any(fails)
         }
         Stmt::ActorMatch(_, arms) => arms.iter().any(|arm| arm.2.iter().any(fails)),
@@ -2365,7 +2365,7 @@ impl Ty {
     pub(crate) fn persistent_array_element(self) -> bool {
         matches!(
             self,
-            Self::Int | Self::Bool | Self::Bytes | Self::Channel(_)
+            Self::Int | Self::Bool | Self::Enum(_) | Self::Bytes | Self::Channel(_)
         )
     }
     fn owner(self) -> bool {
@@ -4420,6 +4420,9 @@ struct Checker<'a> {
     state_initialized: HashSet<usize>,
     /// Inside the `init` of a general actor.
     in_init: bool,
+    /// Array fields the current state loan reads: their local, and whether
+    /// the loan may write them.
+    state_arrays: BTreeMap<usize, (usize, bool)>,
     state_guard: Option<(String, bool)>,
     actor_member_stack: Vec<String>,
     member_effects: Option<(bool, bool)>,
@@ -5168,7 +5171,7 @@ impl Checker<'_> {
         self.state_taken.clear();
         let lowered = (|| {
             let mut guard_scope = scope.clone();
-            let (instructions, returned) = self.statements(&mut guard_scope, body)?;
+            let (body, returned) = self.statements(&mut guard_scope, body)?;
             if returned {
                 return Err(error("critical state arm cannot return from receive"));
             }
@@ -5194,6 +5197,8 @@ impl Checker<'_> {
             }
             Self::merge_moves(scope, &guard_scope);
             let ty = output.ty;
+            let mut instructions = self.bind_state_arrays();
+            instructions.extend(body);
             let value = Value::StateGuard(instructions, Box::new(output.value));
             Ok(if ty.owner() {
                 TypedValue::owned(ty, value)
@@ -7640,6 +7645,12 @@ impl Checker<'_> {
                                 let rhs = self
                                     .expression_expected(scope, value, Some(ty))?
                                     .expect(ty, ty.owner())?;
+                                let root = Some(MAX_LOCALS + index);
+                                if scope.values().any(|binding| binding.loan_root == root) {
+                                    return Err(error(
+                                        "E_BORROW: a borrowed state field cannot be replaced",
+                                    ));
+                                }
                                 result.push(Instruction::Eval(
                                     self.generic_state_set(index, ty, rhs)?.value,
                                 ));
@@ -8506,6 +8517,7 @@ fn checked(
             state_taken: HashSet::new(),
             state_initialized: HashSet::new(),
             in_init: false,
+            state_arrays: BTreeMap::new(),
             state_guard: None,
             actor_member_stack: Vec::new(),
             member_effects: None,
@@ -9650,7 +9662,10 @@ mod library_checks {
         let canonical = "use namespace nats.core; pub fnc main(): int { return 0; }";
         let alternate = "namespace nats.core; pub fnc main(): int { return 0; }";
         for source in [canonical, alternate] {
-            let unit = Parser::new(source, &[]).unwrap().unit(false, false).unwrap();
+            let unit = Parser::new(source, &[])
+                .unwrap()
+                .unit(false, false)
+                .unwrap();
             assert_eq!(unit.namespace.as_deref(), Some("nats.core"));
             assert!(check(source, &[]).is_ok());
         }
