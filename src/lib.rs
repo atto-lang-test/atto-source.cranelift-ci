@@ -50,6 +50,8 @@ pub use compiler_artifact_store::{
     session::{Build, NativeSession},
 };
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod module_names;
 // Host-only linked scalar compiler, not enabled by the default CLI cache.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "functional_pipelines_host.rs"]
