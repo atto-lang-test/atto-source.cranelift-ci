@@ -1,13 +1,12 @@
-//! `emit-coverage-object-v1`: the closed scalar AOT object with one counter
-//! per atto.tool-hooks.v1 site, and the atto-coverage v1 map naming them.
+//! `emit-coverage-object-v1` (closed scalar) and `emit-coverage-nominal-object-v1`
+//! (classes, matches, loops): the ordinary AOT object with one counter per
+//! atto.tool-hooks.v1 site, and the atto-coverage v1 map naming them.
 use crate::functional_pipelines::{
     CoverSite, Fn, Raw, contains_tuple_for_aot, parse_cli_linked_native, parse_coverage_native,
 };
-use crate::{index_declarations_v1::logical_unit, linked_native};
+use crate::{index_declarations_v1::logical_unit, linked_native, nominal_frontend, nominal_native};
 use orescranelift::sha256::hex_digest;
 use std::fmt::Write;
-
-const CONFIG: &str = "atto-coverage-config-v1;mode=full;backend=atto-source.cranelift;target=native-scalar-object;site-keys=checked-ordinal-v1;counter-abi=atto_cov_counters_v1";
 
 /// Visit every probe; `keep` renumbers it, or removes it by returning `None`.
 fn probes(value: &mut Raw, keep: &mut impl FnMut(u32) -> Option<u32>) {
@@ -122,39 +121,152 @@ pub(crate) fn emit(
     let (plain, named) = parse_cli_linked_native(source)?;
     admits(&plain, named)?;
     let object = linked_native::emit_coverage_object(&functions, sites.len())?;
+    // The scalar parser keeps no positions: 0:0 is the map's "unknown".
+    let rows = sites
+        .iter()
+        .map(|site| (site.key.as_str(), site.kind, site.function.as_str(), 0, 0));
+    let map = map(source, unit, &object, COVERAGE_CONFIG, "scalar", rows)?;
+    Ok((object, map))
+}
+
+/// The nominal program with its sites. Without counters it is exactly the
+/// program that `emit-hosted-nominal-object-v1` compiles.
+fn instrument_nominal(
+    source: &str,
+    unit: &str,
+) -> Result<(nominal_frontend::Program, Vec<nominal_frontend::CoverSite>), String> {
+    if !logical_unit(unit) {
+        return Err("invalid logical unit".into());
+    }
+    // Coverage never accepts more than the ordinary command does.
+    let plain = nominal_native::emit(&nominal_frontend::parse(source, &[])?)?;
+    let (program, sites) = nominal_frontend::parse_covered(source)?;
+    if nominal_native::emit_uncounted(&program)? != plain {
+        return Err("E_COVERAGE_INVENTORY: counters changed the program (compiler bug)".into());
+    }
+    Ok((program, sites))
+}
+
+/// Call counters for `emit-profile-nominal-object-v1`: three for each source
+/// function, in the order of the map (atto-profiler CALL_COUNTS_V1).
+pub(crate) fn emit_calls(source: &str, unit: &str) -> Result<(Vec<u8>, String), String> {
+    let (program, sites) = instrument_nominal(source, unit)?;
+    let entries = nominal_frontend::entry_sites(&program, &sites);
+    let mut order: Vec<usize> = (0..sites.len())
+        .filter(|&i| sites[i].kind == "function")
+        .collect();
+    order.sort_unstable_by(|&a, &b| sites[a].key.cmp(&sites[b].key));
+    if order.windows(2).any(|w| sites[w[0]].key == sites[w[1]].key) {
+        return Err("E_PROFILE_UNSUPPORTED: two functions share a name and arity".into());
+    }
+    if order.len() > PROFILE_MAX_FUNCTIONS {
+        return Err(format!(
+            "E_PROFILE_UNSUPPORTED: more than {PROFILE_MAX_FUNCTIONS} functions"
+        ));
+    }
+    let mut row_of = vec![None; sites.len()];
+    for (row, &site) in order.iter().enumerate() {
+        row_of[site] = Some(row as u32);
+    }
+    let rows: Vec<Option<u32>> = entries.iter().map(|e| e.and_then(|e| row_of[e])).collect();
+    // A function without counters would read as "never called".
+    let mut placed: Vec<u32> = rows.iter().flatten().copied().collect();
+    placed.sort_unstable();
+    if !placed.iter().copied().eq(0..order.len() as u32) {
+        return Err("E_PROFILE_INVENTORY: a function has no counters (compiler bug)".into());
+    }
+    let object = nominal_native::emit_profiled(&program, &rows)?;
+    let sites = order.iter().map(|&i| {
+        let site = &sites[i];
+        let key = site.key.as_str();
+        (key, site.kind, key, site.line, site.column)
+    });
+    let map = map(source, unit, &object, PROFILE_CONFIG, "nominal", sites)?;
+    Ok((object, map))
+}
+
+/// As `emit`, for the nominal lane (`emit-hosted-nominal-object-v1`).
+pub(crate) fn emit_nominal(source: &str, unit: &str) -> Result<(Vec<u8>, String), String> {
+    let (program, sites) = instrument_nominal(source, unit)?;
+    let mut order: Vec<usize> = (0..sites.len()).collect();
+    order.sort_unstable_by(|&a, &b| sites[a].key.cmp(&sites[b].key));
+    if order.windows(2).any(|w| sites[w[0]].key == sites[w[1]].key) {
+        return Err("E_COVERAGE_UNSUPPORTED: two functions share a name and arity".into());
+    }
+    let mut rank = vec![0; sites.len()];
+    for (position, &site) in order.iter().enumerate() {
+        rank[site] = position as u32;
+    }
+    let object = nominal_native::emit_covered(&program, &rank)?;
+    let rows = order.iter().map(|&i| {
+        let site = &sites[i];
+        (
+            site.key.as_str(),
+            site.kind,
+            site.function.as_str(),
+            site.line,
+            site.column,
+        )
+    });
+    let map = map(source, unit, &object, COVERAGE_CONFIG, "nominal", rows)?;
+    Ok((object, map))
+}
+
+/// The most rows of one CALL_COUNTS_V1 snapshot.
+const PROFILE_MAX_FUNCTIONS: usize = 512;
+/// The configuration that a map is bound to, before and after the target.
+type Config = (&'static str, &'static str);
+const COVERAGE_CONFIG: Config = (
+    "atto-coverage-config-v1;mode=full",
+    "counter-abi=atto_cov_counters_v1",
+);
+const PROFILE_CONFIG: Config = (
+    "atto-profile-config-v1;mode=calls",
+    "counter-abi=atto_prof_calls_v1",
+);
+
+/// The atto-coverage v1 map. Row `i` names counter `i`, or for call counts
+/// the counters `3 * i` (entered), `3 * i + 1` (normal) and `3 * i + 2`
+/// (exceptional).
+fn map<'a>(
+    source: &str,
+    unit: &str,
+    object: &[u8],
+    (mode, abi): Config,
+    lane: &str,
+    rows: impl Iterator<Item = (&'a str, &'a str, &'a str, usize, usize)>,
+) -> Result<String, String> {
+    let config = format!(
+        "{mode};backend=atto-source.cranelift;target=native-{lane}-object;site-keys=checked-ordinal-v1;{abi}"
+    );
     let compiler = std::env::current_exe()
         .and_then(std::fs::read)
         .map_err(|e| format!("cannot bind coverage to the compiler executable: {e}"))?;
     let unit = unit.replace('"', "\\\"");
     let mut map = format!(
-        r#"{{"version":1,"build":{{"source_tree":"sha256:{}","artifact_sha256":"{}","compiler_sha256":"{}","config_sha256":"{}","backend":"atto-source.cranelift","target":"{}-scalar-object"}},"sites":["#,
+        r#"{{"version":1,"build":{{"source_tree":"sha256:{}","artifact_sha256":"{}","compiler_sha256":"{}","config_sha256":"{}","backend":"atto-source.cranelift","target":"{}-{lane}-object"}},"sites":["#,
         hex_digest(source.as_bytes()),
-        hex_digest(&object),
+        hex_digest(object),
         hex_digest(&compiler),
-        hex_digest(CONFIG.as_bytes()),
+        hex_digest(config.as_bytes()),
         std::env::consts::ARCH,
     );
-    // The scalar parser keeps no positions: 0:0 is the map's "unknown".
-    for (i, site) in sites.iter().enumerate() {
+    for (i, (key, kind, function, line, column)) in rows.enumerate() {
         let comma = if i == 0 { "" } else { "," };
         write!(
             map,
-            r#"{comma}{{"semantic_id":"{unit}::{}","kind":"{}","symbol":"{}","file":"{unit}","line":0,"column":0}}"#,
-            site.key, site.kind, site.function
+            r#"{comma}{{"semantic_id":"{unit}::{key}","kind":"{kind}","symbol":"{function}","file":"{unit}","line":{line},"column":{column}}}"#
         )
         .map_err(|e| e.to_string())?;
     }
     map.push_str("]}\n");
-    Ok((object, map))
+    Ok(map)
 }
 
 /// `--instrument-capabilities` (schema atto.tool-hooks.capabilities.v1).
 pub(crate) fn capabilities() -> String {
-    const UNSUPPORTED: [&str; 24] = [
-        "fn.exit.normal",
-        "fn.exit.throw",
+    const UNSUPPORTED: [&str; 21] = [
         "fn.exit.raise",
-        "fn.exit.panic",
         "fn.exit.cancel",
         "alloc",
         "free",
@@ -177,7 +289,10 @@ pub(crate) fn capabilities() -> String {
         "boundary.db",
     ];
     let mut hooks = String::from(
-        r#"    "fn.enter": {"index": "partial", "coverage": "supported", "*": "unsupported"},
+        r#"    "fn.enter": {"index": "partial", "coverage": "supported", "profiler": "supported", "*": "unsupported"},
+    "fn.exit.normal": {"profiler": "supported", "*": "unsupported"},
+    "fn.exit.throw": {"profiler": "partial", "*": "unsupported"},
+    "fn.exit.panic": {"profiler": "partial", "*": "unsupported"},
     "stmt": {"coverage": "supported", "*": "unsupported"},
     "branch.arm": {"coverage": "supported", "*": "unsupported"},
     "branch.else_implicit": {"coverage": "supported", "*": "unsupported"},
@@ -192,12 +307,12 @@ pub(crate) fn capabilities() -> String {
   "backend": "atto-source.cranelift",
   "compiler_version": "{}",
   "contract": "atto.tool-hooks.v1",
-  "scope": "native scalar objects; index facts cover closed scalar declarations and calls, are position-free, and export no statement sites or guards; coverage compiles counters into the AOT object of a single closed int/bool source (declarations, set, if, return, direct calls) and refuses imports, try, match, conditional returns, tuples, structs and actors with E_COVERAGE_UNSUPPORTED; no profiler, debugger or tracer probes are emitted",
-  "flags": {{"index": "--index-facts-v1 SOURCE.atto UNIT", "coverage": "emit-coverage-object-v1 SOURCE.atto UNIT MAP.json"}},
+  "scope": "native scalar and nominal objects; index facts cover closed scalar declarations and calls, are position-free, and export no statement sites or guards; coverage compiles counters into the AOT object of one closed source: int/bool programs (emit-coverage-object-v1), and nominal programs with classes, enums, options, loops and match (emit-coverage-nominal-object-v1); it refuses imports, actors, tasks, try, generic declarations and match inside an expression with E_COVERAGE_UNSUPPORTED; the profiler counts calls, normal exits and failing exits of the same nominal programs (emit-profile-nominal-object-v1), without telling a throw from a checked failure; no debugger or tracer probes are emitted",
+  "flags": {{"index": "--index-facts-v1 SOURCE.atto UNIT", "coverage": "emit-coverage-object-v1 SOURCE.atto UNIT MAP.json", "profiler": "emit-profile-nominal-object-v1 SOURCE.atto UNIT MAP.json"}},
   "tools": {{
     "index": {{"modes": ["aot"], "level": "L1"}},
     "coverage": {{"modes": ["aot"], "level": "L1"}},
-    "profiler": {{"modes": [], "level": "L0"}},
+    "profiler": {{"modes": ["aot"], "level": "L1"}},
     "debugger": {{"modes": [], "level": "L0"}},
     "tracer": {{"modes": [], "level": "L0"}}
   }},

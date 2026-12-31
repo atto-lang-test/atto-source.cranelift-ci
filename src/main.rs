@@ -237,6 +237,38 @@ fn run() -> Result<(), String> {
         }
         return Ok(());
     }
+    if mode == "emit-native-actor-image-v1" {
+        let usage =
+            "emit-native-actor-image-v1 <source.atto> <new-object-file> [new-manifest-file]";
+        let source = std::path::PathBuf::from(argv.next().ok_or(usage)?);
+        let output = std::path::PathBuf::from(argv.next().ok_or(usage)?);
+        let manifest = argv.next().map(std::path::PathBuf::from);
+        if argv.next().is_some() || source.extension().is_none_or(|ext| ext != "atto") {
+            return Err(usage.into());
+        }
+        let mut text = String::new();
+        open_source_file(&source)?
+            .take(65537)
+            .read_to_string(&mut text)
+            .map_err(|e| e.to_string())?;
+        use orescranelift::actor_scalar_profile_v1::{emit_native_image, native_image_manifest};
+        let object = emit_native_image(&text)?;
+        let names = native_image_manifest(&text)?;
+        // Nothing is created unless the whole image compiled. Never overwrite.
+        let create = |path: &std::path::Path, bytes: &[u8]| {
+            std::fs::File::create_new(path)
+                .and_then(|mut file| file.write_all(bytes))
+                .map_err(|e| format!("{}: {e}", path.display()))
+        };
+        create(&output, &object)?;
+        if let Some(path) = manifest {
+            // Leave both files or neither.
+            create(&path, names.as_bytes()).inspect_err(|_| {
+                let _ = std::fs::remove_file(&output);
+            })?;
+        }
+        return Ok(());
+    }
     if mode == "emit-actor-bundle-v1" {
         let usage = "emit-actor-bundle-v1 <source.atto> <fresh-directory>";
         let source = std::path::PathBuf::from(argv.next().ok_or(usage)?);
@@ -285,8 +317,11 @@ fn run() -> Result<(), String> {
             .write_all(coverage_v1::capabilities().as_bytes())
             .map_err(|e| e.to_string());
     }
-    if mode == "emit-coverage-object-v1" {
-        let usage = "emit-coverage-object-v1 <source.atto> <logical-unit> <new-map.json>";
+    if mode == "emit-coverage-object-v1"
+        || mode == "emit-coverage-nominal-object-v1"
+        || mode == "emit-profile-nominal-object-v1"
+    {
+        let usage = "emit-coverage-object-v1|emit-coverage-nominal-object-v1|emit-profile-nominal-object-v1 <source.atto> <logical-unit> <new-map.json>";
         let path = std::path::PathBuf::from(argv.next().ok_or(usage)?);
         let unit = argv.next().ok_or(usage)?.into_string().map_err(|_| usage)?;
         let map_path = std::path::PathBuf::from(argv.next().ok_or(usage)?);
@@ -304,17 +339,23 @@ fn run() -> Result<(), String> {
         if module_link::source_with_import_header(&source)?.is_some() {
             return Err("E_COVERAGE_UNSUPPORTED: imported modules are not instrumented".into());
         }
-        let (object, map) = coverage_v1::emit(&source, &unit, |functions, named| {
-            if selects_linked_lane(&source, functions, named) {
-                return Ok(());
-            }
-            match frontend::parse(&source) {
-                Err(_) if has_pure_lane_syntax(&source) => {
-                    functional_pipelines::parse(&source).map(drop)
+        let (object, map) = if mode == "emit-coverage-nominal-object-v1" {
+            coverage_v1::emit_nominal(&source, &unit)?
+        } else if mode == "emit-profile-nominal-object-v1" {
+            coverage_v1::emit_calls(&source, &unit)?
+        } else {
+            coverage_v1::emit(&source, &unit, |functions, named| {
+                if selects_linked_lane(&source, functions, named) {
+                    return Ok(());
                 }
-                parsed => parsed.map(drop),
-            }
-        })?;
+                match frontend::parse(&source) {
+                    Err(_) if has_pure_lane_syntax(&source) => {
+                        functional_pipelines::parse(&source).map(drop)
+                    }
+                    parsed => parsed.map(drop),
+                }
+            })?
+        };
         // Never overwrite: a map belongs to exactly one object.
         std::fs::File::create_new(&map_path)
             .and_then(|mut file| file.write_all(map.as_bytes()))

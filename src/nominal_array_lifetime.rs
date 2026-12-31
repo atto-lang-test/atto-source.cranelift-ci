@@ -62,7 +62,10 @@ fn walk_code<'a>(code: &'a [Instruction], visit: &mut dyn FnMut(Node<'a>)) {
                 walk_code(yes, visit);
                 walk_code(no, visit);
             }
-            Instruction::Break | Instruction::Continue | Instruction::Return(None) => {}
+            Instruction::Break
+            | Instruction::Continue
+            | Instruction::Cover(..)
+            | Instruction::Return(None) => {}
         }
     }
 }
