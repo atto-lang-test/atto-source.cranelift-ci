@@ -773,6 +773,7 @@ impl Checker<'_> {
             external_reads: HashSet::new(),
             uses_pop: false,
             uses_codepoints: false,
+            uses_split: false,
             uses_array_set: false,
             serve_callbacks: HashSet::new(),
             claimed_http: false,
@@ -859,6 +860,7 @@ impl Checker<'_> {
         self.uses_cli = true;
         self.uses_pop |= inner.uses_pop;
         self.uses_codepoints |= inner.uses_codepoints;
+        self.uses_split |= inner.uses_split;
         self.uses_array_set |= inner.uses_array_set;
         let spawns_tasks = !inner.tasks.is_empty();
         self.tasks.extend(inner.tasks);

@@ -2450,6 +2450,9 @@ pub(crate) enum Value {
     TextCodepoints(Box<Value>),
     TextFromCodepoints(i64, Box<Value>),
     StartsWith(Box<Value>, Box<Value>),
+    TextContains(Box<Value>, Box<Value>),
+    /// The parts of a String between a separator, as a new Array<String>.
+    TextSplit(Box<Value>, Box<Value>),
     ArrayNew(Vec<Value>),
     Product(i64, Vec<Value>),
     ProductIndex(i64, usize, Box<Value>, Box<Value>),
@@ -2559,6 +2562,7 @@ pub(crate) struct Program {
     pub(crate) uses_nio: bool,
     pub(crate) uses_pop: bool,
     pub(crate) uses_codepoints: bool,
+    pub(crate) uses_split: bool,
     pub(crate) uses_array_set: bool,
     pub(crate) actors: Vec<ActorSignature>,
     pub(crate) tasks: Vec<TaskSignature>,
@@ -4373,6 +4377,7 @@ struct Checker<'a> {
     external_reads: HashSet<usize>,
     uses_pop: bool,
     uses_codepoints: bool,
+    uses_split: bool,
     uses_array_set: bool,
     serve_callbacks: HashSet<usize>,
     claimed_http: bool,
@@ -6791,6 +6796,28 @@ impl Checker<'_> {
                             Value::StartsWith(Box::new(receiver.value), Box::new(prefix)),
                         ));
                     }
+                    if receiver.ty == Ty::Text
+                        && matches!(name.as_str(), "contains_literal" | "split_literal")
+                    {
+                        let [other] = args else {
+                            return Err(error(format!("{name} arity")));
+                        };
+                        let other = self.expression(scope, other)?.expect(Ty::Text, false)?;
+                        let (receiver, other) = (Box::new(receiver.value), Box::new(other));
+                        self.uses_text = true;
+                        if name == "contains_literal" {
+                            return Ok(TypedValue::plain(
+                                Ty::Bool,
+                                Value::TextContains(receiver, other),
+                            ));
+                        }
+                        self.uses_arrays = true;
+                        self.uses_split = true;
+                        return Ok(TypedValue::owned(
+                            self.declarations.array_type(Ty::Text),
+                            Value::TextSplit(receiver, other),
+                        ));
+                    }
                     if receiver.ty == Ty::Text && name == "replace_literal" {
                         let [needle, replacement] = args else {
                             return Err(error("replace_literal arity"));
@@ -8457,6 +8484,7 @@ fn checked(
     let mut tasks = Vec::new();
     let mut uses_pop = false;
     let mut uses_codepoints = false;
+    let mut uses_split = false;
     let mut uses_array_set = false;
     let mut serve_callbacks = HashSet::new();
     let mut scheduled = HashSet::new();
@@ -8485,6 +8513,7 @@ fn checked(
             external_reads: HashSet::new(),
             uses_pop: false,
             uses_codepoints: false,
+            uses_split: false,
             uses_array_set: false,
             serve_callbacks: HashSet::new(),
             claimed_http: false,
@@ -8615,6 +8644,7 @@ fn checked(
         }
         uses_pop |= checker.uses_pop;
         uses_codepoints |= checker.uses_codepoints;
+        uses_split |= checker.uses_split;
         uses_array_set |= checker.uses_array_set;
         serve_callbacks.extend(checker.serve_callbacks);
     }
@@ -8655,6 +8685,7 @@ fn checked(
         uses_nio,
         uses_pop,
         uses_codepoints,
+        uses_split,
         uses_array_set,
         actors: declarations.actors,
         tasks,

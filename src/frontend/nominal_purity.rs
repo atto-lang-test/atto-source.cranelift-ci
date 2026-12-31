@@ -86,6 +86,8 @@ impl<'a> Effects<'a> {
             | Value::ToText(_, operand) => self.value(operand),
             Value::Binary(_, left, right)
             | Value::StartsWith(left, right)
+            | Value::TextContains(left, right)
+            | Value::TextSplit(left, right)
             | Value::ProductIndex(_, _, left, right)
             | Value::ArrayGet(left, right)
             | Value::ArrayGetCopy(_, left, right)

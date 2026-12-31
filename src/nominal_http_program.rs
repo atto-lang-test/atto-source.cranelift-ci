@@ -2338,7 +2338,9 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
         | Guest::SumUnwrapOr(_, lhs, rhs)
         | Guest::ArrayAdd(lhs, rhs, _)
         | Guest::FlatArrayAdd(_, lhs, rhs)
-        | Guest::StartsWith(lhs, rhs) => {
+        | Guest::StartsWith(lhs, rhs)
+        | Guest::TextContains(lhs, rhs)
+        | Guest::TextSplit(lhs, rhs) => {
             local_reads(lhs, reads);
             local_reads(rhs, reads);
         }
@@ -3771,7 +3773,9 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
         | Guest::SumUnwrapOr(_, a, b)
         | Guest::ArrayAdd(a, b, _)
         | Guest::FlatArrayAdd(_, a, b)
-        | Guest::StartsWith(a, b) => {
+        | Guest::StartsWith(a, b)
+        | Guest::TextContains(a, b)
+        | Guest::TextSplit(a, b) => {
             http_expression_ops(a, ops);
             http_expression_ops(b, ops);
         }
