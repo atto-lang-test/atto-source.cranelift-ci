@@ -5,11 +5,11 @@
 #![cfg(unix)]
 
 use orescranelift::actor_scalar_profile_v1::{
-    ActorGenerationV1, ActorImageV1, ScalarActorV1, UpgradeStatus, emit_image, emit_upgrade_image,
-    fnv1a64,
+    emit_image, emit_upgrade_image, fnv1a64, ActorGenerationV1, ActorImageV1, ScalarActorV1,
+    UpgradeStatus,
 };
 use std::{
-    ffi::{CString, c_void},
+    ffi::{c_void, CString},
     os::unix::ffi::OsStrExt,
     process::Command,
     rc::Rc,
@@ -878,5 +878,53 @@ fn state_is_reached_only_through_guards() {
                 Ok(_) => panic!("compiled: {source}"),
             }
         }
+    }
+}
+
+#[test]
+fn a_hook_that_declares_state_effects_declares_every_guard_it_uses() {
+    let actor = |start: &str, receive: &str| {
+        format!(
+            "define serial actor C as let int a = 0; \
+             on_start(): void {start} {{ self.handle_state(critical-write |s| -> {{ s.a = 4; }}); return; }} \
+             receive(ActorMail<int> mail): void {receive} {{ \
+             self.handle_state(critical-write |s| -> {{ s.a = s.a + mail.value; }}); \
+             self.send(self.handle_state(critical-read |s| -> s.a)); return; }} end"
+        )
+    };
+    for (start, receive) in [
+        ("", ""),
+        ("using state.write", ""),
+        (
+            "using state.read, state.write",
+            "using state.write, state.read",
+        ),
+    ] {
+        let code = ActorGenerationV1::compile_jit(&actor(start, receive)).unwrap();
+        assert_eq!(deliver(&mut ScalarActorV1::spawn(code).unwrap(), 3), 7);
+    }
+    for (start, receive, needle) in [
+        (
+            "using state.read",
+            "",
+            "E_STATE_EFFECT: on_start uses critical-write and must declare 'using state.write'",
+        ),
+        (
+            "",
+            "using state.write",
+            "E_STATE_EFFECT: receive uses critical-read and must declare 'using state.read'",
+        ),
+        (
+            "using state.write, state.write",
+            "",
+            "duplicate function effect 'state.write'",
+        ),
+        ("using state.own", "", "unknown function effect 'state.own'"),
+        ("using", "", "expected `state`"),
+    ] {
+        let error = ActorGenerationV1::compile_jit(&actor(start, receive))
+            .err()
+            .unwrap();
+        assert!(error.contains(needle), "{start} / {receive}: {error}");
     }
 }

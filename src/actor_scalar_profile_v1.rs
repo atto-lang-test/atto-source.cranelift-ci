@@ -25,6 +25,7 @@
 //! sent expression reads state with
 //! `self.handle_state(critical-read |s| -> <expr>)`. One message runs at a time
 //! on one thread, so a guard takes no lock.
+//! A hook may declare its guards: `on_start(): void using state.write {`.
 //!
 //! Each right-hand side is rewritten (`s.f` -> parameter `f`,
 //! `mail.value` -> parameter `value`) into an ordinary scalar function
@@ -1157,6 +1158,8 @@ fn parse_actor(source: &str) -> Result<ActorDecl, String> {
             c.expect_punct(p)?;
         }
         c.expect_word("void")?;
+        let effects = state_effects(&mut c)?;
+        let body = c.at;
         c.expect_punct(b'{')?;
         while let Some(Tok::Field(_)) = c.peek() {
             write_guard(&mut c, &fields, false, &mut start)?;
@@ -1164,6 +1167,7 @@ fn parse_actor(source: &str) -> Result<ActorDecl, String> {
         c.expect_word("return")?;
         c.expect_punct(b';')?;
         c.expect_punct(b'}')?;
+        check_state_effects(effects, &c.toks[body..c.at], "on_start")?;
     }
     skip_blocks(&mut c, &mut blocks);
     c.expect_word("receive")?;
@@ -1177,6 +1181,8 @@ fn parse_actor(source: &str) -> Result<ActorDecl, String> {
         c.expect_punct(p)?;
     }
     c.expect_word("void")?;
+    let effects = state_effects(&mut c)?;
+    let body = c.at;
     c.expect_punct(b'{')?;
     let mut receive = Vec::new();
     let mut send = None;
@@ -1198,6 +1204,7 @@ fn parse_actor(source: &str) -> Result<ActorDecl, String> {
     c.expect_word("return")?;
     c.expect_punct(b';')?;
     c.expect_punct(b'}')?;
+    check_state_effects(effects, &c.toks[body..c.at], "receive")?;
     skip_blocks(&mut c, &mut blocks);
     let rest = c.at;
     let literals: Vec<Option<i64>> = fields
@@ -1260,6 +1267,49 @@ fn skip_blocks(c: &mut Cursor, blocks: &mut Vec<usize>) {
         }
         c.at += 1;
     }
+}
+
+/// `using state.read, state.write` after a hook's result: the guard kinds it allows.
+fn state_effects(c: &mut Cursor) -> Result<Option<Vec<String>>, String> {
+    if !c.word("using") {
+        return Ok(None);
+    }
+    let mut declared = Vec::new();
+    loop {
+        c.expect_word("state")?;
+        c.expect_punct(b'.')?;
+        let mode = c.ident()?;
+        if mode != "read" && mode != "write" {
+            return Err(deny(&format!("unknown function effect 'state.{mode}'")));
+        }
+        if declared.contains(&mode) {
+            return Err(deny(&format!("duplicate function effect 'state.{mode}'")));
+        }
+        declared.push(mode);
+        if !c.punct(b',') {
+            return Ok(Some(declared));
+        }
+    }
+}
+
+/// A hook that declares its effects declares every guard kind in its `body`.
+fn check_state_effects(
+    declared: Option<Vec<String>>,
+    body: &[Tok],
+    hook: &str,
+) -> Result<(), String> {
+    let Some(declared) = declared else {
+        return Ok(());
+    };
+    for mode in ["write", "read"] {
+        let guard = Tok::Word(format!("critical-{mode}"));
+        if body.contains(&guard) && !declared.iter().any(|d| d == mode) {
+            return Err(format!(
+                "E_STATE_EFFECT: {hook} uses critical-{mode} and must declare 'using state.{mode}'"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn sealed(member: &str) -> String {
