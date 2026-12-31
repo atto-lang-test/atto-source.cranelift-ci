@@ -17,7 +17,7 @@ pub(crate) use http::HttpOp;
 mod cli;
 #[path = "nominal_coverage.rs"]
 mod coverage;
-pub(crate) use coverage::parse_covered;
+pub(crate) use coverage::{CoverSite, entry_sites, parse_covered};
 #[path = "nominal_nio.rs"]
 mod nio;
 pub(crate) use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
