@@ -1,10 +1,10 @@
 //! Host storage for the shared Atto counter. The caller owns the lifetime
 //! and worker slots. Guest handle admission and import lowering are separate.
+use std::sync::OnceLock;
 use std::sync::atomic::{
     AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::OnceLock;
 
 #[repr(align(128))]
 struct Cell(AtomicU64);

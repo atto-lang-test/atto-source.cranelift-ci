@@ -105,10 +105,7 @@ impl<const A: usize, const L: usize, const C: usize> ReadyLanes<A, L, C> {
     }
 
     fn matches(a: &Actor, t: Ticket, phase: Phase, lane: usize) -> bool {
-        t.generation != 0
-            && a.generation == t.generation
-            && a.phase == phase
-            && a.lane == lane
+        t.generation != 0 && a.generation == t.generation && a.phase == phase && a.lane == lane
     }
 
     /// Advisory snapshot only. The caller must release the snapshot lock
@@ -203,7 +200,9 @@ impl<const A: usize, const L: usize, const C: usize> ReadyLanes<A, L, C> {
             }
             for entry in &q.entries[..q.len] {
                 let Some(t) = entry else { return None };
-                let Some(a) = actors.get(t.actor) else { return None };
+                let Some(a) = actors.get(t.actor) else {
+                    return None;
+                };
                 if seen[t.actor] || !Self::matches(a, *t, Phase::Ready, lane) {
                     return None;
                 }

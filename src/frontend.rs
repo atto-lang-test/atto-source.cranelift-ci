@@ -7023,10 +7023,7 @@ end"#;
         let decl = "define model Classifier as Dense(784, 512) ReLU() Dense(512, 10) end";
         let error = parse(decl).unwrap_err();
         assert!(error.contains("DECL_KIND_UNSUPPORTED: model"), "{error}");
-        assert!(
-            error.contains("nominal/ownership lowering"),
-            "{error}"
-        );
+        assert!(error.contains("nominal/ownership lowering"), "{error}");
 
         // The full marketing snippet (model declaration plus the
         // ml.trainer/ml.pipeline sketch) must also fail closed. The model

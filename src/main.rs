@@ -6,18 +6,18 @@ mod actor_isolation_access_v1;
 #[path = "../actor-aot/profile.rs"]
 mod actor_profile;
 mod backend;
-#[cfg(target_has_atomic = "64")]
-#[path = "../shared/counter_v1/mod.rs"]
-mod counter;
-#[cfg(target_has_atomic = "64")]
-mod hosted_counter;
 mod callable_metadata_plan_v1;
 mod closed_metadata_scalar_v1;
 mod counted_static_ready;
+#[cfg(target_has_atomic = "64")]
+#[path = "../shared/counter_v1/mod.rs"]
+mod counter;
 mod coverage_v1;
 pub mod critical_gate;
 mod frontend;
 mod guarded_i32;
+#[cfg(target_has_atomic = "64")]
+mod hosted_counter;
 #[path = "frontend/sequence_native.rs"]
 mod sequence_frontend;
 mod sequence_native;

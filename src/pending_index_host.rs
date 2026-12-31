@@ -226,7 +226,11 @@ mod tests {
                     seed ^= seed << 5;
                     let id = seed as usize % N;
                     if id != target {
-                        if seed & 128 == 0 { p.insert(id); } else { p.remove(id); }
+                        if seed & 128 == 0 {
+                            p.insert(id);
+                        } else {
+                            p.remove(id);
+                        }
                     }
                 }
                 let selected = p.candidate().unwrap();
@@ -236,7 +240,10 @@ mod tests {
                     break;
                 }
             }
-            assert!(selected_target, "continuously pending target starved: {target}");
+            assert!(
+                selected_target,
+                "continuously pending target starved: {target}"
+            );
         }
     }
 

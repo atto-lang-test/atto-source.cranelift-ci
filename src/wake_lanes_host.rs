@@ -4,8 +4,8 @@
 //! Ticket-only calls snapshot and release the slot before taking a lane gate.
 
 use crate::pending_index_host::PendingIndex;
-use crate::ready_lanes_host::{Phase as QueuePhase, ReadyLanes};
 pub use crate::ready_lanes_host::Ticket;
+use crate::ready_lanes_host::{Phase as QueuePhase, ReadyLanes};
 use std::sync::{Mutex, MutexGuard};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -126,7 +126,9 @@ impl<const A: usize, const L: usize, const C: usize, const W: usize> WakeLanes<A
         };
         let mut index = lock(index);
         let mut s = lock(slot);
-        if !Self::exact(&s, t) || s.phase != Phase::Ready || s.lane != lane
+        if !Self::exact(&s, t)
+            || s.phase != Phase::Ready
+            || s.lane != lane
             || !self.queue.claim(t, lane)
         {
             return false;
@@ -149,8 +151,11 @@ impl<const A: usize, const L: usize, const C: usize, const W: usize> WakeLanes<A
             (&mut *high, &mut *low)
         };
         let mut s = lock(&self.slots[t.actor]);
-        if !Self::exact(&s, t) || s.phase != Phase::Ready || s.lane != from
-            || dst.candidate().is_some() || !self.queue.transfer(t, from, to)
+        if !Self::exact(&s, t)
+            || s.phase != Phase::Ready
+            || s.lane != from
+            || dst.candidate().is_some()
+            || !self.queue.transfer(t, from, to)
         {
             return false;
         }
@@ -196,7 +201,9 @@ impl<const A: usize, const L: usize, const C: usize, const W: usize> WakeLanes<A
         };
         let mut index = lock(index);
         let mut s = lock(slot);
-        if !Self::exact(&s, t) || s.phase != Phase::Armed || s.lane != lane
+        if !Self::exact(&s, t)
+            || s.phase != Phase::Armed
+            || s.lane != lane
             || !self.queue.finish(t, lane)
         {
             return false;
@@ -251,8 +258,10 @@ impl<const A: usize, const L: usize, const C: usize, const W: usize> WakeLanes<A
         };
         let _index = lock(index);
         let mut s = lock(slot);
-        if !Self::exact(&s, t) || !matches!(s.phase, Phase::Running | Phase::Armed)
-            || s.lane != lane || !self.queue.finish(t, lane)
+        if !Self::exact(&s, t)
+            || !matches!(s.phase, Phase::Running | Phase::Armed)
+            || s.lane != lane
+            || !self.queue.finish(t, lane)
         {
             return false;
         }
@@ -289,7 +298,9 @@ impl<const A: usize, const L: usize, const C: usize, const W: usize> WakeLanes<A
         for (id, slot) in self.slots.iter().enumerate() {
             let s = lock(slot);
             let owner = &owners[id];
-            if s.lane >= L || owner.generation != s.generation || owner.lane != s.lane
+            if s.lane >= L
+                || owner.generation != s.generation
+                || owner.lane != s.lane
                 || (s.phase != Phase::Idle && s.generation == 0)
             {
                 return false;
