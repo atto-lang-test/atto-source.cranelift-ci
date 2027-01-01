@@ -128,7 +128,11 @@ fn open_source_file(path: &std::path::Path) -> Result<std::fs::File, String> {
 }
 
 fn has_pure_lane_syntax(source: &str) -> bool {
-    source.contains("|>") || source.contains("<|") || source.contains(": int ->")
+    source.contains("|>")
+        || source.contains("<|")
+        || [": int ->", ": i64 ->", ": int64 ->"]
+            .iter()
+            .any(|arrow| source.contains(arrow))
 }
 
 // Which completely parsed .atto sources use the linked scalar graph rather
