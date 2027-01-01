@@ -1,11 +1,10 @@
-// The tasks of a receive clean up too, and the receive ends after them.
-// signal: TERM
-// out: waiting
-// out: inner closed
-// out: outer closing
-// out: receive closed
-// out: outer closed
+// flags: --carriers 1
+// flags: --carriers 4
+// stop: waiting
 // exit: 143
+// order: waiting | inner closed | outer closing | receive closed | outer closed
+// never: WRONG
+// The tasks of a receive clean up too, newest first, and the receive ends after them.
 define actor A as
   susp receive(ActorMail<int> mail): void {
     defer stdio.println("receive closed");
