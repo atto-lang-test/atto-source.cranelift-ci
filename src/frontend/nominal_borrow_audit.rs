@@ -77,6 +77,8 @@ pub(super) struct Audit {
     pub(super) next_bind_from: Option<usize>,
     loops: Vec<LoopEdge>,
     handlers: Vec<Handler>,
+    /// The local that holds the message of a receive, which no name owns.
+    message: Option<usize>,
     unavailable: Option<String>,
 }
 impl Audit {
@@ -100,6 +102,7 @@ impl Audit {
             next_bind_from: None,
             loops: Vec::new(),
             handlers: Vec::new(),
+            message: None,
             unavailable: None,
         }
     }
@@ -273,6 +276,25 @@ impl Audit {
         self.push(Op::Move(owner, into));
         self.pending_moves.push((binding.index, into));
     }
+    /// A receive owns its message of type `ty`, which is in `local`.
+    pub(super) fn message(&mut self, local: usize, ty: Ty) {
+        if ty.owner() {
+            self.bind(local, ty, Access::Own, None);
+            self.message = Some(local);
+        }
+    }
+    pub(super) fn read_message(&mut self) {
+        if let Some(local) = self.message {
+            self.push(Op::Read(Self::owner(local)));
+        }
+    }
+    pub(super) fn take_message(&mut self) {
+        if let Some(local) = self.message {
+            let into = self.fresh_owner();
+            self.push(Op::Move(Self::owner(local), into));
+            self.pending_moves.push((local, into));
+        }
+    }
     pub(super) fn take_task_result(&mut self, binding: &Binding) {
         if let Some(&result) = self.task_results.get(&binding.index) {
             let into = self.fresh_owner();
@@ -415,6 +437,9 @@ impl Audit {
     pub(super) fn return_scope(&mut self, scope: &Scope) {
         self.statement_end();
         self.cleanup(scope, &Scope::new(), false);
+        if let Some(local) = self.message {
+            self.push(Op::Drop(Self::owner(local)));
+        }
         self.push(Op::Return);
         self.current = None;
     }
