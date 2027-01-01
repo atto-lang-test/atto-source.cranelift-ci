@@ -650,6 +650,22 @@ fn is_minimum_magnitude(token: &str) -> bool {
             .is_ok_and(|digits| digits.parse() == Ok(i64::MIN.unsigned_abs()))
 }
 
+/// The ownership operator that starts here, and the declaration to write in its
+/// place on a parameter. Operators are written at call sites only (atto-spec,
+/// decision of 2026-12-31).
+fn signature_operator(token: &str, next: Option<&str>) -> Option<(&'static str, &'static str)> {
+    const TAKEN: &str = "'rebind T x', or 'mut T x' to write through it";
+    Some(match (token, next) {
+        ("borrow!", Some("mut")) => ("borrow! mut", "'mut T x'"),
+        ("borrow!", _) => ("borrow!", "'T x'"),
+        ("take!", _) => ("take!", TAKEN),
+        ("move", Some("!")) => ("move!", TAKEN),
+        ("share!", _) => ("share!", "'Shared<T> x'"),
+        ("copy!", _) => ("copy!", "'T x' and copy at the call"),
+        ("copy!!", _) => ("copy!!", "'T x' and copy at the call"),
+        _ => return None,
+    })
+}
 impl Parser {
     fn new(source: &str, imports: &[LinkedUnit]) -> Result<Self, String> {
         Self::with_modules(source, imports, std::iter::empty())
@@ -869,17 +885,16 @@ impl Parser {
             lifetime: None,
         })
     }
-    /// `Type name` or `name: Type`. Both declare the same parameter. An owned
-    /// one may also be written `Type mut name`.
-    fn typed_name(&mut self, owned: bool) -> Result<(TypeSyntax, String), String> {
+    /// `Type name` or `name: Type`. Both declare the same parameter.
+    fn typed_name(&mut self) -> Result<(TypeSyntax, String), String> {
         if self.tokens.get(self.at + 1).is_some_and(|next| next == ":") {
             let name = self.name()?;
             self.need(":")?;
             return Ok((self.ty(0)?, name));
         }
         let ty = self.ty(0)?;
-        if self.eat("mut") && !owned {
-            return Err(error("post-type mut requires explicit owned formal"));
+        if self.peek() == "mut" {
+            return Err(error("write mut before the parameter type"));
         }
         Ok((ty, self.name()?))
     }
@@ -921,25 +936,20 @@ impl Parser {
                     && token(self, 1) != Some(":")
                     && !matches!(token(self, 2), Some("," | ")") | None);
                 self.at += usize::from(rebind);
-                let loan = if self.eat("borrow!") {
-                    if self.eat("mut") {
-                        Loan::BorrowMut
-                    } else {
-                        Loan::Borrow
-                    }
-                } else if self.eat("mut") {
+                // `take! T x`, `take! x: T` and `x: take! T`.
+                let typed = 2 * usize::from(token(self, 1) == Some(":"));
+                let at = token(self, typed).unwrap_or_default();
+                if let Some((operator, instead)) = signature_operator(at, token(self, typed + 1)) {
+                    return Err(error(format!(
+                        "E_SIGNATURE: {operator} belongs at the call, not on a parameter; write {instead}"
+                    )));
+                }
+                let loan = if self.eat("mut") {
                     Loan::BorrowMut
-                } else if self.eat("take!") {
-                    Loan::Take
                 } else {
                     Loan::Default
                 };
-                if rebind && matches!(loan, Loan::Borrow | Loan::Take) {
-                    return Err(error(
-                        "an ownership operator belongs at the call, not in a rebind parameter",
-                    ));
-                }
-                let (ty, name) = self.typed_name(loan == Loan::Take)?;
+                let (ty, name) = self.typed_name()?;
                 params.push(Parameter {
                     name,
                     ty,
@@ -3359,6 +3369,9 @@ pub(crate) enum Ty {
     Enum(usize),
     /// An enum with fields: an immutable record.
     Data(usize),
+    /// An enum with a field that has an owner, such as an object, an array or the
+    /// enum itself. It owns its fields, so it has one owner too.
+    Owning(usize),
     /// The `as r` view of one matched variant.
     EnumCase(usize, usize),
     /// A reserved actor that has not been spawned.
@@ -3421,6 +3434,7 @@ impl Ty {
                 | Self::Array(_)
                 | Self::Option(_)
                 | Self::Result(_)
+                | Self::Owning(_)
                 | Self::Slot(_)
                 | Self::Future(_)
                 | Self::HttpExchange
@@ -3679,6 +3693,7 @@ pub(crate) struct ArrayFreeTypes {
     classes: Vec<Vec<bool>>,
     options: Vec<bool>,
     results: Vec<bool>,
+    enums: Vec<bool>,
 }
 impl ArrayFreeTypes {
     pub(crate) fn ty(&self, ty: Ty) -> bool {
@@ -3689,6 +3704,7 @@ impl ArrayFreeTypes {
             Ty::Class(class) => self.class(class),
             Ty::Option(index) => self.options.get(index).is_some_and(|free| *free),
             Ty::Result(index) => self.results.get(index).is_some_and(|free| *free),
+            Ty::Data(id) | Ty::Owning(id) => self.enums.get(id).is_some_and(|free| *free),
             _ => false,
         }
     }
@@ -4080,6 +4096,7 @@ impl Declarations {
                 .collect(),
             options: vec![true; options.len()],
             results: vec![true; results.len()],
+            enums: vec![true; self.enums.len()],
         };
         loop {
             let next = ArrayFreeTypes {
@@ -4092,6 +4109,9 @@ impl Declarations {
                 results: results
                     .iter()
                     .map(|(ok, failure)| free.ty(*ok) && free.ty(*failure))
+                    .collect(),
+                enums: (0..self.enums.len())
+                    .map(|id| self.enum_fields(id).all(|field| free.ty(field)))
                     .collect(),
             };
             if next == free {
@@ -4492,6 +4512,7 @@ impl Declarations {
                         | Ty::Array(_)
                         | Ty::Option(_)
                         | Ty::Result(_)
+                        | Ty::Owning(_)
                         | Ty::Interface(_)
                         | Ty::Function(_)
                         | Ty::Future(_)
@@ -4877,7 +4898,7 @@ impl Declarations {
     fn formal(param: Parameter, ty: Ty, copy: bool) -> Option<Formal> {
         let mut declared = param.loan;
         if !ty.owner() {
-            // `take! T value` and `mut T value` take a copy of a scalar.
+            // `rebind T value` and `mut T value` take a copy of a scalar.
             if declared != Loan::Default && !(copy && declared != Loan::Borrow) {
                 return None;
             }
@@ -6406,11 +6427,6 @@ impl<'d> Checker<'d> {
             let formal = &formals[slot];
             let before = self.suspension_count;
             let loan = formal.loan_for(arg);
-            if loan != formal.loan
-                && let Some(audit) = &mut self.audit
-            {
-                audit.unsupported("transfer into a parameter that only borrows");
-            }
             let value = self.call_argument(scope, arg, formal, synchronous)?;
             if prior_loan && before != self.suspension_count {
                 return Err(error(
@@ -6453,6 +6469,13 @@ impl<'d> Checker<'d> {
         {
             return Err(error("duplicate, shadowed or excessive local"));
         }
+        // A local that holds a socket owns it, so it may read and write. A
+        // parameter does what its signature says.
+        let flavor = if ty.nio_capability() && self.locals >= self.signature.params.len() {
+            BindingFlavor::MutableValue
+        } else {
+            flavor
+        };
         let index = self.locals;
         self.locals += 1;
         self.local_types.push(ty);
@@ -6806,10 +6829,11 @@ impl<'d> Checker<'d> {
         self.protect(scope, body, &cleanup, Some(handle), result)
     }
     /// `return p` of a local that owns its value means `return take! p`, also
-    /// inside `Some`, `Ok` or `Err` and in the arms of a conditional or `match`. The
+    /// inside `Some`, `Ok`, `Err` or the variant of an enum, and in the arms of a
+    /// conditional or `match`. The
     /// local ends here, so the caller can only receive ownership. A borrowed
     /// name stays as it is and is rejected by the owned result.
-    fn returned(scope: &Scope, value: &Expr) -> Expr {
+    fn returned(&self, scope: &Scope, value: &Expr) -> Expr {
         match value {
             Expr::Name(name)
                 if scope
@@ -6821,13 +6845,24 @@ impl<'d> Checker<'d> {
             Expr::Call(callee, args) if matches!(callee.as_ref(), Expr::Name(name) if matches!(name.as_str(), "Some" | "Ok" | "Err")) => {
                 Expr::Call(
                     callee.clone(),
-                    args.iter().map(|arg| Self::returned(scope, arg)).collect(),
+                    args.iter().map(|arg| self.returned(scope, arg)).collect(),
                 )
             }
+            Expr::Variant(callee, fields) if self.names_variant(scope, callee) => Expr::Variant(
+                callee.clone(),
+                fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), self.returned(scope, value)))
+                    .collect(),
+            ),
+            Expr::Call(callee, args) if self.names_variant(scope, callee) => Expr::Call(
+                callee.clone(),
+                args.iter().map(|arg| self.returned(scope, arg)).collect(),
+            ),
             Expr::Choose(condition, yes, no) => Expr::Choose(
                 condition.clone(),
-                Box::new(Self::returned(scope, yes)),
-                Box::new(Self::returned(scope, no)),
+                Box::new(self.returned(scope, yes)),
+                Box::new(self.returned(scope, no)),
             ),
             // An arm binds names of its own, so its scope decides.
             Expr::Match(result, subject, arms) => Expr::Match(
@@ -6849,6 +6884,11 @@ impl<'d> Checker<'d> {
             ),
             _ => value.clone(),
         }
+    }
+    /// `Tree.Node` where `Tree` is an enum.
+    fn names_variant(&self, scope: &Scope, callee: &Expr) -> bool {
+        matches!(callee, Expr::Member(owner, _)
+            if matches!(self.enum_of(scope, owner), Ok(Some(_))))
     }
     fn consume(&mut self, scope: &mut Scope, name: &str) -> Result<TypedValue, String> {
         // Recorded first, so that the graph shows a second move as well.
@@ -6971,7 +7011,8 @@ impl<'d> Checker<'d> {
             | Ty::Text
             | Ty::Enum(_)
             | Ty::Class(_)
-            | Ty::Shared(_) => true,
+            | Ty::Shared(_)
+            | Ty::Owning(_) => true,
             Ty::Array(kind) => self.exchangeable(self.declarations.array_element(kind)),
             Ty::Option(_) => self
                 .declarations
@@ -7048,7 +7089,7 @@ impl<'d> Checker<'d> {
         if let Expr::Prefix(marker, value) = expr
             && marker == "return"
         {
-            let value = Self::returned(scope, value);
+            let value = self.returned(scope, value);
             return self.expression_expected(scope, &value, expected);
         }
         if let Some(value) = self.open_variant(scope, expr, expected)? {
@@ -7744,7 +7785,11 @@ impl<'d> Checker<'d> {
                     && let Ok(binding) = Self::local(scope, local)
                     && let Ty::EnumCase(id, ordinal) = binding.ty
                 {
-                    return self.enum_case_member(id, ordinal, binding.index, name);
+                    let binding = binding.clone();
+                    if let Some(root) = binding.loan_root {
+                        self.temporary_loans.insert(root);
+                    }
+                    return self.enum_case_member(id, ordinal, &binding, name);
                 }
                 if let Some(value) = self.pipe_mail_member(scope, receiver, name, false)? {
                     return Ok(value);
@@ -8340,6 +8385,11 @@ impl<'d> Checker<'d> {
                     }
                     return Err(error("binary operand type mismatch"));
                 }
+                if matches!(lhs.ty, Ty::Owning(_)) {
+                    return Err(error(
+                        "E_EQUALITY: an enum that holds an object, an array or itself cannot be compared yet; use match",
+                    ));
+                }
                 if let ("==" | "eq" | "!=" | "neq", Ty::Data(id)) = (op.as_str(), lhs.ty) {
                     let equal = matches!(op.as_str(), "==" | "eq");
                     return self.enum_equality(id, equal, lhs.value, rhs.value);
@@ -8557,7 +8607,7 @@ impl<'d> Checker<'d> {
                 _ => None,
             });
             self.site = last.or(self.site);
-            let result = result.map(|value| Self::returned(&member_scope, &value));
+            let result = result.map(|value| self.returned(&member_scope, &value));
             let value = match result {
                 Some(value) => self
                     .expression_expected(&mut member_scope, &value, Some(result_ty))?
@@ -9489,7 +9539,7 @@ impl<'d> Checker<'d> {
                     || (!field.mutable && (matches!(field.ty, Ty::Channel(_)) || matches!(field.ty, Ty::Array(array) if self.declarations.array_element(array).persistent_array_element())))
             }),
             Ty::Option(_) => self.declarations.byte_option_schema(ty).is_some(),
-            Ty::Interface(_) | Ty::Function(_) | Ty::Shared(_) | Ty::Result(_) => false,
+            Ty::Interface(_) | Ty::Function(_) | Ty::Shared(_) | Ty::Result(_) | Ty::Owning(_) => false,
             _ => true,
         }
         };
@@ -9731,6 +9781,23 @@ impl<'d> Checker<'d> {
             Expr::Choose(condition, yes, no) => [condition, yes, no]
                 .iter()
                 .any(|part| Self::expression_may_use(part, name)),
+            Expr::Type(_) => false,
+            Expr::Cover(_, value) => Self::expression_may_use(value, name),
+            Expr::Variant(callee, fields) => {
+                Self::expression_may_use(callee, name)
+                    || fields
+                        .iter()
+                        .any(|(_, value)| Self::expression_may_use(value, name))
+            }
+            Expr::Match(_, subject, arms) => {
+                Self::expression_may_use(subject, name)
+                    || arms.iter().any(|(pattern, arm)| {
+                        Self::expression_may_use(arm, name)
+                            || pattern
+                                .guard()
+                                .is_some_and(|guard| Self::expression_may_use(guard, name))
+                    })
+            }
             _ => true,
         }
     }
@@ -10552,7 +10619,7 @@ impl<'d> Checker<'d> {
                         Some(value) => {
                             let value = self.expression_expected(
                                 scope,
-                                &Self::returned(scope, value),
+                                &self.returned(scope, value),
                                 Some(self.signature.result),
                             )?;
                             Some(
@@ -11475,11 +11542,11 @@ mod library_checks {
             await process.sleep_async(10);
             return p.value;
           }
-          susp fnc take_later(take! Parcel p): int {
+          susp fnc take_later(rebind Parcel p): int {
             await process.sleep_async(10);
             return p.value;
           }
-          fnc combine(borrow! Parcel p, int n): int { return p.value + n; }
+          fnc combine(Parcel p, int n): int { return p.value + n; }
         "#;
         let main = |body: &str| format!("{decl} pub susp fnc main(): int {{ {body} }}");
         for body in [
@@ -11622,7 +11689,7 @@ mod library_checks {
         let report = |body: &str| {
             borrow_report(
                 &format!(
-                    "define class Parcel as pub val int value; end fnc eat(take! Parcel p): int {{ return p.value; }} fnc risky(): int {{ throw! new Error(\"x\"); }} pub susp fnc main(): int {{ {body} }}"
+                    "define class Parcel as pub val int value; end fnc eat(rebind Parcel p): int {{ return p.value; }} fnc risky(): int {{ throw! new Error(\"x\"); }} pub susp fnc main(): int {{ {body} }}"
                 ),
                 "source.atto",
                 &"a".repeat(64),
@@ -11658,7 +11725,7 @@ mod library_checks {
     #[test]
     fn borrow_report_drops_condition_moves_on_both_arms() {
         let report = borrow_report(
-            "define class Parcel as pub val int value; end fnc eat(take! Parcel p): bool { return p.value eq 21; } pub fnc main(): int { val p = new Parcel(21); if eat(take! p) do return 42; fi return 0; }",
+            "define class Parcel as pub val int value; end fnc eat(rebind Parcel p): bool { return p.value eq 21; } pub fnc main(): int { val p = new Parcel(21); if eat(take! p) do return 42; fi return 0; }",
             "source.atto",
             &"a".repeat(64),
             &"b".repeat(40),
@@ -11861,7 +11928,7 @@ mod library_checks {
             define class Item as pub val int value; end
             fnc combine(int first, int second): int { return first*10+second; }
             fnc read(Item first, Item second): int { return first.value+second.value; }
-            fnc consume(take! Item first, Item second): int { return first.value+second.value; }
+            fnc consume(rebind Item first, Item second): int { return first.value+second.value; }
         "#;
         let source = |body: &str| format!("{declarations} pub fnc main(): int {{ {body} }}");
         for body in [
@@ -12181,11 +12248,11 @@ mod library_checks {
             set target.value <- 42;
             return;
           }
-          fnc inspect(borrow! Cell target): int { return target.value; }
-          fnc conflict(mut Cell target, borrow! Cell other): int {
+          fnc inspect(Cell target): int { return target.value; }
+          fnc conflict(mut Cell target, Cell other): int {
             return target.value + other.value;
           }
-          fnc reverse(borrow! Cell other, mut Cell target): int {
+          fnc reverse(Cell other, mut Cell target): int {
             return target.value + other.value;
           }
         "#;
@@ -12302,7 +12369,7 @@ mod library_checks {
         assert!(diagnostic.contains("E_OWNERSHIP"), "{diagnostic}");
         let independent_future = format!(
             r#"{declarations}
-              fnc response(mut Cell target, take! HttpExchange mut exchange): Future<void> {{
+              fnc response(mut Cell target, rebind mut HttpExchange exchange): Future<void> {{
                 set target.value <- 42;
                 return exchange.respond(200, "text/plain", "ok");
               }}
@@ -12535,11 +12602,70 @@ pub susp fnc main() -> int {
         }
         assert!(
             check(
-                "susp fnc bad(borrow! NioReader input): void { await input.close_async(); }",
+                "susp fnc bad(NioReader input): void { await input.close_async(); }",
                 &[]
             )
             .is_err()
         );
+    }
+    #[test]
+    fn reading_or_writing_a_socket_parameter_needs_mut() {
+        let read = "val b = await input.read_owned_bytes_async(8); b.close();";
+        let write = "await output.write_owned_bytes_async(Bytes.empty());";
+        let both =
+            "val b = await c.read_owned_bytes_async(8); await c.write_owned_bytes_async(take! b);";
+        let close = |name: &str| format!("await {name}.close_async();");
+        let split = "val (input, output) = c.split();";
+        let in_task = format!(
+            "val t = task<int> {{ {read} {} return 0; }}; await t;",
+            close("input")
+        );
+        let cases = [
+            ("NioReader input", format!("{read} {}", close("input"))),
+            ("NioWriter output", format!("{write} {}", close("output"))),
+            ("NioConnection c", format!("{both} {}", close("c"))),
+            ("NioReader input", in_task),
+        ];
+        for (parameter, body) in &cases {
+            let source =
+                |mode: &str| format!("susp fnc use_it({mode} {parameter}): void {{ {body} }}");
+            let accepted = check(&source("mut"), &[]);
+            assert!(accepted.is_ok(), "{body}: {accepted:?}");
+            let refused = check(&source("rebind"), &[]).unwrap_err();
+            assert!(refused.contains("E_MUTABILITY"), "{body}: {refused}");
+        }
+        // Closing and splitting consume the socket, so `rebind` is enough. The
+        // halves of a split and an accepted connection are locals that own them.
+        let halves = format!(
+            "{split} {read} {write} {} {}",
+            close("input"),
+            close("output")
+        );
+        for (parameter, body) in [
+            ("rebind NioReader input", close("input")),
+            ("rebind NioConnection c", close("c")),
+            ("rebind NioConnection c", halves),
+        ] {
+            let source = format!("susp fnc use_it({parameter}): void {{ {body} }}");
+            assert!(
+                check(&source, &[]).is_ok(),
+                "{body}: {:?}",
+                check(&source, &[])
+            );
+        }
+        for declared in ["val", "let"] {
+            let source = format!(
+                "pub susp fnc main(): int {{ val l = await network.listen_async(\"127.0.0.1\", 0);
+                 {declared} c = await l.accept_async(); {both} {} {} return 0; }}",
+                close("c"),
+                close("l")
+            );
+            assert!(
+                check(&source, &[]).is_ok(),
+                "{declared}: {:?}",
+                check(&source, &[])
+            );
+        }
     }
     #[test]
     fn explicit_shared_val_loans_keep_rooted_read_only_permission() {
