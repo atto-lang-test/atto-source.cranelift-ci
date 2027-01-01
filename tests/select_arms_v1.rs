@@ -5,7 +5,8 @@ use std::process::Command;
 #[test]
 fn corpus() {
     let text = include_str!("select_arms_v1/corpus.txt");
-    let dir = std::env::temp_dir().join(format!("atto-cranelift-select-arms-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("atto-cranelift-select-arms-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let (mut ran, mut rejected) = (0, 0);
     for record in text.split("=== ").skip(1) {
@@ -19,14 +20,20 @@ fn corpus() {
             .arg(&path)
             .output()
             .unwrap();
-        let (stdout, stderr) = (String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr),
+        );
         if let Some(value) = expect.strip_prefix("result ") {
             assert!(run.status.success(), "{name}: {stderr}");
             assert_eq!(stdout.trim(), value, "{name}");
             ran += 1;
             continue;
         }
-        assert!(!run.status.success() && stdout.is_empty(), "{name}: {stdout}");
+        assert!(
+            !run.status.success() && stdout.is_empty(),
+            "{name}: {stdout}"
+        );
         if expect.starts_with("reject") {
             assert!(stderr.contains(output.trim_end()), "{name}: {stderr}");
             rejected += 1;
@@ -36,5 +43,8 @@ fn corpus() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
-    assert!(ran >= 40 && rejected >= 60, "corpus is truncated: {ran} {rejected}");
+    assert!(
+        ran >= 40 && rejected >= 60,
+        "corpus is truncated: {ran} {rejected}"
+    );
 }

@@ -1346,6 +1346,8 @@ fn portable_jsonl(args: &[std::ffi::OsString]) -> i32 {
 mod native_session;
 
 mod machine_v1;
+// Vendored byte for byte, so it keeps its own formatting.
+#[rustfmt::skip]
 mod select_arms_v1;
 
 fn main() {
