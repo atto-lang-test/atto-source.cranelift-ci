@@ -389,6 +389,10 @@ enum Copy {
 struct Expander {
     /// Imports of each unit, by local name.
     imports: Vec<HashMap<String, usize>>,
+    named: Vec<namespace::Named>,
+    /// Copies of functions of other files, by the unit that calls each: the name
+    /// used there, and the unit and name of the copy.
+    called: Vec<(usize, String, (usize, String))>,
     reach: Vec<Reach>,
     /// Classes, interfaces and enums that are not generic, and whether each is
     /// public.
@@ -430,6 +434,9 @@ pub(super) fn expand(units: &mut [RawUnit]) -> Result<(), String> {
             }
         }
     }
+    for (unit, local, copy) in expander.called {
+        units[unit].named.functions.insert(local, copy);
+    }
     Ok(())
 }
 
@@ -437,6 +444,7 @@ impl Expander {
     /// Moves the generic declarations out of `unit` and records its types.
     fn declare(&mut self, index: usize, unit: &mut RawUnit) -> Result<(), String> {
         self.imports.push(unit.imports.clone());
+        self.named.push(unit.named.clone());
         self.reach.push(unit.reach.clone());
         let key = |name: &str| (index, name.to_owned());
         let (generic_interfaces, plain): (Vec<_>, Vec<_>) = std::mem::take(&mut unit.interfaces)
@@ -537,27 +545,39 @@ impl Expander {
     fn place(&self, unit: usize, path: &[String]) -> Option<(usize, String)> {
         match path {
             [name] => {
-                let home = self.home(unit, name, |unit| {
+                let named = self.named[unit].types.get(name);
+                Some(self.home(unit, name, named, |unit| {
                     let key = (unit, name.clone());
                     self.types.contains_key(&key)
                         || self.actors.contains(&key)
                         || self.classes.contains_key(&key)
                         || self.interfaces.contains_key(&key)
-                });
-                Some((home, name.clone()))
+                }))
             }
             [module, name] => Some((*self.imports[unit].get(module)?, name.clone())),
             path => placed_name(path).ok()?,
         }
     }
-    /// The unit whose declaration `name` means in `unit`.
-    fn home(&self, unit: usize, name: &str, declares: impl Fn(usize) -> bool) -> usize {
-        if declares(unit) || self.imports[unit].contains_key(name) {
-            return unit;
+    /// The unit and name of the declaration that `name` means in `unit`, where
+    /// `named` is an import of that one declaration.
+    fn home(
+        &self,
+        unit: usize,
+        name: &str,
+        named: Option<&(usize, String)>,
+        declares: impl Fn(usize) -> bool,
+    ) -> (usize, String) {
+        let own = declares(unit);
+        if let (false, Some(target)) = (own, named) {
+            return target.clone();
         }
-        (0..self.reach.len())
-            .find(|owner| declares(*owner) && self.reaches(*owner, name, unit))
-            .unwrap_or(unit)
+        let mut owner = unit;
+        if !own && !self.imports[unit].contains_key(name) {
+            owner = (0..self.reach.len())
+                .find(|owner| declares(*owner) && self.reaches(*owner, name, unit))
+                .unwrap_or(unit);
+        }
+        (owner, name.to_owned())
     }
     fn reaches(&self, owner: usize, name: &str, unit: usize) -> bool {
         owner == unit || self.reach[owner].shares(name, &self.reach[unit])
@@ -642,11 +662,11 @@ impl Expander {
         };
         let place = match path.as_slice() {
             [name] => {
-                let home = self.home(unit, name, |unit| {
+                let named = self.named[unit].functions.get(name);
+                Some(self.home(unit, name, named, |unit| {
                     let key = (unit, name.clone(), arity);
                     self.functions.contains_key(&key) || self.plain.contains(&key)
-                });
-                Some((home, name.clone()))
+                }))
             }
             path => self.place(unit, path),
         };
@@ -668,7 +688,7 @@ impl Expander {
                 "E_GENERIC: write the type arguments of {name}; they are not inferred yet"
             )));
         };
-        if !self.reaches(owner, name, unit) && !function.public {
+        if !self.reaches(owner, &function.name, unit) && !function.public {
             return Err(error("private imported function"));
         }
         let mut function = function.clone();
@@ -677,6 +697,12 @@ impl Expander {
         }
         let (copy, arguments) =
             self.bind(unit, &function.name, &function.type_parameters, &arguments)?;
+        // `f<int>` of another file, under the name it has here.
+        let local = format!("{name}{}", &copy[function.name.len()..]);
+        if owner != unit && path.len() == 1 {
+            let copy = (owner, copy.clone());
+            self.called.push((unit, local.clone(), copy));
+        }
         if self.is_new((owner, copy.clone(), Some(arity)))? {
             function.name.clone_from(&copy);
             function.type_parameters.clear();
@@ -689,7 +715,7 @@ impl Expander {
             })?;
             self.queue.push_back((owner, Copy::Function(function)));
         }
-        *name = copy;
+        *name = local;
         Ok(())
     }
     fn is_new(&mut self, key: (usize, String, Option<usize>)) -> Result<bool, String> {

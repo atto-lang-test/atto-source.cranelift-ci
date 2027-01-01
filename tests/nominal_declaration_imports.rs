@@ -1,0 +1,217 @@
+//! `import class Foo from "./x.atto"` and the other kinds bind one declaration
+//! of a file, or of a published namespace of another package (atto-spec
+//! 2026-12-31-module-import-visibility).
+#[path = "support/nominal_guest.rs"]
+mod nominal_guest;
+use nominal_guest::{compile_package, run_object, run_package};
+
+const SHARED: &str = "
+    pub fnc twice(int n): int { return n * 2; }
+    pub fnc same<T>(T value): T { return value; }
+    pub define class Square as
+      val int side;
+      pub area(): int { return self.side * self.side; }
+      pub static fnc edges(): int { return 4; }
+    end
+    pub define class Box<T> as pub val T item; end
+    pub define struct Point as pub val int x; end
+    pub define interface Shape as area(): int; end
+    pub define enum Color as Red, Blue end
+    pub type Number = int;
+    pub type Crate = Box<Square>;
+    fnc near(): int { return 1; }
+    internal fnc hidden(): int { return 1; }
+    define class Near as pub val int n; end";
+
+/// A program in the parent folder, where only `pub` declarations are visible.
+fn program(imports: &[&str], main: &str) -> String {
+    let lines: String = imports
+        .iter()
+        .map(|import| format!("import {import} from \"./lib/s.atto\";\n"))
+        .collect();
+    format!("{lines}pub fnc main(): int {{ {main} }}")
+}
+fn refused(source: &str, files: &[(&str, &str)]) -> String {
+    compile_package(source, files).expect_err(source)
+}
+
+#[test]
+fn each_kind_binds_one_declaration() {
+    for (imports, main, expected) in [
+        (&["fnc twice"][..], "return twice(21);", 42),
+        (&["fncs twice as double"], "return double(4);", 8),
+        (&["fnc same as id"], "return id<int>(7);", 7),
+        (
+            &["class Square as Sq"],
+            "val Sq q = new Sq(6); return q.area() + Sq.edges();",
+            40,
+        ),
+        (
+            &["class Box as B", "class Square"],
+            "val B<Square> b = new B<Square>(new Square(3)); return b.item.area();",
+            9,
+        ),
+        (&["struct Point as P"], "val p = P { x: 5 }; return p.x;", 5),
+        (
+            &["enum Color as C"],
+            "val C c = C.Blue; if c == C.Blue do return 3; fi return 1;",
+            3,
+        ),
+        (&["type Number as N"], "val N n = 3; return n;", 3),
+        (
+            &["type Crate", "class Square"],
+            "val Crate b = new Crate(new Square(2)); return b.item.area();",
+            4,
+        ),
+    ] {
+        let source = program(imports, main);
+        assert_eq!(
+            run_package(&source, &[("lib/s.atto", SHARED)]),
+            Some(expected),
+            "{main}"
+        );
+    }
+    let source = "import interface Shape as S from \"./lib/s.atto\";
+        define class Dot implements S as pub area(): int { return 9; } end
+        fnc area_of(S s): int { return s.area(); }
+        pub fnc main(): int { return area_of(new Dot()); }";
+    assert_eq!(run_package(source, &[("lib/s.atto", SHARED)]), Some(9));
+}
+
+#[test]
+fn generic_functions_of_one_name_keep_apart() {
+    let source = "import fnc same as other from \"./lib/s.atto\";
+        fnc same<T>(T value): int { return 100; }
+        pub fnc main(): int { return same<int>(1) + other<int>(2); }";
+    assert_eq!(run_package(source, &[("lib/s.atto", SHARED)]), Some(102));
+}
+
+#[test]
+fn a_module_sees_the_imports_of_its_file_and_keeps_them() {
+    let source = |main: &str| {
+        format!(
+            "import fnc twice from \"./lib/s.atto\";
+            import class Square from \"./lib/s.atto\";
+            define module m as
+              pub fnc four(): int {{ return new Square(twice(1)).area(); }}
+            end
+            pub fnc main(): int {{ {main} }}"
+        )
+    };
+    let files = [("lib/s.atto", SHARED)];
+    assert_eq!(run_package(&source("return m.four();"), &files), Some(4));
+    for main in ["return m.twice(1);", "return m.Square.edges();"] {
+        let error = refused(&source(main), &files);
+        assert!(error.contains("private"), "{main}: {error}");
+    }
+}
+
+#[test]
+fn what_an_import_cannot_bind() {
+    for (import, message) in [
+        ("fnc near", "private fnc near"),
+        ("fnc hidden", "private fnc hidden"),
+        ("class Near", "private class Near"),
+        ("class missing", "declares no class missing"),
+        ("fnc Square", "declares no fnc Square"),
+        ("class Point", "E_IMPORT_KIND: Point is not a class"),
+        ("struct Square", "E_IMPORT_KIND: Square is not a struct"),
+        ("interface Color", "E_IMPORT_KIND"),
+        ("fnc twice as main", "E_DUPLICATE_NAME"),
+        ("fnc twice as own", "E_DUPLICATE_NAME"),
+        ("class Square as Array", "E_DUPLICATE_NAME"),
+        ("trait Shape", "`import trait` is not supported yet"),
+        ("class a.Square", "E_LINK_IMPORT_NAME"),
+    ] {
+        let source = format!(
+            "import {import} from \"./lib/s.atto\";
+            fnc own(): int {{ return 1; }}
+            pub fnc main(): int {{ return own(); }}"
+        );
+        let error = refused(&source, &[("lib/s.atto", SHARED)]);
+        assert!(error.contains(message), "{import}: {error}");
+    }
+    let twice = program(&["fnc twice", "fnc twice"], "return 1;");
+    let error = refused(&twice, &[("lib/s.atto", SHARED)]);
+    assert!(error.contains("E_LINK_DUP_BINDING"), "{error}");
+}
+
+#[test]
+fn files_of_one_namespace_import_each_other() {
+    let source = "import fnc near as n from \"./s.atto\";
+        import class Near as K from \"./s.atto\";
+        pub fnc main(): int { return n() + new K(4).n; }";
+    assert_eq!(run_package(source, &[("s.atto", SHARED)]), Some(5));
+    let source = "import fnc hidden from \"./s.atto\"; 
+        pub fnc main(): int { return hidden(); }";
+    refused(source, &[("s.atto", SHARED)]);
+    // Two files of another namespace, each for one declaration.
+    let source = "import fnc a from \"./lib/a.atto\";
+        import fnc b from \"./lib/b.atto\";
+        pub fnc main(): int { return a() + b(); }";
+    let files = [
+        ("lib/a.atto", "namespace n; pub fnc a(): int { return 1; }"),
+        ("lib/b.atto", "namespace n; pub fnc b(): int { return 2; }"),
+    ];
+    assert_eq!(run_package(source, &files), Some(3));
+}
+
+/// Builds an app that depends on a package with these files.
+fn with_tools(source: &str, files: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+    let app = "[package]\nname = \"@acme.demo.app\"\nversion = \"1.0.0\"\n\
+               [dependencies]\n\"@acme.demo.tools\" = { path = \"./tools\" }\n";
+    let tools = "[package]\nname = \"@acme.demo.tools\"\nversion = \"1.0.0\"\n\
+                 [namespaces]\ndefault = \"lib.atto\"\nns1 = \"ns1.atto\"\n";
+    let mut all = vec![(".atto.pkg.toml", app), ("tools/.atto.pkg.toml", tools)];
+    all.extend_from_slice(files);
+    compile_package(source, &all)
+}
+
+#[test]
+fn another_package_offers_its_namespaces() {
+    let files = [
+        (
+            "tools/lib.atto",
+            "pub fnc one(): int { return 1; } fnc secret(): int { return 1; }",
+        ),
+        // Not named in the manifest, but in the default namespace.
+        (
+            "tools/more.atto",
+            "pub define class More as pub val int n; end
+             pub fnc two(): int { return one() + 1; }",
+        ),
+        (
+            "tools/ns1.atto",
+            "namespace ns1; pub define class Client as pub val int n; end
+             pub fnc three(): int { return 3; }",
+        ),
+        (
+            "tools/inner/own.atto",
+            "pub define class Inner as pub val int n; end",
+        ),
+    ];
+    let source = "import fnc one from pkg '@acme.demo.tools';
+        import fnc two from pkg '@acme.demo.tools';
+        import class More from pkg '@acme.demo.tools';
+        import class ns1.Client from pkg '@acme.demo.tools';
+        import fnc ns1.three as t from pkg '@acme.demo.tools';
+        pub fnc main(): int {
+          return one() + two() + new More(10).n + new Client(20).n + t();
+        }";
+    assert_eq!(run_object(with_tools(source, &files).unwrap()), Some(36));
+    for (import, message) in [
+        ("fnc secret", "private fnc secret"),
+        ("class Client", "use ns1.Client"),
+        ("class ns1.More", "publishes no class ns1.More"),
+        ("fnc More", "publishes no fnc More"),
+        // `inner` is a namespace that the manifest does not name.
+        ("class Inner", "publishes no class Inner"),
+        ("class inner.Inner", "publishes no class inner.Inner"),
+    ] {
+        let source = format!(
+            "import {import} from pkg '@acme.demo.tools';\npub fnc main(): int {{ return 1; }}"
+        );
+        let error = with_tools(&source, &files).unwrap_err();
+        assert!(error.contains(message), "{import}: {error}");
+    }
+}

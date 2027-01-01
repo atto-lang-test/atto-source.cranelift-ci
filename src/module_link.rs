@@ -70,9 +70,48 @@ fn valid_identifier(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
+/// The kind of an import that selects one type, and the keyword that declares
+/// it. One or several names use the same kind (atto-spec import-selectors-v1).
+fn type_import(line: &str) -> Result<Option<(LinkedImportKind, &str)>, String> {
+    let Some((word, rest)) = line.split_once(' ') else {
+        return Ok(None);
+    };
+    // `import types from "./x.atto";` selects a function of that name.
+    if rest.starts_with("from ") || rest.starts_with("as ") {
+        return Ok(None);
+    }
+    let keyword = match word {
+        "class" | "classes" => "class",
+        "struct" | "structs" => "struct",
+        "interface" | "interfaces" => "interface",
+        "actor" | "actors" => "actor",
+        "enum" | "enums" => "enum",
+        "type" | "types" => "type",
+        "trait" | "traits" | "impl" | "impls" | "const" | "consts" => {
+            return Err(format!(
+                "E_LINK_UNSUPPORTED_IMPORT_KIND: `import {word}` is not supported yet"
+            ));
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some((LinkedImportKind::Type(keyword), rest)))
+}
+
 fn parse_import_line(line: &str) -> Result<NamedImport, String> {
     let line = line.trim();
     let remainder = line.strip_prefix("import ").ok_or("E_LINK_IMPORT_SYNTAX")?;
+    let plurals = [
+        ("modules ", "module "),
+        ("namespaces ", "namespace "),
+        ("fncs ", "fnc "),
+    ];
+    let singular = plurals.iter().find_map(|(plural, singular)| {
+        let rest = remainder.strip_prefix(plural)?;
+        let bare = rest.starts_with("from ") || rest.starts_with("as ");
+        (!bare).then(|| format!("{singular}{rest}"))
+    });
+    let remainder = singular.as_deref().unwrap_or(remainder);
+    let type_import = type_import(remainder)?;
     let namespace_prefix = remainder
         .strip_prefix("namespace ")
         .or_else(|| remainder.strip_prefix("ns "));
@@ -96,11 +135,13 @@ fn parse_import_line(line: &str) -> Result<NamedImport, String> {
         });
     let namespace = (namespace_prefix.is_some() && !file_namespace)
         || (builtin_selector
+            && type_import.is_none()
             && !remainder.starts_with("module ")
             && !remainder.starts_with("fnc "));
     let remainder = namespace_prefix.unwrap_or(remainder);
     let (kind, remainder) = match remainder.strip_prefix("module ") {
         Some(selector) => (LinkedImportKind::Module, selector),
+        None if type_import.is_some() => type_import.ok_or("E_LINK_IMPORT_SYNTAX")?,
         None if file_namespace => (LinkedImportKind::Namespace, remainder),
         None if namespace => (LinkedImportKind::Module, remainder),
         None => (
@@ -115,9 +156,20 @@ fn parse_import_line(line: &str) -> Result<NamedImport, String> {
         Some((exported, alias)) => (exported, Some(alias)),
         None => (name, None),
     };
-    let local_name = alias.unwrap_or(exported_name);
-    // Only a module may have a dotted name. An alias is always one identifier.
-    let valid_export = if kind == LinkedImportKind::Module && !namespace {
+    let (package, path) = match path.strip_prefix("pkg ") {
+        Some(selector) => (true, selector),
+        None => (false, path),
+    };
+    let one_declaration = matches!(kind, LinkedImportKind::Function | LinkedImportKind::Type(_));
+    // `import class ns1.Client` binds `Client`; a module binds its whole path.
+    let local_name = alias.unwrap_or_else(|| match exported_name.rsplit_once('.') {
+        Some((_, last)) if one_declaration => last,
+        _ => exported_name,
+    });
+    // Only a module may have a dotted name, and a name of another package has
+    // its namespace in front. An alias is always one identifier.
+    let dotted = kind == LinkedImportKind::Module && !namespace || one_declaration && package;
+    let valid_export = if dotted {
         crate::module_names::valid(exported_name)
     } else {
         valid_identifier(exported_name)
@@ -130,14 +182,10 @@ fn parse_import_line(line: &str) -> Result<NamedImport, String> {
     {
         return Err("E_PIPE_TAGGED_SUM_UNSUPPORTED: typed Option/Result/trap is unsupported by the Cranelift scalar backend".into());
     }
-    let (package, path) = match path.strip_prefix("pkg ") {
-        Some(selector) => (true, selector),
-        None => (false, path),
-    };
     if namespace && package {
         return Err("E_LINK_PACKAGE_SELECTOR_UNSUPPORTED".into());
     }
-    if package && kind != LinkedImportKind::Module {
+    if package && kind == LinkedImportKind::Namespace {
         return Err("E_LINK_PACKAGE_SELECTOR_UNSUPPORTED".into());
     }
     let literal = path.strip_suffix(';').ok_or("E_LINK_IMPORT_SYNTAX")?.trim();
@@ -975,15 +1023,29 @@ fn published_header(
     })
 }
 
+/// Whether a file seems to declare `name` as an import of `kind` needs it. The
+/// frontend checks the declaration itself.
+fn declares(source: &str, kind: LinkedImportKind, name: &str) -> Result<bool, String> {
+    let keyword = match kind {
+        LinkedImportKind::Function => "fnc",
+        LinkedImportKind::Type(keyword) => keyword,
+        LinkedImportKind::Module | LinkedImportKind::Namespace => {
+            return Ok(declared_names(source)?.1.contains(name));
+        }
+    };
+    let words = words(source)?;
+    Ok(words.windows(2).any(|pair| *pair == [keyword, name]))
+}
+
 /// `import module ns1.foo from pkg '@org.team.name'` names a published
-/// namespace and a module in it. The default namespace has no prefix
-/// (atto-spec 2026-12-31-module-import-visibility). Returns the entry file, its
-/// namespace and the module's own name.
-fn resolve_package_module(
+/// namespace and a module in it; the other kinds work the same way. The default
+/// namespace has no prefix (atto-spec 2026-12-31-module-import-visibility).
+/// Returns the file, its namespace and the declaration's own name.
+fn resolve_package_name(
     importer: &PackageRoot,
     packages: &HashMap<String, PackageRoot>,
     name: &str,
-    full_name: &str,
+    (kind, full_name): (LinkedImportKind, &str),
     module_bytes: u64,
 ) -> Result<(PathBuf, String, String), String> {
     if !valid_scoped_name(name) || !importer.dependencies.contains_key(name) {
@@ -992,19 +1054,44 @@ fn resolve_package_module(
     let package = packages
         .get(name)
         .ok_or("E_PACKAGE_MISSING: package graph entry is missing")?;
-    let find = |namespace: &str, module: &str| -> Result<Option<PathBuf>, String> {
+    let word = match kind {
+        LinkedImportKind::Function => "fnc",
+        LinkedImportKind::Type(keyword) => keyword,
+        LinkedImportKind::Module | LinkedImportKind::Namespace => "module",
+    };
+    let mut files = None;
+    let mut find = |namespace: &str, declared: &str| -> Result<Option<PathBuf>, String> {
         let Some(source) = package.namespaces.get(namespace) else {
             return Ok(None);
         };
         let target = package.directory.join(source);
         package.admit_source(&target)?;
         require_no_nested_manifest(&package.directory, &target)?;
-        let (_, declared) = declared_names(&load_bounded(&target, module_bytes)?)?;
-        Ok(declared.contains(module).then_some(target))
+        let source = load_bounded(&target, module_bytes)?;
+        if declares(&source, kind, declared)? {
+            return Ok(Some(target));
+        }
+        // The manifest names one file of the namespace; others may add to it.
+        let (header, _) = declared_names(&source)?;
+        let Some(scope) = namespace_of(package, &target, &header) else {
+            return Ok(None);
+        };
+        let scope = scope_name(package, &scope);
+        let files = match &mut files {
+            Some(files) => files,
+            none => none.insert(package_files(package, module_bytes)?),
+        };
+        for file in files.iter().filter(|file| file.scope == scope) {
+            if declares(&file.source, kind, declared)? {
+                return Ok(Some(file.path.clone()));
+            }
+        }
+        Ok(None)
     };
     let mut found = None;
     // A module name may contain dots, so every split of the path is possible.
     let splits = full_name.match_indices('.').map(|(dot, _)| dot);
+    let splits = splits.filter(|dot| word == "module" || !full_name[dot + 1..].contains('.'));
     for (namespace, module) in std::iter::once((DEFAULT_NAMESPACE, full_name))
         .chain(splits.map(|dot| (&full_name[..dot], &full_name[dot + 1..])))
     {
@@ -1025,12 +1112,12 @@ fn resolve_package_module(
     for namespace in namespaces {
         if namespace != DEFAULT_NAMESPACE && find(namespace, full_name)?.is_some() {
             return Err(format!(
-                "E_PACKAGE_NAMESPACE: {name} has no module {full_name} in its default namespace; use {namespace}.{full_name}"
+                "E_PACKAGE_NAMESPACE: {name} has no {word} {full_name} in its default namespace; use {namespace}.{full_name}"
             ));
         }
     }
     Err(format!(
-        "E_PACKAGE_NAMESPACE: {name} publishes no module {full_name}"
+        "E_PACKAGE_NAMESPACE: {name} publishes no {word} {full_name}"
     ))
 }
 
@@ -1430,6 +1517,10 @@ impl SourceGraph<'_> {
                 });
                 continue;
             }
+            let scalar = self.module_bytes == MAX_MODULE_BYTES;
+            if scalar && import.package && import.kind != LinkedImportKind::Module {
+                return Err("E_LINK_PACKAGE_SELECTOR_UNSUPPORTED".into());
+            }
             let root = root.ok_or("E_LINK_PACKAGE_ROOT_REQUIRED")?;
             let mut exported_name = import.exported_name;
             let (path, namespace, owner) = if import.package {
@@ -1438,11 +1529,11 @@ impl SourceGraph<'_> {
                     .split_once('/')
                     .map_or(import.specifier.as_str(), |(name, _)| name);
                 let (path, namespace) = if name == import.specifier {
-                    let (path, namespace, module) = resolve_package_module(
+                    let (path, namespace, module) = resolve_package_name(
                         root,
                         self.packages,
                         name,
-                        &exported_name,
+                        (import.kind, &exported_name),
                         self.module_bytes,
                     )?;
                     exported_name = module;

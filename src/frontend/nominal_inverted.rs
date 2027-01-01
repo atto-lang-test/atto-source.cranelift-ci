@@ -357,12 +357,12 @@ pub(super) fn add_store_classes(units: &mut [RawUnit]) {
         );
         stored.extend(raw.stores.iter().filter_map(|ty| {
             match ty.name.as_slice() {
-                [name] => Some((namespace::type_home(units, unit, name), name.clone())),
+                [name] => Some(namespace::type_home(units, unit, name)),
                 [module, name] => raw.imports.get(module).map(|unit| (*unit, name.clone())),
                 path => generics::placed_name(path)
                     .ok()
                     .flatten()
-                    .map(|(unit, name)| (namespace::type_home(units, unit, &name), name)),
+                    .map(|(unit, name)| namespace::type_home(units, unit, &name)),
             }
         }));
     }

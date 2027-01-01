@@ -7,7 +7,11 @@ use generics::{Node, walk_unit};
 
 impl Parser {
     /// The declaration after `type`.
-    pub(super) fn type_alias(&mut self, equals: &str) -> Result<(String, TypeSyntax), String> {
+    pub(super) fn type_alias(
+        &mut self,
+        equals: &str,
+        public: bool,
+    ) -> Result<(String, TypeSyntax, bool), String> {
         let name = self.name()?;
         if self.peek() == "<" {
             return Err(error(
@@ -17,7 +21,7 @@ impl Parser {
         self.need(equals)?;
         let ty = self.ty(0)?;
         self.need(";")?;
-        Ok((name, ty))
+        Ok((name, ty, public))
     }
 }
 
@@ -27,15 +31,15 @@ struct Aliases {
     written: HashMap<(usize, String), TypeSyntax>,
     /// The same types in a form that means the same in every unit.
     placed: HashMap<(usize, String), TypeSyntax>,
-    /// The unit that declares `name`, by the unit that uses it.
-    homes: HashMap<(usize, String), usize>,
+    /// The unit that declares `name` and its name there, by the unit that uses it.
+    homes: HashMap<(usize, String), (usize, String)>,
 }
 
 /// Replaces every use of a type alias by the type it stands for.
 pub(super) fn expand(units: &mut [RawUnit]) -> Result<(), String> {
     let mut written = HashMap::new();
     for (index, unit) in units.iter_mut().enumerate() {
-        for (name, ty) in std::mem::take(&mut unit.aliases) {
+        for (name, ty, _) in std::mem::take(&mut unit.aliases) {
             let taken = unit.declares_type(&name) || generics::is_type_word(&name);
             if taken || written.contains_key(&(index, name.clone())) {
                 return Err(error(format!("E_DUPLICATE: type {name}")));
@@ -52,14 +56,21 @@ pub(super) fn expand(units: &mut [RawUnit]) -> Result<(), String> {
             let key = (user, name.clone());
             let other = units[user].declares_type(name) || written.contains_key(&key);
             if user == *owner || !other && namespace::sees(units, user, *owner, name) {
-                homes.insert(key, *owner);
+                homes.insert(key, (*owner, name.clone()));
+            }
+        }
+    }
+    for (user, unit) in units.iter().enumerate() {
+        for (local, target) in &unit.named.types {
+            if written.contains_key(target) && !unit.declares_type(local) {
+                homes.entry((user, local.clone())).or_insert(target.clone());
             }
         }
     }
     let mut placed = HashMap::new();
     for ((owner, name), ty) in &written {
         // Only another file needs this form.
-        if (0..units.len()).any(|user| namespace::sees(units, user, *owner, name)) {
+        if units.len() > 1 {
             let mut ty = ty.clone();
             place(&mut ty, units, &homes, *owner)?;
             placed.insert((*owner, name.clone()), ty);
@@ -95,20 +106,20 @@ impl Aliases {
         if let Some(key) = key
             && let Some(home) = self.homes.get(&key)
         {
-            let name = key.1;
+            let name = &home.1;
             if depth == self.written.len() {
                 return Err(error(format!("E_TYPE: type {name} refers to itself")));
             }
             if !ty.args.is_empty() {
                 return Err(error(format!("E_GENERIC: {name} takes no type arguments")));
             }
-            let from = if *home == unit {
+            let from = if home.0 == unit {
                 &self.written
             } else {
                 &self.placed
             };
             *ty = from
-                .get(&(*home, name))
+                .get(home)
                 .cloned()
                 .ok_or_else(|| error("missing type alias"))?;
             return self.replace(ty, unit, depth + 1);
@@ -123,7 +134,7 @@ impl Aliases {
 fn place(
     ty: &mut TypeSyntax,
     units: &[RawUnit],
-    homes: &HashMap<(usize, String), usize>,
+    homes: &HashMap<(usize, String), (usize, String)>,
     unit: usize,
 ) -> Result<(), String> {
     for argument in &mut ty.args {
@@ -132,7 +143,7 @@ fn place(
     let (owner, name) = match ty.name.as_slice() {
         [name] => {
             let declared = units[unit].declares_type(name)
-                || namespace::type_home(units, unit, name) != unit
+                || namespace::type_home(units, unit, name).0 != unit
                 || homes.contains_key(&(unit, name.clone()));
             if !declared {
                 return Ok(());

@@ -383,7 +383,7 @@ impl Declarations {
                 if let Some((from, name)) = key
                     && let Some(nested) = self.enum_names.get(&(from, name.clone())).copied()
                 {
-                    let home = namespace::type_home(&self.units, from, &name);
+                    let (home, name) = namespace::type_home(&self.units, from, &name);
                     let raw = self.units[home].enums.iter().find(|raw| raw.name == name);
                     let raw = raw.cloned().ok_or_else(|| error("missing enum"))?;
                     self.define_enum(home, nested, &raw, depth + 1)?;
