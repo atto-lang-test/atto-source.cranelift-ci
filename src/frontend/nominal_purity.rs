@@ -9,6 +9,7 @@ struct Effects<'a> {
     /// First operation that only the program root or its tasks may run.
     rooted: Option<&'static str>,
     calls: BTreeSet<usize>,
+    dispatched: BTreeSet<usize>,
     conditionals: Vec<&'a Value>,
     /// The counter in front of the current instruction.
     site: Option<u32>,
@@ -138,6 +139,7 @@ impl<'a> Effects<'a> {
             | Value::TextSplit(left, right)
             | Value::ProductIndex(_, _, left, right)
             | Value::ArrayGet(left, right)
+            | Value::Row(left, right)
             | Value::ArrayGetCopy(_, left, right)
             | Value::SumUnwrapOr(_, left, right) => {
                 self.value(left);
@@ -166,6 +168,7 @@ impl<'a> Effects<'a> {
             Value::InterfaceCall(targets, receiver, args) => {
                 for (_, function) in targets {
                     self.calls.insert(*function);
+                    self.dispatched.insert(*function);
                 }
                 let reached = targets.iter().map(|(_, function)| *function);
                 let reached = Reach::Functions(reached.collect());
@@ -342,6 +345,8 @@ fn actor_cli(op: CliOp) -> bool {
                 | CliOp::MailReport
                 | CliOp::MailStateGet(_)
                 | CliOp::MailStateSet(_)
+                | CliOp::MailStateArray(..)
+                | CliOp::MailStateAssign(_)
         )
 }
 fn pure_cli(op: CliOp) -> bool {
@@ -426,6 +431,19 @@ fn verify_choice(
     Ok(())
 }
 
+/// Every function `function` may call.
+pub(super) fn called(function: &Function) -> BTreeSet<usize> {
+    let mut summary = Effects::default();
+    summary.statements(&function.body);
+    summary.calls
+}
+/// Functions reached through an interface, whose signature is shared.
+pub(super) fn dispatched(function: &Function) -> BTreeSet<usize> {
+    let mut summary = Effects::default();
+    summary.statements(&function.body);
+    summary.dispatched
+}
+
 pub(super) fn check(
     declarations: &Declarations,
     functions: &[Function],
@@ -445,7 +463,7 @@ pub(super) fn check(
         for choice in &summary.conditionals {
             verify_choice(
                 choice,
-                &declarations.functions[index].name,
+                &declarations.callable(index).name,
                 &summaries,
                 declarations,
             )?;
