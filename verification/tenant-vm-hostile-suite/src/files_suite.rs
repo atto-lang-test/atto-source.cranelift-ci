@@ -184,7 +184,7 @@ fn refusals(suite: &Suite) {
     };
     let all = || scopes("*", "*");
     let nul = refused(FILES, &root, scopes("in\0", "*"));
-    assert_eq!(nul, "a path holds a NUL");
+    assert_eq!(nul, "a text holds a NUL");
     let wrong = refused(FILES, &root, scopes("..", "*"));
     assert!(wrong.ends_with("is not valid: Invalid argument"), "{wrong}");
     let missing = refused(FILES, &root.join("none"), all());

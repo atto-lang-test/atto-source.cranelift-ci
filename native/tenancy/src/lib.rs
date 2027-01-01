@@ -5,11 +5,13 @@
 //! handle, so they can be dropped in any order.
 mod ffi;
 mod files;
+mod http;
 mod turn;
 mod types;
 
 use ffi::Raw;
 pub use files::{FileGrant, FileScopes, TenantFiles};
+pub use http::{HttpGrant, HttpScopes, TenantHttp};
 use std::ffi::CString;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
@@ -18,7 +20,7 @@ use turn::Queue;
 pub use turn::TenantTurn;
 pub use types::{ActorTypes, ValueRefused};
 
-const REQUIRED_API_VERSION: u32 = 6;
+const REQUIRED_API_VERSION: u32 = 7;
 
 macro_rules! codes {
     ($(#[$doc:meta])* $name:ident { $($variant:ident = $code:literal),+ $(,)? }) => {
@@ -79,7 +81,7 @@ pub enum Error {
     UntrustedGuest,
     /// The file is not a guest library with that SHA-256.
     NotThatGuest,
-    /// A file grant that is not valid, or for an actor that takes no requests for files. Says why.
+    /// A grant that is not valid, or for an actor that takes no such requests. Says why.
     GrantRefused(String),
     /// The core refused.
     Refused(Status),
