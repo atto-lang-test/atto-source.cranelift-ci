@@ -2350,6 +2350,7 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
         | Guest::Await(_, value)
         | Guest::ArrayPop(_, value) => local_reads(value, reads),
         Guest::Binary(_, lhs, rhs)
+        | Guest::Row(lhs, rhs)
         | Guest::ArrayGet(lhs, rhs)
         | Guest::ArrayGetCopy(_, lhs, rhs)
         | Guest::ProductIndex(_, _, lhs, rhs)
@@ -3794,6 +3795,7 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
         | Guest::Await(_, value)
         | Guest::ArrayPop(_, value) => http_expression_ops(value, ops),
         Guest::Binary(_, a, b)
+        | Guest::Row(a, b)
         | Guest::ArrayGet(a, b)
         | Guest::ArrayGetCopy(_, a, b)
         | Guest::ProductIndex(_, _, a, b)

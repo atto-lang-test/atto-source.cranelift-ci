@@ -83,7 +83,8 @@ int64_t ores_string_equal(int64_t left, int64_t right) {
 }
 int64_t ores_string_starts_with(void) { abort(); }
 int64_t ores_string_replace_literal(void) { abort(); }
-static int64_t arrays[64][64], sizes[64], dropped[64], arrays_used;
+/* A handle is never used again, so one that was dropped stays refused. */
+static int64_t *arrays[16384], sizes[16384], dropped[16384], arrays_used, arrays_live;
 static int64_t array(int64_t handle) {
     if (handle < 1 || handle > arrays_used || dropped[handle - 1]) abort();
     return handle - 1;
@@ -92,8 +93,9 @@ int32_t oreslang_int_array_try_region_open(void **region) { static int one; *reg
 void oreslang_int_array_region_close(void *region) { (void)region; }
 int32_t oreslang_int_array_try_new(void *region, int64_t *out) {
     (void)region;
-    if (arrays_used == 64) abort();
-    *out = ++arrays_used; return 0;
+    if (arrays_live == 64 || arrays_used == 16384) abort();
+    if (!(arrays[arrays_used] = malloc(64 * sizeof(int64_t)))) abort();
+    arrays_live++; *out = ++arrays_used; return 0;
 }
 int32_t oreslang_int_array_try_add(void *region, int64_t handle, int64_t value) {
     int64_t at = array(handle); (void)region;
@@ -111,7 +113,15 @@ void oreslang_int_array_set(void *region, int64_t handle, int64_t index, int64_t
     if (index < 0 || index >= sizes[at]) abort();
     arrays[at][index] = value;
 }
-void oreslang_int_array_drop(void *region, int64_t handle) { (void)region; dropped[array(handle)] = 1; }
+int32_t oreslang_int_array_try_pop_owned(void *region, int64_t handle, int64_t owned, int64_t *out, int64_t size) {
+    int64_t at = array(handle); (void)region; (void)owned; (void)size;
+    if (sizes[at] == 0) return 0;
+    *out = arrays[at][--sizes[at]]; return 1;
+}
+void oreslang_int_array_drop(void *region, int64_t handle) {
+    int64_t at = array(handle); (void)region;
+    dropped[at] = 1; arrays_live--; free(arrays[at]);
+}
 int32_t ores_string_split_literal(void *region, int64_t handle, int64_t text, int64_t separator) {
     int64_t from = 0, at, size = texts[separator - 1].size;
     if (size == 0 || sizes[array(handle)] != 0) abort();

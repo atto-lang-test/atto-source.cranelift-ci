@@ -796,6 +796,7 @@ impl Checker<'_> {
             temporary_exclusive: HashSet::new(),
             suspension_count: 0,
             audit: None,
+            checked_rows: HashSet::new(),
             receiver_effects: None,
             owned_parameters: HashSet::new(),
         };

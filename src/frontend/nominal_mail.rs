@@ -101,14 +101,14 @@ impl Parser {
     pub(super) fn outside_method(&mut self, public: bool) -> Result<OutsideMethod, String> {
         self.need("(")?;
         let receiver_mut = self.eat("mut");
-        let targets = self.targets.len();
-        let (owner, type_parameters, named) = if self.eat("self") {
+        let (owner, named) = if self.eat("self") {
             self.need(":")?;
-            (self.name()?, self.type_parameters()?, true)
+            ((self.name()?, self.type_parameters()?), true)
         } else {
-            (self.name()?, self.type_parameters()?, self.eat("self"))
+            let owner = (self.name()?, self.type_parameters()?);
+            (owner, self.eat("self"))
         };
-        let receiver = match (receiver_mut, named) {
+        let mode = match (receiver_mut, named) {
             (true, true) => ReceiverMode::Write,
             (true, false) => {
                 return Err(error("a mutable receiver is written `mut self: Owner`"));
@@ -120,6 +120,22 @@ impl Parser {
         self.need(")")?;
         let name = self.name()?;
         let (params, _) = self.parameters(false)?;
+        let receiver = Receiver {
+            mode,
+            ..Receiver::implicit()
+        };
+        self.method_tail(owner, public, receiver, name, params)
+    }
+    /// The result type, effects and body of a method declared outside its owner.
+    pub(super) fn method_tail(
+        &mut self,
+        (owner, type_parameters): (String, Vec<String>),
+        public: bool,
+        receiver: Receiver,
+        name: String,
+        params: Vec<Parameter>,
+    ) -> Result<OutsideMethod, String> {
+        let targets = self.targets.len();
         if !self.eat(":") {
             self.need("->")?;
         }
@@ -130,7 +146,7 @@ impl Parser {
         } else {
             None
         };
-        if effects.is_some_and(|(_, write)| write) && !receiver_mut {
+        if effects.is_some_and(|(_, write)| write) && receiver.mode != ReceiverMode::Write {
             return Err(error("E_STATE: `using state.write` requires `mut self`"));
         }
         self.need("{")?;
@@ -143,9 +159,11 @@ impl Parser {
             owner,
             type_parameters,
             public,
-            receiver,
             effects,
-            function: actor_function(name, false, params, result, body),
+            function: RawFunction {
+                receiver,
+                ..actor_function(name, false, params, result, body)
+            },
         })
     }
     pub(super) fn actor_field(&mut self, attached: bool) -> Result<RawField, String> {
@@ -217,7 +235,6 @@ pub(super) struct OutsideMethod {
     pub(super) owner: String,
     type_parameters: Vec<String>,
     public: bool,
-    receiver: ReceiverMode,
     effects: Option<(bool, bool)>,
     function: RawFunction,
 }
@@ -228,7 +245,7 @@ impl OutsideMethod {
         }
         let effects = self
             .effects
-            .unwrap_or((true, self.receiver == ReceiverMode::Write));
+            .unwrap_or((true, self.function.receiver.mode == ReceiverMode::Write));
         add_actor_member(&mut actor.members, self.function, effects)
     }
     pub(super) fn add_to_class(self, class: &mut RawClass) -> Result<(), String> {
@@ -253,7 +270,6 @@ impl OutsideMethod {
             )));
         }
         method.public = self.public;
-        method.receiver.mode = self.receiver;
         class.methods.push(method);
         Ok(())
     }
@@ -1173,7 +1189,7 @@ pub(super) const RESULT_ERR: i64 = 12;
 pub(super) fn contains_return(body: &[Stmt]) -> bool {
     body.iter().any(|statement| match statement {
         Stmt::Return(_) => true,
-        Stmt::For(_, _, _, body) | Stmt::ForEach(_, _, body) | Stmt::Loop(body) => {
+        Stmt::For(_, _, _, body) | Stmt::ForEach(_, _, _, body) | Stmt::Loop(body) => {
             contains_return(body)
         }
         Stmt::If(_, yes, no) | Stmt::Try(yes, _, no) => contains_return(yes) || contains_return(no),
