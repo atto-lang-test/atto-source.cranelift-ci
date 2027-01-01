@@ -6382,6 +6382,7 @@ impl<'d> Checker<'d> {
             // a new mutable right for a bare owning value.
             if matches!(arg, Expr::Name(name) if Self::local(scope, name)?.access == Access::Write)
             {
+                self.audit_write(scope, arg);
                 value = self.acquire_write(scope, value, &previous_reads)?;
             } else {
                 return Err(error(format!(
@@ -6429,7 +6430,11 @@ impl<'d> Checker<'d> {
             && formal.ty.owner()
         {
             if let Some(root) = value.root {
-                audit.call_borrow(root, exclusive);
+                let local = match &value.value {
+                    Value::Local(local) => Some(*local),
+                    _ => None,
+                };
+                audit.call_borrow(local, root, exclusive);
             } else if fresh_temporary {
                 audit.call_temporary_borrow(exclusive);
             } else {
@@ -7039,6 +7044,15 @@ impl<'d> Checker<'d> {
             return Ok(self.cli_value(binding.ty, CliOp::ByteOptionTake(schema), vec![value]));
         }
         Ok(TypedValue::owned(binding.ty, value))
+    }
+    /// Record that `place` is about to be written or lent for writing.
+    fn audit_write(&mut self, scope: &Scope, place: &Expr) {
+        if let Some(audit) = &mut self.audit
+            && let Expr::Name(name) = place
+            && let Some(binding) = scope.get(name)
+        {
+            audit.write(binding);
+        }
     }
     fn acquire_write(
         &mut self,
@@ -7709,6 +7723,13 @@ impl<'d> Checker<'d> {
         self.expression_context(scope, expr, false)
     }
 
+    /// `name.method()` on a local object. The receiver is the only loan.
+    fn calls_own_method(scope: &Scope, callee: &Expr, args: &[Expr]) -> bool {
+        args.is_empty()
+            && matches!(callee, Expr::Member(receiver, _)
+                if matches!(receiver.as_ref(), Expr::Name(name)
+                    if scope.get(name).is_some_and(|local| matches!(local.ty, Ty::Class(_)))))
+    }
     // Only the syntactically direct operand of await may retain a shared
     // loan during a suspending helper call. Recursive expression evaluation
     // deliberately does not inherit this permission.
@@ -7738,14 +7759,15 @@ impl<'d> Checker<'d> {
             if let Expr::Prefix(op, _) = expr
                 && !matches!(
                     op.as_str(),
-                    "borrow!" | "take!" | "await" | "copy!" | "!" | "not" | "-"
+                    "borrow!" | "borrow! mut" | "take!" | "await" | "copy!" | "!" | "not" | "-"
                 )
             {
                 audit.unsupported("prefix outside bounded ownership observation");
             }
-            if let Expr::Call(callee, _) = expr
+            if let Expr::Call(callee, args) = expr
                 && !matches!(callee.as_ref(), Expr::Name(_))
                 && !matches!(callee.as_ref(), Expr::Member(receiver, method) if matches!(receiver.as_ref(), Expr::Name(name) if name == "process") && method == "sleep_async")
+                && !Self::calls_own_method(scope, callee, args)
             {
                 audit.unsupported("call outside bounded ownership observation");
             }
@@ -8411,6 +8433,7 @@ impl<'d> Checker<'d> {
                 "borrow! mut" | "mut" => {
                     let before = self.temporary_loans.clone();
                     let inner = self.expression(scope, operand)?;
+                    self.audit_write(scope, operand);
                     self.acquire_write(scope, inner, &before)?
                 }
                 "copy!" => {
@@ -9399,6 +9422,9 @@ impl<'d> Checker<'d> {
                         ));
                     }
                     if signature.params[0].loan == Loan::BorrowMut {
+                        if let Expr::Member(source, _) = callee {
+                            self.audit_write(scope, source);
+                        }
                         receiver = self.acquire_write(scope, receiver, &previous_reads)?;
                     } else if receiver.root == Some(RECEIVER)
                         && self.declarations.functions[index].implicit_receiver
@@ -9617,7 +9643,7 @@ impl<'d> Checker<'d> {
         }
         Ok(())
     }
-    fn check_loop_backedge(&self, before: &Scope, after: &Scope) -> Result<(), String> {
+    fn check_loop_backedge(&mut self, before: &Scope, after: &Scope) -> Result<(), String> {
         for (name, original) in before {
             let Some(next) = after.get(name).filter(|next| next.index == original.index) else {
                 continue;
@@ -9638,6 +9664,9 @@ impl<'d> Checker<'d> {
                         || next.moved_fields != original.moved_fields
                         || next.task_result_consumed != original.task_result_consumed)
             {
+                if let Some(audit) = &mut self.audit {
+                    audit.needed_later(next);
+                }
                 return Err(error("loop-carried owner move has no ownership join"));
             }
         }
@@ -10113,6 +10142,8 @@ impl<'d> Checker<'d> {
                         | Stmt::Try(..)
                         | Stmt::Throw(..)
                         | Stmt::Eval(..)
+                        | Stmt::Set(..)
+                        | Stmt::EnumMatch(..)
                 ) {
                     audit.unsupported("statement outside bounded ownership observation");
                 }
@@ -10216,7 +10247,6 @@ impl<'d> Checker<'d> {
                         ));
                     };
                     if let Some(audit) = &mut self.audit
-                        && access == Access::Own
                         && !shared
                         && let Value::Local(source) = &value.value
                     {
@@ -10385,6 +10415,19 @@ impl<'d> Checker<'d> {
                         // Evaluate the target once. A RHS may read the same
                         // receiver before the write, but cannot move it.
                         let rhs = self.field_source(scope, name, value, ty)?;
+                        if let Some(audit) = &mut self.audit {
+                            match Self::first_value(target).0 {
+                                Expr::Member(place, _)
+                                    if let Expr::Name(local) = place.as_ref()
+                                        && let Some(binding) = scope.get(local) =>
+                                {
+                                    audit.write(binding);
+                                }
+                                _ => audit.unsupported(
+                                    "write into a nested place outside bounded ownership observation",
+                                ),
+                            }
+                        }
                         let receiver = self.acquire_write(scope, receiver, &before)?;
                         result.push(Instruction::SetField(
                             class,
@@ -10401,6 +10444,9 @@ impl<'d> Checker<'d> {
                     }
                     Expr::Index(rows, index) => {
                         // `set rows[i] <- row` replaces every column of one row.
+                        if let Some(audit) = &mut self.audit {
+                            audit.unsupported("row store outside bounded ownership observation");
+                        }
                         let before = self.temporary_loans.clone();
                         let mut rows = self.expression(scope, rows)?;
                         if self.declarations.stored_rows(rows.ty).is_none() {
@@ -11328,7 +11374,6 @@ fn checked_units(
                     .any(|class| class.fields.iter().any(|field| field.ty.owner()))
                 || !declarations.interfaces.is_empty()
                 || signature.actor.is_some()
-                || signature.owner.is_some()
                 || signature.suspends
                     && signature
                         .params
