@@ -2,12 +2,14 @@
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
-    Binary, FlatShape, Function, HttpOp, Instruction, LoopScratch, ProcessOp, Program, Ty, Unary,
-    Value as Guest, loop_can_exit,
+    Binary, DoubleOp, FlatShape, Function, HttpOp, Instruction, LoopScratch, ProcessOp, Program,
+    Ty, Unary, Value as Guest, loop_can_exit,
 };
 use cranelift_codegen::ir::{
     AbiParam, AliasRegionData, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData, StackSlotData,
-    StackSlotKind, Value, condcodes::IntCC, types,
+    StackSlotKind, Value,
+    condcodes::{FloatCC, IntCC},
+    types,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -52,6 +54,7 @@ use mail::MailImports;
 use object::ObjectModule;
 
 const I64: cranelift_codegen::ir::Type = types::I64;
+const F64: cranelift_codegen::ir::Type = types::F64;
 const I32: cranelift_codegen::ir::Type = types::I32;
 // Each shared ABI region admits 64 live array owners. The invocation
 // owns a bounded table of regions and nonrecycled logical array indices.
@@ -203,6 +206,8 @@ struct Imports<T> {
     text: Option<TextImports<T>>,
     arrays: Option<ArrayImports<T>>,
     stdout: Option<PrintImports<T>>,
+    /// The text of a `double`, when the program makes one.
+    from_double: Option<T>,
     process: Option<ProcessImports<T>>,
     http: Option<HttpImports<T>>,
     cli: Option<CliImports<T>>,
@@ -231,6 +236,7 @@ impl Imports<FuncId> {
             uses_dispatch,
             uses_array_set,
             uses_array_view,
+            uses_double_text,
             uses_cli,
             ..
         } = *program;
@@ -342,6 +348,9 @@ impl Imports<FuncId> {
         } else {
             None
         };
+        let from_double = uses_double_text
+            .then(|| import("atto_string_from_double", 1, I64))
+            .transpose()?;
         let process = if uses_process {
             Some(ProcessImports {
                 unique_id: import("ores_source_process_unique_id", 1, I32)?,
@@ -397,6 +406,7 @@ impl Imports<FuncId> {
             None
         };
         Ok(Self {
+            from_double,
             begin: import("ores_record_region_begin", 0, I64)?,
             end: import("ores_record_region_end", 0, I64)?,
             new: import("ores_record_new", 3, I64)?,
@@ -462,6 +472,7 @@ impl Imports<FuncId> {
             schema: self.schema.map(&mut reference),
             get: reference(self.get),
             set: reference(self.set),
+            from_double: self.from_double.map(&mut reference),
             process: self.process.as_ref().map(|process| ProcessImports {
                 unique_id: reference(process.unique_id),
                 monotonic_ns: reference(process.monotonic_ns),
@@ -794,6 +805,20 @@ impl Lower<'_, '_> {
         one_guard(self.builder, token, self.fail);
         Ok((region, token))
     }
+    /// Frees an array and empties its slot, so that the call's end skips it.
+    fn drop_array(&mut self, array: Value, region: Value, token: Value) -> Result<(), String> {
+        let arrays = self.imports.arrays.as_ref().ok_or("E_NOMINAL_ARRAY_ABI")?;
+        self.builder.ins().call(arrays.drop, &[region, token]);
+        let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
+        let slot = self.builder.ins().band_imm_s(array, ARRAY_SLOT_MASK);
+        let slot = self.builder.ins().iadd_imm_s(slot, -1);
+        let address = indexed_address(self.builder, context, ARRAY_TOKENS, slot);
+        let zero = constant(self.builder, 0);
+        self.builder
+            .ins()
+            .store(MemFlagsData::new(), zero, address, 0);
+        Ok(())
+    }
     /// Removes the last element: whether there was one, and its bits.
     fn pop_element(&mut self, array: &Guest) -> Result<[Value; 2], String> {
         let array = self.expression(array)?;
@@ -1097,6 +1122,7 @@ impl Lower<'_, '_> {
             Ty::Text => value,
             Ty::Int => call(self.builder, stdout.from_int, &[value]),
             Ty::Bool => call(self.builder, stdout.from_bool, &[value]),
+            Ty::Double => self.double_text(value)?,
             _ => return Err("E_NOMINAL_STDOUT_TYPE".into()),
         };
         one_guard(self.builder, handle, self.fail);
@@ -1177,6 +1203,38 @@ impl Lower<'_, '_> {
         self.checked_call_status(value, status);
         Ok(value)
     }
+    fn double_text(&mut self, value: Value) -> Result<Value, String> {
+        let function = self.imports.from_double.ok_or("E_NOMINAL_DOUBLE_TEXT")?;
+        Ok(call(self.builder, function, &[value]))
+    }
+    /// The bits of a number, which is how a `double` is kept.
+    fn bits(&mut self, number: Value) -> Value {
+        self.builder.ins().bitcast(I64, MemFlagsData::new(), number)
+    }
+    fn double(&mut self, op: DoubleOp, lhs: Value, rhs: Value) -> Value {
+        let [lhs, rhs] =
+            [lhs, rhs].map(|bits| self.builder.ins().bitcast(F64, MemFlagsData::new(), bits));
+        let code = match op {
+            DoubleOp::Add | DoubleOp::Sub | DoubleOp::Mul | DoubleOp::Div => {
+                let ins = self.builder.ins();
+                let number = match op {
+                    DoubleOp::Add => ins.fadd(lhs, rhs),
+                    DoubleOp::Sub => ins.fsub(lhs, rhs),
+                    DoubleOp::Mul => ins.fmul(lhs, rhs),
+                    _ => ins.fdiv(lhs, rhs),
+                };
+                return self.bits(number);
+            }
+            DoubleOp::Eq => FloatCC::Equal,
+            DoubleOp::Ne => FloatCC::NotEqual,
+            DoubleOp::Lt => FloatCC::LessThan,
+            DoubleOp::Le => FloatCC::LessThanOrEqual,
+            DoubleOp::Gt => FloatCC::GreaterThan,
+            DoubleOp::Ge => FloatCC::GreaterThanOrEqual,
+        };
+        let test = self.builder.ins().fcmp(code, lhs, rhs);
+        self.builder.ins().uextend(I64, test)
+    }
     fn expression(&mut self, expr: &Guest) -> Result<Value, String> {
         let result = match expr {
             Guest::TrapCall(schema, is_result, operand) => {
@@ -1212,6 +1270,11 @@ impl Lower<'_, '_> {
                         self.fault_if(overflow, control::OVERFLOW);
                         result
                     }
+                    Unary::ToDouble => {
+                        let number = self.builder.ins().fcvt_from_sint(F64, value);
+                        self.bits(number)
+                    }
+                    Unary::NegateDouble => self.builder.ins().bxor_imm_s(value, i64::MIN),
                 }
             }
             Guest::Binary(Binary::And, lhs, rhs) => {
@@ -1235,6 +1298,7 @@ impl Lower<'_, '_> {
                         self.fault_if(overflow, control::OVERFLOW);
                         value
                     }
+                    Binary::Double(op) => self.double(*op, lhs, rhs),
                     Binary::BitAnd => self.builder.ins().band(lhs, rhs),
                     Binary::BitXor => self.builder.ins().bxor(lhs, rhs),
                     Binary::Rem | Binary::Mod => {
@@ -1694,10 +1758,10 @@ impl Lower<'_, '_> {
             Guest::ToText(ty, expression) => {
                 let value = self.expression(expression)?;
                 let text = self.imports.text.as_ref().ok_or("E_NOMINAL_TEXT_RUNTIME")?;
-                let function = if *ty == Ty::Bool {
-                    text.from_bool
-                } else {
-                    text.from_int
+                let function = match ty {
+                    Ty::Bool => text.from_bool,
+                    Ty::Double => self.imports.from_double.ok_or("E_NOMINAL_DOUBLE_TEXT")?,
+                    _ => text.from_int,
                 };
                 let result = call(self.builder, function, &[value]);
                 let valid = self.builder.ins().icmp_imm_s(IntCC::NotEqual, result, 0);
@@ -2061,7 +2125,7 @@ impl Lower<'_, '_> {
                     } else {
                         None
                     };
-                    let setter = if matches!(ty, Ty::Int | Ty::Bool | Ty::Enum(_)) {
+                    let setter = if matches!(ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Enum(_)) {
                         self.imports
                             .cli
                             .as_ref()
@@ -2072,22 +2136,13 @@ impl Lower<'_, '_> {
                     let status = call(self.builder, setter, &[receiver, schema, field, value]);
                     zero_guard(self.builder, status, self.fail);
                     if let Some((old, region, token)) = old {
-                        let drop = self
-                            .imports
-                            .arrays
-                            .as_ref()
-                            .ok_or("E_NOMINAL_ARRAY_ABI")?
-                            .drop;
-                        self.builder.ins().call(drop, &[region, token]);
-                        let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
-                        let slot = self.builder.ins().band_imm_s(old, ARRAY_SLOT_MASK);
-                        let slot = self.builder.ins().iadd_imm_s(slot, -1);
-                        let address = indexed_address(self.builder, context, ARRAY_TOKENS, slot);
-                        let zero = constant(self.builder, 0);
-                        self.builder
-                            .ins()
-                            .store(MemFlagsData::new(), zero, address, 0);
+                        self.drop_array(old, region, token)?;
                     }
+                }
+                Instruction::DropArray(old) => {
+                    let old = self.expression(old)?;
+                    let (region, token) = self.writable_array(old)?;
+                    self.drop_array(old, region, token)?;
                 }
                 // An unused popped element needs no Option record.
                 Instruction::Eval(Guest::ArrayPop(_, array)) => {
@@ -2303,6 +2358,7 @@ fn collect_code(code: &[Instruction], texts: &mut BTreeMap<String, ()>, calls: &
             Instruction::Let(_, expr)
             | Instruction::Set(_, expr)
             | Instruction::Eval(expr)
+            | Instruction::DropArray(expr)
             | Instruction::Return(Some(expr))
             | Instruction::Panic(expr)
             | Instruction::Raise(expr)

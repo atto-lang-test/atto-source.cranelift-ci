@@ -464,10 +464,10 @@ impl Declarations {
         };
         if elements
             .iter()
-            .any(|ty| !matches!(ty, Ty::Int | Ty::Bool | Ty::Enum(_)))
+            .any(|ty| !matches!(ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Enum(_)))
         {
             return Err(error(
-                "E_STATE: an array in actor state holds int, bool or plain enum values",
+                "E_STATE: an array in actor state holds int, double, bool or plain enum values",
             ));
         }
         Ok(elements.len())
@@ -482,13 +482,13 @@ impl Declarations {
             return Ok(cells.iter().map(kind).collect());
         }
         Ok(vec![match ty {
-            Ty::Int => 1,
+            Ty::Int | Ty::Double => 1,
             Ty::ActorRef(target) if self.is_mail_actor(target) => 1,
             Ty::Bool => 2,
             Ty::Text => 3,
             _ => {
                 return Err(error(
-                    "E_STATE: actor state fields are int, bool, String, enum, ActorRef, Array or InvertedArray",
+                    "E_STATE: actor state fields are int, double, bool, String, enum, ActorRef, Array or InvertedArray",
                 ));
             }
         }])
@@ -510,7 +510,13 @@ impl Declarations {
         if messages.iter().any(|ty| {
             !matches!(
                 ty,
-                Ty::Int | Ty::Bool | Ty::Text | Ty::Class(_) | Ty::Enum(_) | Ty::Data(_)
+                Ty::Int
+                    | Ty::Double
+                    | Ty::Bool
+                    | Ty::Text
+                    | Ty::Class(_)
+                    | Ty::Enum(_)
+                    | Ty::Data(_)
             )
         }) {
             return Err(error("E_TYPE: unsupported ActorMail payload"));
@@ -1355,11 +1361,18 @@ impl Declarations {
     /// layout or are state fields, so they are finite.
     pub(super) fn contract_type(&self, ty: Ty) -> String {
         let named = |names: &HashMap<(usize, String), usize>, id: usize| {
-            let found = names.iter().filter(|(_, value)| **value == id).min();
+            // Other files of the namespace have entries for the same number.
+            let found = names
+                .iter()
+                .filter(|((unit, name), value)| {
+                    **value == id && self.units[*unit].declares_type(name)
+                })
+                .min();
             found.map_or_else(String::new, |(key, _)| self.contract_name(key))
         };
         match ty {
             Ty::Int => "int".into(),
+            Ty::Double => "double".into(),
             Ty::Bool => "bool".into(),
             Ty::Text => "String".into(),
             Ty::Bytes => "bytes".into(),

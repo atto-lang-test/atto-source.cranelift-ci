@@ -19,6 +19,7 @@ EXPECTED = {
     "await-steps": (0, ("1: 99", "2: 99", "3: 99", "4: 99", "5: 99", "6: 100", "7: 100", "printing is not an await")),
     "commit-order": (0, ["400", "0"]),
     "restart-skips-init": (0, ["init", "1110", "1211"]),
+    "double-values": (0, ["at -0.8", "1.6", "Infinity", "NaN", "2.0", "1.0e17", "1.0e-5"]),
     "target-list-errors": (1, ["0", "1", "0", "3"]),
     "target-lists": (7, ("130", "5", "3", "3", "1005", "2005", "3005")),
     "unused-slot": (0, ["TERMINATED: actor Sink has ended"]),
@@ -49,7 +50,7 @@ EXPECTED = {
     "private-heaps": (0, ("a19:a", "b19:b")),
     "references-and-union-mail": (0, ("number:1#0", "two:0#1", "number:3#2", "boss done")),
     "restart-budget": (2, []),
-    # main reports the closed mailbox while the actor is still working.
+    # A slow main sends after the actor has ended; see ALSO.
     "restart-stored-state": (0, ("on_start", "on_start", "101", "saw 1", "106", "saw 5", "tear_down",
                                  "CLOSED: actor Counter is stopping", "TERMINATED: actor Counter has ended")),
     "serial-receives": (0, ["start 300", "end 300 done 1", "start 150", "end 150 done 2", "start 20", "end 20 done 3"]),
@@ -57,6 +58,11 @@ EXPECTED = {
     "start-hooks-and-methods": (0, ["ready", "spawned", "small -1", "tens 121", "large 178"]),
     "supervised-children": (0, ("started", "360")),
     "text-state": (0, ["ab", LONG, LONG]),
+}
+# Another correct result, where the order depends on timing.
+ALSO = {
+    "restart-stored-state": ["TERMINATED: actor Counter has ended" if line.startswith("CLOSED") else line
+                             for line in EXPECTED["restart-stored-state"][1]],
 }
 STDIN = {"stage-failed-turn-send": "a\nthrow\n"}
 REJECTED = {
@@ -82,7 +88,8 @@ REJECTED = {
     "targets-without-effect": "using state.read", "targets-wrong-actor": "does not receive",
     "targets-wrong-payload": "type mismatch",
     "init-sets-on-one-path": "on every path or on none",
-    "targets-taken-in-loop": "loop-carried", "targets-unmarked-slot": "copy! or take!",
+    "targets-taken-in-loop": ("loop-carried", "moved by a round of the loop"),
+    "targets-unmarked-slot": "copy! or take!",
     "targets-unmarked-spawn": "copy! or take!", "targets-used-after-take": "use after move",
 }
 
@@ -137,6 +144,7 @@ def main():
                                     input=STDIN.get(name, ""), capture_output=True, text=True, timeout=120)
             actual = result.stdout.splitlines()
             matches = sorted(actual) == sorted(lines) if isinstance(lines, tuple) else actual == lines
+            matches = matches or name in ALSO and sorted(actual) == sorted(ALSO[name])
             assert result.returncode == code and matches, \
                 f"{name} on {carriers} carriers: exit {result.returncode}\n{result.stdout}\n{result.stderr}"
 

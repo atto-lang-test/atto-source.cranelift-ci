@@ -264,7 +264,7 @@ fn what_is_wrong_is_rejected() {
         ),
         (
             "let Poll<Array<int>> p = Poll.Pending; return 0;",
-            "enum fields are int, bool, String or another enum",
+            "enum fields are int, double, bool, String or another enum",
         ),
         ("return Poll<int>;", "E_NOMINAL_SOURCE"),
         (
@@ -394,4 +394,86 @@ pub fnc main(): int {{ val keeper = spawn Keeper(); keeper.send(1); return 0; }}
     let call = "s.last = Poll.Ready { value: zero() }; drop! old.was;";
     let message = compile(&program(call)).expect_err(call);
     assert!(message.contains("E_UPGRADE_MIGRATE_IMPURE"), "{message}");
+}
+
+/// Files of one namespace share declarations, and one declaration can be
+/// imported under another name. Each name means the same generic enum.
+#[test]
+fn generic_declarations_are_used_from_other_files() {
+    let shared = "
+define enum Color as Red, Green end
+define enum Poll<T> { Ready { value: T }, Pending }
+define enum Nested<T> { One { poll: Poll<T> }, Nothing }
+define class Box<T> as
+  pub val T item;
+  pub constructor(T item) { self.item = item; }
+  pub map<U>((fnc(T) => U) change): Box<U> { return new Box<U>(change(self.item)); }
+  pub first<U, V = U>(U first, V second): U { return first; }
+  pub poll<U>(Poll<U> poll, U other): U {
+    return match poll over on Poll.Ready { value } -> value, on Poll.Pending -> other end;
+  }
+end
+fnc or_else<T>(Poll<T> poll, T other): T {
+  return match poll over on Ready { value } -> value, on Pending -> other end;
+}";
+    let files = [("s.atto", shared)];
+    let body = "
+  let P<int> none = P.Pending;
+  val some = P.Ready { value: 7 };
+  val color = P<C>.Ready { value: C.Green };
+  val box = new B<int>(3);
+  val big = box.map(|n| -> n > 2);
+  val nested = N.One { poll: some };
+  val inner = match nested over
+    on N.One { poll } -> match poll over on P.Ready { value } -> value, on P.Pending -> 0 end,
+    on N.Nothing -> 0 end;
+  val seen = match color over on P.Ready { value } -> value eq C.Green ? 1 : 2, on P.Pending -> 3 end;
+  val last = big.item ? box.first(5, \"a\") : 0;
+  return OR(none, 1) * 10000 + box.poll(some, 1) * 1000 + inner * 100 + seen * 10 + last;";
+    let named = |names: [&str; 5]| {
+        ["P<", "P.", "C.", "<C>", "B<", "N.", "OR("]
+            .into_iter()
+            .fold(body.to_owned(), |body, mark| {
+                let [poll, color, class, nested, function] = names;
+                let to = match mark {
+                    "P<" => format!("{poll}<"),
+                    "P." => format!("{poll}."),
+                    "C." => format!("{color}."),
+                    "<C>" => format!("<{color}>"),
+                    "B<" => format!("{class}<"),
+                    "N." => format!("{nested}."),
+                    _ => format!("{function}("),
+                };
+                body.replace(mark, &to)
+            })
+    };
+    let imports = "import enum Poll as Wait from \"./s.atto\";
+import enum Color as Paint from \"./s.atto\";
+import enum Nested as Deep from \"./s.atto\";
+import class Box as Crate from \"./s.atto\";
+import fnc or_else as fallback from \"./s.atto\";";
+    for (import, names) in [
+        ("", ["Poll", "Color", "Box", "Nested", "or_else"]),
+        (
+            "import namespace s from \"./s.atto\";",
+            ["s.Poll", "s.Color", "s.Box", "s.Nested", "s.or_else"],
+        ),
+        (imports, ["Wait", "Paint", "Crate", "Deep", "fallback"]),
+    ] {
+        let source = format!("{import}\npub fnc main(): int {{ {} }}", named(names));
+        if let Some(result) = run_package(&source, &files) {
+            assert_eq!(result, 17715, "{source}");
+        }
+    }
+    let own = "define enum Poll<T> as Mine: T, Other end
+pub fnc main(): int { val p = Poll.Mine(4); return match p over on Poll.Mine(n) -> n, on Poll.Other -> 0 end; }";
+    if let Some(result) = run_package(own, &files) {
+        assert_eq!(result, 4);
+    }
+    let hidden = [(
+        "s.atto",
+        "internal define enum Poll<T> { Ready { value: T }, Pending }",
+    )];
+    let source = "pub fnc main(): int { val p = Poll.Ready { value: 1 }; return 0; }";
+    compile_package(source, &hidden).expect_err("an internal enum of another file");
 }

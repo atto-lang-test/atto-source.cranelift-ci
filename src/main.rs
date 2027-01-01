@@ -188,6 +188,70 @@ fn run_linked_native(
     Ok(())
 }
 
+/// Compiles a program again with the files of its namespaces that declare the
+/// names it uses without an import. Without such files `error` stands.
+fn with_namespaces<T>(
+    path: &std::path::Path,
+    source: &str,
+    error: String,
+    compile: impl Fn(&str, &[functional_pipelines::LinkedUnit]) -> Result<T, String>,
+) -> Result<T, String> {
+    match module_link::load_with_namespaces(path, source) {
+        Ok(None) => Err(error),
+        Ok(Some(program)) => compile(&program.body, &program.units).map_err(|error| {
+            let files: Vec<_> = program
+                .siblings
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            format!("{error}\nalso read for the namespace: {}", files.join(", "))
+        }),
+        Err(other) => Err(format!(
+            "{error}\nlooking for other files of the namespace: {other}"
+        )),
+    }
+}
+
+/// `--check SOURCE.atto --index FILE --index-unit UNIT [--compiler-git-sha SHA]`:
+/// facts of a nominal source. The exit status is 0 if the compiler accepted it,
+/// 1 if FILE says why not, and 2 if there is no FILE.
+fn check_index(args: Vec<std::ffi::OsString>) -> Result<(), String> {
+    let stop = |why: String| -> ! {
+        eprintln!("orescranelift: {why}");
+        std::process::exit(2)
+    };
+    let text: Vec<_> = args.iter().map(|arg| arg.to_str()).collect();
+    let (path, facts, unit, revision) = match text[..] {
+        [_, Some("--index"), _, Some("--index-unit"), Some(unit)] => (&args[0], &args[2], unit, None),
+        [_, Some("--index"), _, Some("--index-unit"), Some(unit), Some("--compiler-git-sha"), Some(sha)]
+            if sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            (&args[0], &args[2], unit, Some(sha))
+        }
+        _ => stop("usage: --check SOURCE.atto --index NEW_FILE --index-unit UNIT [--compiler-git-sha SHA]".into()),
+    };
+    let checked = (|| {
+        let mut bytes = Vec::new();
+        open_source_file(std::path::Path::new(path))?
+            .take(1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        if bytes.len() > 1024 * 1024 {
+            return Err("source exceeds 1 MiB limit".to_string());
+        }
+        let source = std::str::from_utf8(&bytes).map_err(|_| "source is not valid UTF-8")?;
+        let checked = index_nominal_v1::check(source, unit, revision)?;
+        std::fs::File::create_new(facts)
+            .and_then(|mut file| file.write_all(checked.0.as_bytes()))
+            .map_err(|e| format!("index file: {e}"))?;
+        Ok(checked.1)
+    })();
+    match checked {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => Err(why),
+        Err(why) => stop(why),
+    }
+}
 fn run() -> Result<(), String> {
     let mut argv = std::env::args_os();
     let _ = argv.next();
@@ -398,6 +462,10 @@ fn run() -> Result<(), String> {
             .lock()
             .write_all(&object)
             .map_err(|e| e.to_string());
+    }
+    // How atto-index asks every compiler for facts (its docs/FACTS_V1.md).
+    if mode == "--check" {
+        return check_index(argv.collect());
     }
     // Host-only declaration facts use the same bounded file admission as the
     // ordinary compiler, without creating executable code.
@@ -698,9 +766,17 @@ fn run() -> Result<(), String> {
             (source.to_owned(), Vec::new())
         };
         if mode == "check-nominal-source-v1" {
-            return nominal_frontend::check(&body, &imports);
+            return nominal_frontend::check(&body, &imports).or_else(|error| {
+                with_namespaces(&path, source, error, |body, units| {
+                    nominal_frontend::check(body, units)
+                })
+            });
         }
-        let program = nominal_frontend::parse(&body, &imports)?;
+        let program = nominal_frontend::parse(&body, &imports).or_else(|error| {
+            with_namespaces(&path, source, error, |body, units| {
+                nominal_frontend::parse(body, units)
+            })
+        })?;
         if mode == "check-source-http-graph-v1" {
             if !program.root_suspends || program.actors.is_empty() {
                 return Err(
