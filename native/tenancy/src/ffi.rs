@@ -1,5 +1,5 @@
-//! `TenantVmCApi.h`, version 6.
-use crate::{TenantLimits, TenantUsage};
+//! `TenantVmCApi.h`, version 8.
+use crate::{TenantLimits, TenantUsage, Upgraded};
 use std::ffi::{c_char, c_void};
 
 pub type Raw = *mut c_void;
@@ -19,6 +19,13 @@ unsafe extern "C" {
         limits: *const TenantLimits,
         status: *mut i32,
     ) -> Raw;
+    pub fn atto_vm_c_upgrade(
+        host: Raw,
+        vm: Raw,
+        next: Raw,
+        patience_ms: u32,
+        result: *mut UpgradeResult,
+    ) -> i32;
     pub fn ores_vm_c_usage(host: Raw, vm: Raw, usage: *mut TenantUsage) -> i32;
     pub fn ores_vm_c_vm_free(vm: Raw);
     pub fn ores_vm_c_spawn(host: Raw, vm: Raw, kind: u32, status: *mut i32) -> Raw;
@@ -140,6 +147,16 @@ pub struct HttpGrant {
     pub timeout_ms: u32,
     pub max_body_bytes: u64,
 }
+
+/// `AttoVmCUpgrade`
+#[repr(C)]
+#[derive(Default)]
+pub struct UpgradeResult {
+    pub done: Upgraded,
+    pub kind: u32,
+    pub reserved: u32,
+}
+const _: () = assert!(size_of::<UpgradeResult>() == 32);
 
 /// `OresVmCTurnEnd`
 #[repr(C)]

@@ -20,7 +20,7 @@ use turn::Queue;
 pub use turn::TenantTurn;
 pub use types::{ActorTypes, ValueRefused};
 
-const REQUIRED_API_VERSION: u32 = 7;
+const REQUIRED_API_VERSION: u32 = 8;
 
 macro_rules! codes {
     ($(#[$doc:meta])* $name:ident { $($variant:ident = $code:literal),+ $(,)? }) => {
@@ -50,7 +50,8 @@ codes! {
         StaleHandle = 6, ForeignHandle = 7, NotRunning = 8, Busy = 9, PayloadTooLarge = 10, ActorQuota = 11,
         UnknownActor = 12, ActorStopping = 13, MailboxFull = 14, HeapBudget = 15, BadKind = 16, GuestError = 17,
         ReplyTooLarge = 18, TenantFailed = 19, HostClosed = 20, SignalHandlerLost = 21, ActorRestarted = 22,
-        ActorTerminated = 23, ConfidentialComputeUnavailable = 24,
+        ActorTerminated = 23, ConfidentialComputeUnavailable = 24, NoContract = 25, InterfaceChanged = 26,
+        StateChanged = 27,
     }
 }
 codes! {
@@ -195,6 +196,36 @@ pub struct TenantUsage {
     pub waiting_messages: u64,
 }
 const _: () = assert!(size_of::<TenantLimits>() == 64 && size_of::<TenantUsage>() == 80);
+
+/// What an upgrade did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)] // the start of AttoVmCUpgrade
+pub struct Upgraded {
+    /// 1 for the guest that the tenant was opened with, and one more with each upgrade.
+    pub code_generation: u64,
+    /// Actors that now run the new code.
+    pub switched: u64,
+    /// Actors without state to take over, as `main`. They run the old code until they end.
+    pub left: u64,
+}
+
+/// An upgrade that did not happen. The tenant goes on with the code it had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpgradeRefused {
+    pub status: Status,
+    /// For [`Status::InterfaceChanged`] and [`Status::StateChanged`], the first actor kind in the way.
+    pub kind: Option<u32>,
+}
+impl fmt::Display for UpgradeRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the upgrade was refused: {}", self.status)?;
+        match self.kind {
+            Some(kind) => write!(f, ", because of actor kind {kind}"),
+            None => Ok(()),
+        }
+    }
+}
+impl std::error::Error for UpgradeRefused {}
 
 // Each owner below holds a live pointer from the matching C function until its `drop`, and the `Arc`s keep a parent
 // alive for as long as its children. That is what the C API asks for, and it allows every handle on any thread.
@@ -347,6 +378,37 @@ impl TenantVm {
             raw,
             vm: self.0.clone(),
         }))
+    }
+
+    /// Gives its actors the code of another guest. They keep their references, their waiting messages and the state of
+    /// their last turn, and a later call with the earlier guest goes back.
+    ///
+    /// No turn of this tenant starts from now on, and this blocks up to `patience` for those that run. If that is not
+    /// enough, the status is [`Status::Busy`]. Other tenants do not wait. Its [`ActorTypes`] still fit its old kinds.
+    pub fn upgrade(
+        &self,
+        next: &TenantGuest,
+        patience: Duration,
+    ) -> Result<Upgraded, UpgradeRefused> {
+        let patience_ms = u32::try_from(patience.as_millis()).unwrap_or(u32::MAX);
+        let mut result = ffi::UpgradeResult::default();
+        let status = Status::from_code(unsafe {
+            ffi::atto_vm_c_upgrade(
+                self.0.host.raw,
+                self.0.raw,
+                next.0.0,
+                patience_ms,
+                &mut result,
+            )
+        });
+        match status {
+            Status::Ok => Ok(result.done),
+            Status::InterfaceChanged | Status::StateChanged => Err(UpgradeRefused {
+                status,
+                kind: Some(result.kind),
+            }),
+            _ => Err(UpgradeRefused { status, kind: None }),
+        }
     }
 
     /// What it has used so far. Still answers after the tenant has ended, and can wait for a moment while it ends.

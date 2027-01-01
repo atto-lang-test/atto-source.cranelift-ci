@@ -26,3 +26,7 @@ path = "src/files_suite.rs"
 [[bin]]
 name = "http-suite"
 path = "src/http_suite.rs"
+
+[[bin]]
+name = "upgrade-suite"
+path = "src/upgrade_suite.rs"
