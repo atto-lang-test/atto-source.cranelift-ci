@@ -130,9 +130,9 @@ pub fnc main(): int { val w = spawn Worker(); w.send(1); return 0; }
     );
 }
 
-/// The index names what coverage has no counters for yet.
+/// Call counters do not reach into actors yet, and say so.
 #[test]
-fn suspending_and_failing_actors_have_facts_but_no_counters() {
+fn suspending_and_failing_actors_have_facts() {
     let source = "define actor Worker as
   let int total = 0;
   on_start(): void using state.write { self.handle_state(critical-write |s| -> { s.total = 1; }); }
@@ -158,16 +158,12 @@ pub fnc main(): int { val w = spawn Worker(); w.send(false); return 0; }
     assert!(mail[0].contains(r#""type":"bool","mutable":false,"role":"mail""#));
 
     let dir = dir("failing-map", source);
-    for command in [
-        "emit-coverage-nominal-object-v1",
-        "emit-profile-nominal-object-v1",
-    ] {
-        let out = compiler(&dir, &[command, "p.atto", "p.atto", "m"]);
-        let error = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success() && out.stdout.is_empty());
-        assert!(error.contains("E_COVERAGE_UNSUPPORTED"), "{error}");
-        assert!(!dir.0.join("m").exists());
-    }
+    let args = ["emit-profile-nominal-object-v1", "p.atto", "p.atto", "m"];
+    let out = compiler(&dir, &args);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(error.contains("E_PROFILE_UNSUPPORTED"), "{error}");
+    assert!(!dir.0.join("m").exists());
 }
 
 /// A `for ... of` loop takes a guard number (atto.tool-hooks.v1), and coverage
