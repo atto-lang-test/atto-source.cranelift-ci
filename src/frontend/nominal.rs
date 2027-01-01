@@ -6823,6 +6823,13 @@ impl<'d> Checker<'d> {
     fn guard_expression_allowed(expr: &Expr) -> bool {
         match expr {
             Expr::Int(_) | Expr::Bool(_) | Expr::Text(_) | Expr::Name(_) => true,
+            // `Poll<int>.Pending`, or `Poll.Pending` before its type is known.
+            Expr::Member(owner, _)
+                if matches!(owner.as_ref(), Expr::Type(_))
+                    || inference::open_site(owner).is_some() =>
+            {
+                true
+            }
             Expr::Member(receiver, _) => Self::guard_expression_allowed(receiver),
             Expr::Prefix(op, operand) => {
                 matches!(op.as_str(), "!" | "not" | "-" | "copy!!")

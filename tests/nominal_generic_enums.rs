@@ -106,6 +106,12 @@ fn generic_enums_are_made_matched_and_compared() {
              return match p over on Poll.Ready as r -> r.value, on Poll.Pending -> 0 end;",
             2,
         ),
+        // In a guard, which may not call anything.
+        (
+            "val p = Poll<int>.Pending;
+             return match 1 over on 1 when p eq Poll<int>.Pending -> 1, on _ -> 2 end;",
+            1,
+        ),
         // Equality, also through a limit.
         (
             "return same(Poll<int>.Ready { value: 1 }, Poll<int>.Ready { value: 1 }) ? 1 : 0;",
@@ -359,4 +365,33 @@ pub fnc main(): int {
             .any(|text| text.contains("enum Poll<Poll<Color>>{")),
         "{before:?}"
     );
+}
+
+#[test]
+fn an_upgrade_block_may_make_a_generic_enum() {
+    let program = |block: &str| {
+        format!(
+            "
+define enum Poll<T> {{ Ready {{ value: T }}, Pending }}
+define enum Old {{ Done {{ by: int }}, Waiting }}
+fnc zero(): int {{ return 0; }}
+define actor Keeper receives int as
+  state {{ let Poll<int> last = Poll.Pending; }}
+  upgrade from (Old was) as |old, s| -> {{ {block} }}
+  receive(ActorMail<int> mail): void {{ return; }}
+end
+pub fnc main(): int {{ val keeper = spawn Keeper(); keeper.send(1); return 0; }}"
+        )
+    };
+    for poll in ["Poll", "Poll<int>"] {
+        let block = format!(
+            "s.last = match old.was over
+               on Done {{ by }} -> {poll}.Ready {{ value: by }}, on Waiting -> {poll}.Pending
+             end;"
+        );
+        compile(&program(&block)).expect(&block);
+    }
+    let call = "s.last = Poll.Ready { value: zero() }; drop! old.was;";
+    let message = compile(&program(call)).expect_err(call);
+    assert!(message.contains("E_UPGRADE_MIGRATE_IMPURE"), "{message}");
 }
