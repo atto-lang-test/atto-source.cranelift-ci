@@ -9039,6 +9039,12 @@ impl<'d> Checker<'d> {
                                 ),
                             ));
                         }
+                        if name == "expect" {
+                            let [message] = args else {
+                                return Err(error("expect requires one String message"));
+                            };
+                            return self.expect_success(scope, receiver, message);
+                        }
                         if !args.is_empty() {
                             return Err(error("sum inspection arity"));
                         }
@@ -11433,7 +11439,7 @@ mod library_checks {
             fnc plain(String s): int { return 1; }
             susp fnc waits(String s, Array<int> seen): int { await process.sleep_async(1); return seen.size; }
             pub susp fnc main(): int {
-              val Future<int> later = task<int> { await process.sleep_async(1); return 2; };
+              val later = task<int> { await process.sleep_async(1); return 2; };
               val first = await waits("a", [1]);
               return first + await later;
             }
