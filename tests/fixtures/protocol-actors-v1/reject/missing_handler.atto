@@ -18,7 +18,8 @@ define actor Counter implements Counting as
   receive(ActorMail<Start | Add | Finish> mail): void using state.read, state.write {
     do match mail.value over
       on is Start as val start -> {
-        self.handle_state(critical-write |s| -> { s.sum = start.from; });
+        val first = start.from;
+        self.handle_state(critical-write |s| -> { s.sum = first; });
         mail.respond_with(true).unwrap();
       }
       on is Finish as val finish -> {
