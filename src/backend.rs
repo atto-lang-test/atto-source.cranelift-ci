@@ -1562,7 +1562,10 @@ mod native_named_signed64_differential {
         // The same guest compositions are expected by Java and .NET; the
         // LLVM reference and C-generated WASM ABI tests check equivalent math.
         for (expr, expected) in [
-            ("Integer.bit_xor(Integer.mod(-9,4),Integer.pow(2,3))", 11_i64),
+            (
+                "Integer.bit_xor(Integer.mod(-9,4),Integer.pow(2,3))",
+                11_i64,
+            ),
             ("Integer.rem(Integer.bit_xor(5,3),Integer.pow(2,2))", 2),
             ("Integer.pow(Integer.rem(-9,4)+3,3)", 8),
             ("Integer.mod(Integer.pow(-2,3),5)", 2),

@@ -6,7 +6,7 @@ fn verify_counter_sources() {
     for (path, expected) in [
         (
             "stdlib/core/counter_math.atto",
-            "8950977fdb4facfbd0fc7f10521800cd87952255b18be121d704567ec4abd0f6",
+            "cc9233830cfd37233de2db34104e47cd265de8493b59a1eb7aca00aebf03fad7",
         ),
         (
             "stdlib/std/sharded_counter.atto",

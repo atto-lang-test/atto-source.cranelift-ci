@@ -1381,6 +1381,9 @@ impl Parser {
                 value = owner;
                 continue;
             }
+            if self.variant_clause(&mut value)? {
+                continue;
+            }
             if let Some(arguments) = self.call_type_arguments(&value) {
                 value = Expr::Generic(Box::new(value), arguments);
             }
