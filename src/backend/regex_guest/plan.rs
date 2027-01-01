@@ -336,6 +336,7 @@ impl Parser {
     fn name(&mut self) -> R<String> {
         let name = self.id()?;
         if name.len() > 64
+            || crate::frontend::primitive_spelling::is_type_name(&name)
             || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             || matches!(
                 name.as_str(),
