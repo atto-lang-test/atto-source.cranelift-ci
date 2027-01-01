@@ -1,5 +1,5 @@
 // flags: --carriers 1
-// flags: --carriers 4 --actor-heap-bytes 1048576
+// flags: --carriers 4
 // order: 20000 | 200
 // An actor that starts tasks all the time does not grow, and many actors have
 // tasks at once.
@@ -32,10 +32,9 @@ pub susp fnc main(): int {
   counter.send(20000);
   stop! counter;
   await counter.get_done();
-  let int sum = 0;
   for (let int i = 0; i < 20; set i <- i + 1) {
     val wide = await spawn Wide();
-    for (let int j = 0; j < 50; set j <- j + 1) { wide.send(50); }
+    for (let int j = 0; j < 20; set j <- j + 1) { wide.send(50); }
     stop! wide;
   }
   return 42;

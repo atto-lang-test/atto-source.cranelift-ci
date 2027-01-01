@@ -31,6 +31,7 @@ define actor Worker as
       }
       on Forget -> {
         val a = task<int> { await process.sleep_async(1); throw! new Error("asked"); };
+        await process.sleep_async(10);
       }
     end
   }
