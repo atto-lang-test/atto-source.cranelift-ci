@@ -329,6 +329,8 @@ fn mark_bound(code: &[Instruction], locals: &mut [Origin]) {
 /// What the program has to support because of the calls it keeps.
 #[derive(Default)]
 pub(super) struct Needs {
+    /// A future of the runtime is awaited.
+    pub(super) awaits_runtime: bool,
     /// A kept call is awaited.
     pub(super) awaits: bool,
     /// An `await` has to choose between functions.
@@ -364,7 +366,10 @@ pub(super) fn resolve(
         })?;
     }
     if held.is_empty() {
-        return Ok(Needs::default());
+        return Ok(Needs {
+            awaits_runtime: true,
+            ..Needs::default()
+        });
     }
     let mut origins = Origins {
         locals: bodies
@@ -417,7 +422,9 @@ pub(super) fn resolve(
                 }
                 Value::Await(ty, awaited) => {
                     let future = match &mut **awaited {
-                        Value::SuspCall(..) | Value::HeldAwait(..) | Value::Http(..) => {
+                        Value::SuspCall(..) | Value::HeldAwait(..) => return Ok(()),
+                        Value::Http(..) => {
+                            needs.awaits_runtime = true;
                             return Ok(());
                         }
                         Value::Cli(CliOp::TaskAwait, all) => &mut all[0],
@@ -432,6 +439,7 @@ pub(super) fn resolve(
                         origin.runtime |= runtime;
                     }
                     if origin.held.is_empty() {
+                        needs.awaits_runtime = true;
                         return Ok(());
                     }
                     if origin.runtime {

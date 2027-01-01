@@ -5228,6 +5228,7 @@ struct Checker<'a> {
     uses_stdout: bool,
     uses_process: bool,
     uses_http: bool,
+    awaits_future: bool,
     uses_cli: bool,
     uses_channel_probe: bool,
     uses_nio: bool,
@@ -5289,6 +5290,7 @@ impl<'d> Checker<'d> {
             uses_stdout: false,
             uses_process: false,
             uses_http: false,
+            awaits_future: false,
             uses_cli: false,
             uses_channel_probe: false,
             uses_nio: false,
@@ -9711,6 +9713,7 @@ fn checked_root(
     let mut uses_stdout = false;
     let mut uses_process = false;
     let mut uses_http = false;
+    let mut awaits_future = false;
     let mut uses_cli = false;
     let mut uses_channel_probe = false;
     let mut uses_nio = false;
@@ -9792,6 +9795,7 @@ fn checked_root(
         uses_stdout |= checker.uses_stdout;
         uses_process |= checker.uses_process;
         uses_http |= checker.uses_http;
+        awaits_future |= checker.awaits_future;
         uses_cli |= checker.uses_cli;
         uses_channel_probe |= checker.uses_channel_probe;
         uses_nio |= checker.uses_nio;
@@ -9815,6 +9819,7 @@ fn checked_root(
         .collect();
     let kept = held::resolve(&mut functions, &mut tasks)?;
     uses_cli |= kept.awaits;
+    uses_http |= awaits_future && kept.awaits_runtime;
     uses_dispatch |= kept.dispatch;
     purity::check(&declarations, &functions, &tasks)?;
     columns::load_once(
