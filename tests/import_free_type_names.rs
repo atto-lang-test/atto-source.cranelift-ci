@@ -48,6 +48,17 @@ fn accepted(source: &str, mode: &str, values: &[&str]) -> Vec<u8> {
     out.stdout
 }
 
+/// Like `accepted`, for modes that may print nothing.
+fn compiled(source: &str, mode: &str) -> Vec<u8> {
+    let out = Guest::new(source).compile(mode, &[]);
+    assert!(
+        out.status.success(),
+        "{mode}: {source}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
 fn refused(source: &str, mode: &str) -> String {
     let out = Guest::new(source).compile(mode, &[]);
     assert!(!out.status.success(), "{mode} accepted: {source}");
@@ -93,15 +104,6 @@ fn every_spelling_gives_the_same_program() {
             &[],
             "42",
         ),
-        // Classes, fields and methods.
-        (
-            "define class Box as\n  INT held;\n  constructor(INT start) { self.held = start; }\n  \
-             pub mtd add(INT more): INT { return self.held + more; }\nend\n\
-             pub fnc main(): INT {\n  val Box b = new Box(40);\n  val BOOL big = b.add(1) > 2;\n  \
-             if big do return b.add(2); fi\n  return 0;\n}\n",
-            &[],
-            "42",
-        ),
     ];
     for (template, values, expected) in guests {
         let plain = spell(template, "int", "bool");
@@ -115,6 +117,37 @@ fn every_spelling_gives_the_same_program() {
             assert_eq!(accepted(&source, "emit-object", &[]), object, "{source}");
             assert_eq!(accepted(&source, "run", values), shown, "{source}");
         }
+    }
+}
+
+#[test]
+fn classes_actors_and_unsigned_entries_accept_every_spelling() {
+    let guests = [
+        (
+            "emit-hosted-nominal-object-v1",
+            "define class Box as\n  INT held;\n  constructor(INT start) { self.held = start; }\n  \
+             pub add(self)(INT more): INT { return self.held + more; }\nend\n\
+             pub fnc main(): INT {\n  val Box b = new Box(40);\n  val BOOL big = b.add(1) > 2;\n  \
+             if big do return b.add(2); fi\n  return 0;\n}\n",
+        ),
+        (
+            "check-nominal-source-v1",
+            "fnc pick(BOOL up, INT a): INT { if up do return a; fi return 0; }\n\
+             pub fnc main(): INT { return pick(true, 42); }\n",
+        ),
+    ];
+    for (mode, template) in guests {
+        let plain = compiled(&spell(template, "int", "bool"), mode);
+        for (int, boolean) in [("i64", "boolean"), ("int64", "bool"), ("int64", "boolean")] {
+            let source = spell(template, int, boolean);
+            assert_eq!(compiled(&source, mode), plain, "{source}");
+        }
+    }
+    let unsigned = "pub fnc main(u64 x):u64{return x+1;}";
+    let plain = accepted(unsigned, "emit-object-u64", &[]);
+    for name in ["uint", "uint64"] {
+        let source = unsigned.replace("u64", name);
+        assert_eq!(accepted(&source, "emit-object-u64", &[]), plain, "{source}");
     }
 }
 
