@@ -106,3 +106,18 @@ fn a_program_without_protocols_may_still_use_the_words() {
         pub fnc main(): int { val protocol = new Phone(2); return call(40) + protocol.call; }";
     compile_package(main, &[]).expect(main);
 }
+
+#[test]
+fn other_generated_classes_are_not_handles() {
+    let main = "
+        define inverted class Ball as
+          pub let int x;
+          pub constructor(int x) { self.x = x; }
+        end
+        define class World as
+          pub val mut InvertedArray<Ball> balls;
+          pub constructor() { self.balls = new InvertedArray<Ball>(); }
+        end
+        pub fnc main(): int { val world = new World(); return 42; }";
+    compile_package(main, &[]).expect(main);
+}

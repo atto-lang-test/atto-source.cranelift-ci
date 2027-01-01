@@ -513,10 +513,15 @@ pub(super) fn kept(place: &str, args: &[TypeSyntax]) -> Result<(), String> {
 }
 
 /// The actor and the state of a handle class, and the message of a step class.
+/// The names of other generated classes start with `$`, and a generic copy has
+/// its type arguments in its name.
 fn parts(class: &str) -> Option<(&str, &str, Option<&str>)> {
+    let word = |part: &str| {
+        !part.is_empty() && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    };
     let mut parts = class.split('$');
     let (actor, state) = (parts.next()?, parts.next()?);
-    Some((actor, state, parts.next()))
+    (word(actor) && word(state)).then(|| (actor, state, parts.next()))
 }
 
 impl Declarations {
