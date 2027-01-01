@@ -183,20 +183,26 @@ What a lambda uses from outside is decided where it is written:
 
 | From outside | A lambda written as an argument that is only lent | Any other lambda |
 | --- | --- | --- |
-| A copyable value | Copied in | Copied in |
+| A copyable value that the lambda does not set | Copied in | Copied in |
+| A `let` variable with a copyable value that the lambda sets | `E_CAPTURE` | Moves in |
 | An object | Borrowed until the call ends | Moves in |
 | An object that is only lent to the function | Borrowed until the call ends | `E_CAPTURE` |
 
-A function value is one immutable record. Its schema names the compiled body, and
-its fields are the captured values. A call selects the body by schema, as an
-interface call does, so there are no function pointers and no run-time code. All
-calls of one suspending type go through one function that makes this choice, so the
+A variable that moved in keeps its value between calls. The name cannot be used
+outside any more (`E_MOVED`), unless it is set again, which makes another variable.
+
+A function value is one record. Its schema names the compiled body, and its fields
+are the captured values. The body reads and sets a variable directly in the record,
+so a call that starts during another call sees its changes. A call selects the body
+by schema, as an interface call does, so there are no function pointers and no
+run-time code. All calls of one suspending type go through one function that makes this choice, so the
 rest of the compiler sees an ordinary suspending call.
 
 These limits are checked and give `E_CAPTURE`, `E_BORROW` or `E_FUNCTION_TYPE`:
 
 - The body reads the objects that the lambda keeps. It cannot change them, give
-  them away or set an outer variable. A lambda keeps at most 16 values.
+  them away or put another object in their variable. A lambda keeps at most 16
+  values.
 - A lambda cannot keep a socket, a thread, a future or a row of an
   `InvertedArray`.
 - A function value cannot be a member of a union, or be kept in actor state.

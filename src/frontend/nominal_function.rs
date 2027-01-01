@@ -2,14 +2,16 @@
 //! callable-owned-closure-abi-v1 and the decisions on function type spellings,
 //! on objects in lambdas and on where a function value may be kept).
 //!
-//! A function value is an immutable record with the captured values. Its record
+//! A function value is a record with the captured values. Its record
 //! schema names the code, so a call finds its target the way an interface call
 //! does, and no address or index that a program could forge exists at run time.
 //!
 //! A function value has one owner, like an object. A lambda that is only lent to
 //! a call borrows the objects it uses. Every other lambda owns them: they move in
-//! where the lambda is written. Copyable values are copied then. The body sees an
-//! object as a read-only loan, so it can neither change it nor give it away.
+//! where the lambda is written. Copyable values are copied then,
+//! unless the lambda sets the variable: that moves in too and lives in the record. The
+//! body sees an object as a read-only loan, so it can neither change it nor give it
+//! away.
 use super::*;
 
 /// Record schemas of function values lie between the classes and the sums.
