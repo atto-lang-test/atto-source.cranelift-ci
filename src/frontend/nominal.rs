@@ -2667,9 +2667,7 @@ impl Parser {
         };
         let module = if module {
             if !self.at_module() {
-                return Err(error(
-                    "an imported module file must start with its module; import a file without one as a namespace",
-                ));
+                return Err(error("a compiler library must start with its module"));
             }
             self.need("define")?;
             let public = self.eat("pub");
@@ -3117,6 +3115,11 @@ impl ModuleGraph {
                 ))),
                 _ => Ok(()),
             };
+        }
+        if !modules && !unit.compiler_owned {
+            return Err(error(
+                "the file declares no module; import a file without one as a namespace",
+            ));
         }
         // A file path never leaves its package, so only an import from another
         // package, which has an expected namespace, needs the module to be `pub`.
