@@ -5373,6 +5373,13 @@ impl Declarations {
                         init: field.init,
                     });
                 }
+                for field in &mut fields {
+                    if let (Ty::Enum(_) | Ty::Data(_) | Ty::Owning(_), Some(init)) =
+                        (field.ty, &field.init)
+                    {
+                        field.init = Some(result.default_variant(unit, init, field.ty)?);
+                    }
+                }
                 result.check_stored_fields(id, &fields)?;
                 result.classes[id].fields = fields;
             }
@@ -5397,7 +5404,9 @@ impl Declarations {
                         }
                         Expr::Bool(_) => Ty::Bool,
                         Expr::Text(_) => Ty::Text,
-                        Expr::Member(..) if matches!(field.ty, Ty::Enum(_)) => field.ty,
+                        _ if matches!(field.ty, Ty::Enum(_) | Ty::Data(_) | Ty::Owning(_)) => {
+                            field.ty
+                        }
                         Expr::Name(name) if name == "None" && matches!(field.ty, Ty::Option(_)) => {
                             field.ty
                         }
@@ -6379,7 +6388,11 @@ impl<'d> Checker<'d> {
             Expr::Name(name) if matches!(formal.ty, Ty::Function(_)) => scope.contains_key(name),
             Expr::Member(..) if matches!(formal.ty, Ty::Function(_)) => false,
             Expr::Name(name) => name != "None",
-            Expr::Member(..) | Expr::Index(..) => true,
+            // `Tree.Leaf` is a fresh value too, also while its type arguments are open.
+            Expr::Member(owner, _) => {
+                inference::open_site(owner).is_none() && !self.names_variant(scope, arg)
+            }
+            Expr::Index(..) => true,
             Expr::Prefix(op, _) => op == "borrow!",
             _ => false,
         };
@@ -8234,22 +8247,9 @@ impl<'d> Checker<'d> {
                                 self.uses_arrays = true;
                                 TypedValue::owned(field.ty, Value::ArrayNew(Vec::new()))
                             }
-                            Expr::New(..) if matches!(field.ty, Ty::Class(_)) => {
-                                self.expression(scope, &initial)?
-                            }
-                            Expr::Int(_) | Expr::Bool(_) | Expr::Text(_) | Expr::ChannelNew(..) => {
-                                self.expression(scope, &initial)?
-                            }
-                            // Declaration checking admits only `None`.
-                            Expr::Name(_) => {
-                                self.expression_expected(scope, &initial, Some(field.ty))?
-                            }
-                            Expr::Prefix(ref op, ref operand)
-                                if op == "-" && matches!(operand.as_ref(), Expr::Int(_)) =>
-                            {
-                                self.expression(scope, &initial)?
-                            }
-                            _ => return Err(error("unsupported default field initializer")),
+                            // It has also admitted only literals, `None`, channels,
+                            // variants of an enum and objects of the same file.
+                            _ => self.expression_expected(scope, &initial, Some(field.ty))?,
                         }
                     } else {
                         self.expression_expected(
