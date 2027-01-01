@@ -3148,6 +3148,8 @@ impl Formal {
         let owned = match arg {
             Expr::Prefix(op, _) => op == "take!",
             Expr::New(..) => true,
+            // A struct literal. An enum value is written the same way.
+            Expr::Variant(..) => matches!(self.ty, Ty::Class(_)),
             _ => false,
         };
         if self.transfer && owned {

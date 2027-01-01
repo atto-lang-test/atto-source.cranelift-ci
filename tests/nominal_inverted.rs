@@ -449,7 +449,7 @@ fn rows_and_parameters_that_accept_ownership() {
     check(
         &source(
             bump,
-            "val a = bump(borrow! mut ps[0]); val b = bump(new Point(3, 4));
+            "val a = bump(borrow! mut ps[0]); val b = bump(Point { x: 3, y: 4 });
              val c = grow(borrow! mut ps);
              return a * 10000 + b * 100 + c * 10 + ps[1].x - ps[0].x + 11;",
         ),
@@ -459,7 +459,7 @@ fn rows_and_parameters_that_accept_ownership() {
         &source(
             "define class Box as val Point p; end
              fnc keep(mut Point p): Box { return new Box(take! p); }",
-            "val b = keep(borrow! mut ps[0]); return b.p.x;",
+            "val b = keep(ps[0]); return b.p.x;",
         ),
         "E_OWNERSHIP",
     );
