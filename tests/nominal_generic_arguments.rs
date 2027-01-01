@@ -202,3 +202,119 @@ fn what_is_wrong_is_rejected() {
         assert!(message.contains(reason), "{declaration}: {message}");
     }
 }
+
+const VARIANTS: &str = "
+define enum Poll<T> { Ready { value: T }, Pending }
+define enum Either<L, R> { Left { value: L }, Right { value: R } }
+define enum Opt<T, D = T> as Full: T, Empty: D end
+define class Point as pub val int x; pub constructor(int x) { self.x = x; } end
+fnc both(bool a, bool b): bool { return a and b; }
+fnc ready<T>(Poll<T> p): int {
+  return match p over on Ready { value } -> 1, on Pending -> 0 end;
+}
+";
+fn variants(body: &str) -> String {
+    format!("{VARIANTS}\npub fnc main(): int {{ {body} }}")
+}
+
+/// `Poll.Ready<int>` is another spelling of `Poll<int>.Ready`.
+#[test]
+fn type_arguments_after_the_variant_compile_to_the_same_object() {
+    for (after, before) in [
+        (
+            "Poll.Ready<int> { value: 7 }",
+            "Poll<int>.Ready { value: 7 }",
+        ),
+        ("Poll.Pending<int>", "Poll<int>.Pending"),
+        (
+            "Poll.Ready<T=int> { value: 7 }",
+            "Poll<T=int>.Ready { value: 7 }",
+        ),
+        ("Opt.Full<int>(7)", "Opt<int>.Full(7)"),
+        ("Opt.Full<D=bool>(7)", "Opt<int, bool>.Full(7)"),
+        // What is left out follows from the field, in both places.
+        (
+            "Either.Left<R=bool> { value: 1 }",
+            "Either<int, bool>.Left { value: 1 }",
+        ),
+        (
+            "Either<R=bool>.Left { value: 1 }",
+            "Either<int, bool>.Left { value: 1 }",
+        ),
+        (
+            "Either.Right<int> { value: true }",
+            "Either<int, bool>.Right { value: true }",
+        ),
+    ] {
+        let object = |value: &str| compile(&variants(&format!("val a = {value}; return 0;")));
+        let after_variant = object(after).unwrap_or_else(|message| panic!("{after}: {message}"));
+        assert!(after_variant == object(before).unwrap(), "{after}");
+    }
+}
+
+#[test]
+fn type_arguments_after_the_variant_work_wherever_a_value_ends() {
+    for (body, expected) in [
+        ("return ready(Poll.Pending<int>);", 0),
+        ("return ready(Poll.Ready<int> { value: 7 });", 1),
+        ("return Poll.Pending<int> eq Poll<int>.Pending ? 3 : 4;", 3),
+        (
+            "val p = ready(Poll.Pending<int>) == 0 ? Poll.Pending<int> : Poll.Ready { value: 2 }; return ready(p);",
+            0,
+        ),
+        (
+            "let Either<int, bool> e = Either.Left<R=bool> { value: 5 };
+             return match e over on Left { value } -> value, on Right { value } -> 0 end;",
+            5,
+        ),
+        // The same signs as comparisons.
+        (
+            "val p = new Point(1); val c = 2; return p.x < c ? 1 : 2;",
+            1,
+        ),
+        (
+            "val p = new Point(1); val c = 2; val d = 3; return both(p.x < c, d > c) ? 1 : 2;",
+            1,
+        ),
+    ] {
+        if let Some(result) = run(&variants(body)) {
+            assert_eq!(result, expected, "{body}");
+        }
+    }
+}
+
+#[test]
+fn wrong_type_arguments_after_the_variant_are_refused() {
+    for (body, reason) in [
+        (
+            "val a = Poll<int>.Ready<int> { value: 7 };",
+            "are given twice",
+        ),
+        ("val a = Poll<int>.Pending<int>;", "are given twice"),
+        ("val a = Poll.Ready<bool> { value: 7 };", "type mismatch"),
+        (
+            "val a = Poll.Pending<int, int>;",
+            "takes 1 type arguments, found 2",
+        ),
+        (
+            "val a = Either.Left<X=bool> { value: 1 };",
+            "no type parameter X",
+        ),
+        (
+            "val a = Either.Left<L=bool> { value: true };",
+            "R does not follow",
+        ),
+        ("let Poll<int> a = Poll.Pending<bool>;", "type mismatch"),
+        (
+            "let Either<int, int> a = Either.Left<R=bool> { value: 1 };",
+            "type mismatch",
+        ),
+        (
+            "val p = new Point(1); val a = p.x<int>;",
+            "a generic type is not a value",
+        ),
+    ] {
+        let message = compile(&variants(&format!("{body} return 0;"))).expect_err(body);
+        assert!(message.contains(reason), "{body}: {message}");
+    }
+}
