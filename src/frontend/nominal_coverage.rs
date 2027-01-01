@@ -94,10 +94,6 @@ const REFUSED: &[&str] = &[
     "rt",
     "mtd",
 ];
-/// Words that the index describes, but that have no counters yet.
-const UNCOUNTED: &[&str] = &[
-    "susp", "suspends", "await", "throw", "raise", "raise!", "panic", "panic!",
-];
 
 #[derive(Clone, Copy, Default)]
 struct Ordinals {
@@ -147,6 +143,7 @@ fn type_name(ty: &TypeSyntax) -> String {
     match ty.name.join(".").as_str() {
         "$product" => format!("({})", args.join(",")),
         "$union" => args.join("|"),
+        "$fnc" => format!("fnc({})=>{}", args[1..].join(","), args[0]),
         name if args.is_empty() => name.into(),
         name => format!("{name}<{}>", args.join(",")),
     }
@@ -157,16 +154,8 @@ fn unsupported(what: &str) -> String {
 }
 
 impl Plan {
-    fn new(
-        source: &str,
-        tokens: &[String],
-        starts: &[usize],
-        counted: bool,
-    ) -> Result<Self, String> {
-        let refused = |word: &&String| {
-            REFUSED.contains(&word.as_str()) || counted && UNCOUNTED.contains(&word.as_str())
-        };
-        if let Some(word) = tokens.iter().find(refused) {
+    fn new(source: &str, tokens: &[String], starts: &[usize]) -> Result<Self, String> {
+        if let Some(word) = tokens.iter().find(|word| REFUSED.contains(&word.as_str())) {
             return Err(unsupported(&format!("'{word}' has no coverage lowering")));
         }
         let (mut line, mut column, mut from) = (1, 1, 0);
@@ -474,14 +463,13 @@ impl Parser {
 }
 
 /// The same program as `parse`, with an `Instruction::Cover` at every site.
-/// Only a `counted` one is for an object; the index takes more programs.
-pub(crate) fn parse_covered(source: &str, counted: bool) -> Result<(Program, Inventory), String> {
+pub(crate) fn parse_covered(source: &str) -> Result<(Program, Inventory), String> {
     let (tokens, starts) = lex_at(source)?;
     let mut parser = Parser::new(source, &[])?;
     if parser.tokens != tokens {
         return Err(unsupported("module declarations"));
     }
-    parser.cover = Some(Plan::new(source, &tokens, &starts, counted)?);
+    parser.cover = Some(Plan::new(source, &tokens, &starts)?);
     let root = parser.unit_body(false, false)?;
     let plan = parser.cover.take().expect("the plan stays until here");
     if let Some(what) = plan.refused {

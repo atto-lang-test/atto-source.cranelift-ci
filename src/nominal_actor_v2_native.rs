@@ -876,6 +876,7 @@ fn callback(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let mut fbctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
     let entry = b.create_block();
@@ -917,7 +918,7 @@ fn callback(
         array_context: Some(arrays),
         array_frame: None,
         actor_heap: None,
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: vec![],
         continues: vec![],

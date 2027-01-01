@@ -146,6 +146,7 @@ fn walk_value<'a>(value: &'a Guest, visit: &mut dyn FnMut(Node<'a>)) {
         | Guest::TaskSpawnV3(..)
         | Guest::ChannelNew(..)
         | Guest::SuspCall(..)
+        | Guest::HeldAwait(..)
         | Guest::TrapAwait(..)
         | Guest::StreamSink(..)
         | Guest::PipeOpen(..)
@@ -167,6 +168,7 @@ fn not_followed(value: &Guest) -> bool {
             | Guest::TaskSpawnV3(..)
             | Guest::ChannelNew(..)
             | Guest::SuspCall(..)
+            | Guest::HeldAwait(..)
             | Guest::TrapAwait(..)
             | Guest::StreamSink(..)
             | Guest::PipeOpen(..)
@@ -355,8 +357,8 @@ impl<'a> Region<'a> {
                         .chain(arguments)
                         .enumerate()
                         .collect::<Vec<_>>();
-                    for (_, function) in implementations {
-                        self.call(*function, &arguments, &mut stores);
+                    for (_, function) in implementations.list() {
+                        self.call(function, &arguments, &mut stores);
                     }
                 }
                 Node::Value(value) => stores.anywhere |= not_followed(value),
@@ -372,6 +374,7 @@ impl<'a> Region<'a> {
                 self.lifetimes.leaves_arrays[*function]
             }
             Node::Value(Guest::InterfaceCall(implementations, ..)) => implementations
+                .list()
                 .iter()
                 .any(|(_, function)| self.lifetimes.leaves_arrays[*function]),
             Node::Value(value) => not_followed(value),
