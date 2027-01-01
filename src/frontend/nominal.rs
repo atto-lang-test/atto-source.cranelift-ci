@@ -10762,11 +10762,7 @@ impl<'d> Checker<'d> {
                     };
                     let failure = self.failure_value(scope, expression, capability)?;
                     if !matches!(statement, Stmt::Panic(_)) {
-                        // What the catch block can still see may be finished there.
-                        let kept = self.exceptional_ownership.last();
-                        let mut left = scope.clone();
-                        left.retain(|name, _| kept.is_none_or(|kept| !kept.contains_key(name)));
-                        self.require_consumed_try_writes(&left, 0)?;
+                        self.require_finished(scope)?;
                     }
                     if matches!(statement, Stmt::Throw(_))
                         && let Some(audit) = &mut self.audit

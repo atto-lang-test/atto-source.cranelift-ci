@@ -578,6 +578,24 @@ impl Checker<'_> {
         });
         (!finishes).then_some(unused)
     }
+    /// An exception may leave a thread handle behind, but not a conversation.
+    /// What the catch block can still see may be finished there.
+    pub(super) fn require_finished(&self, scope: &Scope) -> Result<(), String> {
+        let kept = self.exceptional_ownership.last();
+        let left = scope.iter().filter(|(name, binding)| {
+            kept.is_none_or(|kept| !kept.contains_key(*name))
+                && binding.access == Access::Own
+                && !binding.moved
+        });
+        for (_, binding) in left {
+            if let Some(unused) = self.unfinished(binding.ty)
+                && unused.starts_with("E_PROTOCOL")
+            {
+                return Err(error(format!("{unused} before the exception")));
+            }
+        }
+        Ok(())
+    }
     /// A function that only looks at the value it is given would lose it.
     pub(super) fn require_kept(&self, formal: &Formal) -> Result<(), String> {
         match self.declarations.must_use(formal.ty) {
