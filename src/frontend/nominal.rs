@@ -813,7 +813,7 @@ impl Parser {
                 if args.len() == 4 {
                     return Err(error("type argument limit"));
                 }
-                args.push(self.ty(depth + 1)?);
+                args.push(self.type_argument(depth + 1)?);
                 if !self.eat(",") {
                     break;
                 }
@@ -1340,6 +1340,10 @@ impl Parser {
                 let index = self.expr(0, depth + 1)?;
                 self.need("]")?;
                 value = Expr::Index(Box::new(value), Box::new(index));
+                continue;
+            }
+            if let Some(owner) = self.variant_owner(&value) {
+                value = owner;
                 continue;
             }
             if let Some(arguments) = self.call_type_arguments(&value) {
@@ -2305,9 +2309,6 @@ impl Parser {
                 }
                 let method = self.name()?;
                 let mut function = self.function(method, member_public, !static_method, false)?;
-                if !function.type_parameters.is_empty() {
-                    return Err(error(generics::GENERIC_METHOD));
-                }
                 function.static_method = static_method;
                 function.suspends = suspends;
                 methods.push(function);
@@ -2355,6 +2356,9 @@ impl Parser {
         while !self.eat("end") {
             self.eat("pub");
             let name = self.name()?;
+            if self.peek() == "<" {
+                return Err(error(generics::INTERFACE_METHOD));
+            }
             let (params, receiver) = self.parameters(true)?;
             if !self.eat(":") {
                 self.need("->")?;
@@ -6776,6 +6780,9 @@ impl<'d> Checker<'d> {
             let value = Self::returned(scope, value);
             return self.expression_expected(scope, &value, expected);
         }
+        if let Some(value) = self.open_variant(scope, expr, expected)? {
+            return Ok(value);
+        }
         if let Some(ty) = expected
             && let Some(value) = self.function_value(scope, expr, ty)?
         {
@@ -6966,6 +6973,13 @@ impl<'d> Checker<'d> {
     fn guard_expression_allowed(expr: &Expr) -> bool {
         match expr {
             Expr::Int(_) | Expr::Bool(_) | Expr::Text(_) | Expr::Name(_) => true,
+            // `Poll<int>.Pending`, or `Poll.Pending` before its type is known.
+            Expr::Member(owner, _)
+                if matches!(owner.as_ref(), Expr::Type(_))
+                    || inference::open_site(owner).is_some() =>
+            {
+                true
+            }
             Expr::Member(receiver, _) => Self::guard_expression_allowed(receiver),
             Expr::Prefix(op, operand) => {
                 matches!(op.as_str(), "!" | "not" | "-" | "copy!!")
@@ -7324,6 +7338,9 @@ impl<'d> Checker<'d> {
             && let Some((callee, site)) = inference::open_site(callee)
         {
             return self.open_call(scope, callee, site, args);
+        }
+        if let Some(value) = self.open_variant(scope, expr, None)? {
+            return Ok(value);
         }
         if let Some(value) = self.struct_literal(scope, expr)? {
             return Ok(value);
@@ -10669,7 +10686,11 @@ fn checked_root(
     let mut answers = inference::Answers::default();
     let generic = |unit: &RawUnit| {
         let mut functions = unit.functions.iter();
+        let mut enums = unit.enums.iter();
+        let mut methods = unit.classes.iter().flat_map(|class| &class.methods);
         functions.any(|function| !function.type_parameters.is_empty())
+            || methods.any(|method| !method.type_parameters.is_empty())
+            || enums.any(|item| !item.type_parameters.is_empty())
     };
     if !graph.units.iter().any(generic) {
         return pass(graph.units, &answers, Rc::default());

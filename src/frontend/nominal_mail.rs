@@ -136,7 +136,7 @@ impl Parser {
             (false, false) => ReceiverMode::Implicit,
         };
         self.need(")")?;
-        let name = self.name()?;
+        let name = (self.name()?, self.type_parameters()?);
         let (params, _) = self.parameters(false)?;
         let receiver = Receiver {
             mode,
@@ -150,7 +150,7 @@ impl Parser {
         (owner, type_parameters): (String, Vec<generics::TypeParameter>),
         public: bool,
         receiver: Receiver,
-        name: String,
+        (name, own_parameters): (String, Vec<generics::TypeParameter>),
         params: Vec<Parameter>,
     ) -> Result<OutsideMethod, String> {
         let targets = self.targets.len();
@@ -170,7 +170,7 @@ impl Parser {
         self.need("{")?;
         let body = self.statements(&["}"], 0)?;
         self.need("}")?;
-        if !type_parameters.is_empty() {
+        if !(type_parameters.is_empty() && own_parameters.is_empty()) {
             self.no_targets_since(targets)?;
         }
         Ok(OutsideMethod {
@@ -180,6 +180,7 @@ impl Parser {
             effects,
             function: RawFunction {
                 receiver,
+                type_parameters: own_parameters,
                 ..actor_function(name, false, params, result, body)
             },
         })
@@ -297,6 +298,11 @@ pub(super) fn add_actor_member(
     member: RawFunction,
     effects: (bool, bool),
 ) -> Result<(), String> {
+    if !member.type_parameters.is_empty() {
+        return Err(error(
+            "E_GENERIC: generic functions in an actor are not supported yet",
+        ));
+    }
     if members
         .iter()
         .any(|(known, _)| known.name == member.name && known.params.len() == member.params.len())
@@ -1362,9 +1368,7 @@ impl Declarations {
                     **value == id && self.units[*unit].declares_type(name)
                 })
                 .min();
-            found.map_or_else(String::new, |((unit, name), _)| {
-                self.unit_name(*unit) + name
-            })
+            found.map_or_else(String::new, |(key, _)| self.contract_name(key))
         };
         match ty {
             Ty::Int => "int".into(),
@@ -1410,6 +1414,33 @@ impl Declarations {
             // runtime refuses to upgrade an actor whose contract holds it.
             _ => "?".into(),
         }
+    }
+    /// The name of a declared type. A copy of a generic one is spelled with its
+    /// type arguments. Its own name holds the places of files in the program,
+    /// which an import can move.
+    fn contract_name(&self, key: &(usize, String)) -> String {
+        let Some(((unit, name), arguments)) = self.templates.origins.get(key) else {
+            return self.unit_name(key.0) + &key.1;
+        };
+        let arguments: Vec<_> = arguments
+            .iter()
+            .map(|ty| self.contract_syntax(ty))
+            .collect();
+        format!("{}{name}<{}>", self.unit_name(*unit), arguments.join(", "))
+    }
+    fn contract_syntax(&self, ty: &TypeSyntax) -> String {
+        let name = match ty.name.as_slice() {
+            [marker, unit, name] if marker == generics::UNIT => {
+                let unit = unit.parse().expect("the unit of a resolved type");
+                return self.contract_name(&(unit, name.clone()));
+            }
+            name => name.join("."),
+        };
+        if ty.args.is_empty() {
+            return name;
+        }
+        let args: Vec<_> = ty.args.iter().map(|ty| self.contract_syntax(ty)).collect();
+        format!("{name}<{}>", args.join(", "))
     }
     fn unit_name(&self, unit: usize) -> String {
         let unit = &self.units[unit];
