@@ -140,10 +140,13 @@ pub(super) struct Mark {
 /// A type as the index names it: `Result<int,string>`.
 fn type_name(ty: &TypeSyntax) -> String {
     let args: Vec<_> = ty.args.iter().map(type_name).collect();
-    match ty.name.join(".").as_str() {
+    let name = ty.name.join(".");
+    if let Some(function) = function::shown(&name, &args, ",", "=>") {
+        return function;
+    }
+    match name.as_str() {
         "$product" => format!("({})", args.join(",")),
         "$union" => args.join("|"),
-        "$fnc" => format!("fnc({})=>{}", args[1..].join(","), args[0]),
         name if args.is_empty() => name.into(),
         name => format!("{name}<{}>", args.join(",")),
     }

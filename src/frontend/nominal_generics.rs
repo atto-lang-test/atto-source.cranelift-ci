@@ -1530,7 +1530,9 @@ fn shown(ty: &TypeSyntax) -> String {
         [marker, label] if marker == LABEL => format!("{label} = {}", args.join(", ")),
         [name] if name == "$product" => format!("({})", args.join(", ")),
         [name] if name == "$union" => args.join(" | "),
-        [name] if name == "$fnc" => format!("fnc({}) => {}", args[1..].join(", "), args[0]),
+        [name] if function::is_function(ty) => {
+            function::shown(name, &args, ", ", " => ").unwrap_or_default()
+        }
         name if args.is_empty() => name.join("."),
         name => format!("{}<{}>", name.join("."), args.join(", ")),
     }

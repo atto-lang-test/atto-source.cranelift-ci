@@ -2,7 +2,7 @@
 //! Owned record and shared-reference types retain their declaration identity.
 //! All guest expressions are lowered to a typed graph before native emission.
 use crate::functional_pipelines::{LinkedImportKind, LinkedUnit};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -8766,7 +8766,10 @@ impl<'d> Checker<'d> {
         };
         if function_value {
             let receiver = self.expression(scope, callee)?;
-            let value = self.function_call(scope, receiver, args)?;
+            let value = self.function_call(scope, receiver, args, immediately_awaited)?;
+            if matches!(value.ty, Ty::CallFuture(_)) {
+                return Ok(value);
+            }
             self.temporary_loans = enclosing_reads;
             self.temporary_field_loans = enclosing_fields;
             self.temporary_exclusive = enclosing_writes;
@@ -9359,7 +9362,11 @@ impl<'d> Checker<'d> {
                     {
                         // The loan of the field lasts until the call has finished.
                         let function = self.class_field(receiver, class, name, None)?;
-                        let value = self.function_call(scope, function, args)?;
+                        let value =
+                            self.function_call(scope, function, args, immediately_awaited)?;
+                        if matches!(value.ty, Ty::CallFuture(_)) {
+                            return Ok(value);
+                        }
                         self.temporary_loans = enclosing_reads;
                         self.temporary_field_loans = enclosing_fields;
                         self.temporary_exclusive = enclosing_writes;
