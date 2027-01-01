@@ -146,11 +146,9 @@ impl Parser {
         let args = self.type_arguments_before(|parser| parser.peek() == ".")?;
         Some(owner_type(name, args))
     }
-    /// `Poll.Pending with {T=int}`, which means `Poll<T=int>.Pending`. The `=`
-    /// tells it from a copy with other fields, `value with {age: 31}`.
+    /// `Poll.Pending with <T=int>`, which means `Poll<T=int>.Pending`.
     pub(super) fn variant_clause(&mut self, value: &mut Expr) -> Result<bool, String> {
-        let token = |at: usize| self.tokens.get(self.at + at).map(String::as_str);
-        if [token(0), token(1), token(3)] != [Some("with"), Some("{"), Some("=")] {
+        if self.peek() != "with" || self.tokens.get(self.at + 1).is_none_or(|next| next != "<") {
             return Ok(false);
         }
         let variant = match value {
@@ -175,14 +173,12 @@ impl Parser {
                     "E_GENERIC: {name} has more than 4 type arguments"
                 )));
             }
-            let label = self.name()?;
-            self.need("=")?;
-            args.push(labeled(&label, self.ty(0)?));
+            args.push(self.type_argument(0)?);
             if !self.eat(",") {
                 break;
             }
         }
-        self.need("}")?;
+        self.need(">")?;
         **owner = owner_type(path, args);
         Ok(true)
     }
@@ -211,7 +207,7 @@ impl Parser {
     }
 }
 
-const CLAUSE: &str = "E_GENERIC: `with {T=int}` gives type arguments to a variant of an enum";
+const CLAUSE: &str = "E_GENERIC: `with <T=int>` gives type arguments to a variant of an enum";
 /// `Poll` or `module.Poll`.
 fn owner_path(owner: &Expr) -> Option<Vec<String>> {
     match owner {
