@@ -1140,9 +1140,11 @@ fn parse_actor(source: &str) -> Result<ActorDecl, String> {
     if c.word("let") || c.word("val") {
         return Err("E_ACTOR_FIELD: an actor keeps its fields in a state block: state { let int count = 0; }".into());
     }
-    c.expect_word("state")?;
-    c.expect_punct(b'{')?;
-    while !c.punct(b'}') {
+    let has_state = c.word("state");
+    if has_state {
+        c.expect_punct(b'{')?;
+    }
+    while has_state && !c.punct(b'}') {
         let mutable = c.word("let");
         if !mutable {
             c.expect_word("val")?;

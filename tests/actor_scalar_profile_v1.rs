@@ -474,7 +474,7 @@ fn images_are_deterministic_and_bad_manifests_are_refused() {
 fn the_build_time_upgrade_verdict_equals_the_live_one() {
     let actor = |name: &str, fields: &str| {
         format!(
-            "define actor {name} as {fields} receive(ActorMail<int> mail): void {{ return; }} end"
+            "define actor {name} as state {{ {fields} }} receive(ActorMail<int> mail): void {{ return; }} end"
         )
     };
     let mut versions = Vec::new();
@@ -549,8 +549,7 @@ fn a_refused_version_lists_every_reason() {
     let elsewhere = older.replacen("target\t", "target\tother-", 1);
     let why = emit_upgrade_image(V2_BONUS, &elsewhere).err().unwrap();
     assert!(why.contains("the image was built for other-"), "{why}");
-    let newer =
-        "define actor Counter as state { let int total; } receive(ActorMail<int> mail): void { return; } end";
+    let newer = "define actor Counter as state { let int total; } receive(ActorMail<int> mail): void { return; } end";
     assert_eq!(
         emit_upgrade_image(newer, &older).err().unwrap(),
         "E_UPGRADE_MIGRATE_MISSING: actor Counter: field 'count' was removed or renamed, which needs an explicit migrator\n\
