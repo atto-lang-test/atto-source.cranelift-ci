@@ -465,7 +465,7 @@ fn rows_and_parameters_that_accept_ownership() {
     );
     rejects(
         &source(
-            "fnc swap(rebind Point p): int { p = new Point(5, 6); return p.x; }",
+            "fnc swap(rebind Point p): int { return p.x; }",
             "return swap(ps[0]);",
         ),
         "E_INVERTED_ESCAPE",
