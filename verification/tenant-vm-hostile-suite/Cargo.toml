@@ -30,3 +30,7 @@ path = "src/http_suite.rs"
 [[bin]]
 name = "upgrade-suite"
 path = "src/upgrade_suite.rs"
+
+[[bin]]
+name = "deploy-suite"
+path = "src/deploy_suite.rs"

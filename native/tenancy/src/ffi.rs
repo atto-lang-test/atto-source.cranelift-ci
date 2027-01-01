@@ -1,4 +1,4 @@
-//! `TenantVmCApi.h`, version 8.
+//! `TenantVmCApi.h`, version 9.
 use crate::{TenantLimits, TenantUsage, Upgraded};
 use std::ffi::{c_char, c_void};
 
@@ -120,6 +120,30 @@ unsafe extern "C" {
         why: *mut c_char,
         why_capacity: u32,
     ) -> Raw;
+    pub fn atto_vm_c_deploy_new(
+        host: Raw,
+        options: *const DeployOptions,
+        status: *mut i32,
+        why: *mut c_char,
+        why_capacity: u32,
+    ) -> Raw;
+    pub fn atto_vm_c_deploy_free(deploy: Raw);
+    pub fn atto_vm_c_deploy_offer(
+        deploy: Raw,
+        name: *const c_char,
+        built_in: Raw,
+        why: *mut c_char,
+        why_capacity: u32,
+    ) -> i32;
+    pub fn atto_vm_c_deploy_open(
+        deploy: Raw,
+        name: *const c_char,
+        tenant: *const c_char,
+        limits: *const TenantLimits,
+        status: *mut i32,
+    ) -> Raw;
+    pub fn atto_vm_c_deploy_poll(deploy: Raw, timeout_ms: u32) -> i32;
+    pub fn atto_vm_c_deploy_started(deploy: Raw) -> i32;
     pub fn ores_vm_c_from_frame(
         types: Raw,
         kind: u32,
@@ -146,6 +170,15 @@ pub struct HttpGrant {
     pub max_open: u32,
     pub timeout_ms: u32,
     pub max_body_bytes: u64,
+}
+
+/// `AttoVmCDeployOptions`
+#[repr(C)]
+pub struct DeployOptions {
+    pub socket: *const c_char,
+    pub service: *const c_char,
+    pub store: *const c_char,
+    pub build: *const c_char,
 }
 
 /// `AttoVmCUpgrade`

@@ -84,3 +84,15 @@ actor, and the core refuses a guest whose messages or state have another form.
 ```sh
 TENANT_VM_LIB_DIR=$PWD/core cargo run --release --bin upgrade-suite -- GUESTS
 ```
+
+## `atto deploy` for tenants
+
+`TenantDeploy` lets an operator do the same from outside, with the `atto-deploy` command: some tenants first, all of them
+later, and back if the new code fails. Offer each program once, open its tenants through the `TenantDeploy`, and keep a
+thread in `TenantDeploy::poll`. `docs/ATTO_DEPLOY_CONTROL_V1.md` in `atto-source.llvm` describes the commands.
+
+`deploy-suite` checks it with the same guests as `upgrade-suite`, and is the operator itself:
+
+```sh
+TENANT_VM_LIB_DIR=$PWD/core cargo run --release --bin deploy-suite -- GUESTS
+```
