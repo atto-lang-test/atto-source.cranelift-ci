@@ -1,4 +1,4 @@
-//! `TenantVmCApi.h`, version 4.
+//! `TenantVmCApi.h`, version 6.
 use crate::{TenantLimits, TenantUsage};
 use std::ffi::{c_char, c_void};
 
@@ -69,6 +69,31 @@ unsafe extern "C" {
         output_capacity: u64,
         output_length: *mut u64,
     ) -> i32;
+    pub fn ores_vm_c_to_frame_with(
+        types: Raw,
+        kind: u32,
+        type_name: *const c_char,
+        json: *const u8,
+        json_length: u64,
+        actors: *const Raw,
+        actor_count: u32,
+        output: *mut u8,
+        output_capacity: u64,
+        output_length: *mut u64,
+    ) -> i32;
+    pub fn ores_vm_c_wait_idle(host: Raw, vm: Raw, timeout_ms: u32) -> i32;
+    pub fn ores_vm_c_files_new(host: Raw, threads: u32) -> Raw;
+    pub fn ores_vm_c_files_free(files: Raw);
+    pub fn ores_vm_c_files_open(
+        files: Raw,
+        vm: Raw,
+        kind: u32,
+        types: Raw,
+        grant: *const FileGrant,
+        status: *mut i32,
+        why: *mut c_char,
+        why_capacity: u32,
+    ) -> Raw;
     pub fn ores_vm_c_from_frame(
         types: Raw,
         kind: u32,
@@ -78,6 +103,14 @@ unsafe extern "C" {
         output_capacity: u64,
         output_length: *mut u64,
     ) -> i32;
+}
+
+/// `OresVmCFileGrant`. A ceiling is an `OresVmCFileScopes`: allow_read, allow_write, deny_read and deny_write.
+#[repr(C)]
+pub struct FileGrant {
+    pub root: *const c_char,
+    pub ceilings: [[*const c_char; 4]; 6],
+    pub max_written_bytes: u64,
 }
 
 /// `OresVmCTurnEnd`

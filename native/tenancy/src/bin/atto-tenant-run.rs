@@ -1,6 +1,9 @@
 //! Compiles an `.atto` file and runs one of its actors in a tenant VM inside this process.
 //! The .NET and Java compilers have the same command, with the same arguments and the same output.
-use atto_tenancy::{ActorTypes, CallError, End, GuestTrust, TenantVmHost};
+use atto_tenancy::{
+    ActorTypes, CallError, End, FileGrant, FileScopes, GuestTrust, TenantActor, TenantFiles,
+    TenantVmHost,
+};
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -19,6 +22,13 @@ each answer and then how the tenant ended. Only for code that you have reviewed:
   --deadline-ms N     CPU time for one message (1000)
   --lower-guest FILE  the build tool from atto-source.llvm, tools/tenant-vm/lower-guest (atto-lower-guest)
 
+Files, for an actor that asks for them by messages. It can reach none, unless these allow it:
+  --files N           this kind of actor reads and writes the files. The messages can give it to others, as
+                      {\"ActorRef\": 0}. Each message is then sent after all work of the one before it is done
+  --files-root FOLDER all paths are relative to it, and cannot leave it (.)
+  --allow-read[=PATH], --allow-write[=PATH]   this folder or file, or everything
+  --deny-read=PATH, --deny-write=PATH         wins over what is allowed
+
 Exit status: 0 every message was answered, 1 one was not, 2 wrong arguments, 3 the program was refused";
 
 struct Options {
@@ -28,6 +38,9 @@ struct Options {
     deadline: Duration,
     lower_guest: String,
     lower_options: Vec<String>,
+    files: Option<u32>,
+    files_root: Option<String>,
+    scopes: FileScopes,
 }
 
 enum Failure {
@@ -40,7 +53,12 @@ fn refused(why: impl ToString) -> Failure {
     Failure::Refused(why.to_string())
 }
 
-fn message(types: Option<&ActorTypes>, kind: u32, text: &str) -> Result<Vec<u8>, Failure> {
+fn message(
+    types: Option<&ActorTypes>,
+    kind: u32,
+    text: &str,
+    actors: &[&TenantActor],
+) -> Result<Vec<u8>, Failure> {
     let bad = |why: &str| Failure::Arguments(format!("not a message: {text}{why}"));
     if text == "empty" {
         return Ok(Vec::new());
@@ -56,8 +74,8 @@ fn message(types: Option<&ActorTypes>, kind: u32, text: &str) -> Result<Vec<u8>,
             .into());
     };
     match text.strip_prefix("init:") {
-        Some(arguments) => types.arguments(kind, arguments),
-        None => types.message(kind, text),
+        Some(arguments) => types.arguments_with(kind, arguments, actors),
+        None => types.message_with(kind, text, actors),
     }
     .map_err(|why| bad(&format!("\n{why}")))
 }
@@ -72,6 +90,9 @@ impl Options {
             deadline: Duration::from_secs(1),
             lower_guest: "atto-lower-guest".into(),
             lower_options: Vec::new(),
+            files: None,
+            files_root: None,
+            scopes: FileScopes::default(),
         };
         while let Some(argument) = arguments.next() {
             if argument == "--" {
@@ -82,6 +103,29 @@ impl Options {
                 match file {
                     None => file = Some(argument),
                     Some(_) => options.messages.push(argument),
+                }
+                continue;
+            }
+            let (name, scope) = match argument.split_once('=') {
+                Some((name, scope)) => (name, Some(scope.to_string())),
+                None => (argument.as_str(), None),
+            };
+            let permission = match name {
+                "--allow-read" => Some(&mut options.scopes.allow_read),
+                "--allow-write" => Some(&mut options.scopes.allow_write),
+                "--deny-read" => Some(&mut options.scopes.deny_read),
+                "--deny-write" => Some(&mut options.scopes.deny_write),
+                _ => None,
+            };
+            if let Some(permission) = permission {
+                let scope = match scope {
+                    None if name.starts_with("--allow") => "*".into(),
+                    None => return Err(format!("{name} needs =PATH")),
+                    Some(scope) if scope.is_empty() => return Err(format!("{name} has no path")),
+                    Some(scope) => scope,
+                };
+                if permission.replace(scope).is_some() {
+                    return Err(format!("{name} can be given only once"));
                 }
                 continue;
             }
@@ -97,10 +141,16 @@ impl Options {
                 "--kind" => options.kind = number()?,
                 "--deadline-ms" => options.deadline = Duration::from_millis(number()?.into()),
                 "--lower-guest" => options.lower_guest = value,
+                "--files" => options.files = Some(number()?),
+                "--files-root" => options.files_root = Some(value),
                 _ => return Err(format!("bad option: {argument}")),
             }
         }
         options.file = file.ok_or("no file")?;
+        let about_files = options.files_root.is_some() || options.scopes != FileScopes::default();
+        if options.files.is_none() && about_files {
+            return Err("permissions for files need --files".into());
+        }
         Ok(options)
     }
 }
@@ -198,16 +248,37 @@ fn run(options: &Options) -> Result<bool, Failure> {
     let actor = vm
         .spawn(kind)
         .map_err(|error| refused(format!("no actor {kind}: {error}")))?;
+    let service = TenantFiles::new(&host, 1).map_err(refused)?;
+    let files = match (options.files, types) {
+        (None, _) => None,
+        (Some(_), None) => return Err(refused("--files needs an actor with typed messages")),
+        (Some(files), Some(types)) => {
+            let root = options.files_root.as_deref().unwrap_or(".");
+            let root = std::fs::canonicalize(root)
+                .map_err(|why| Failure::Arguments(format!("no folder {root}: {why}")))?;
+            let grant = FileGrant::new(root, options.scopes.clone());
+            Some(
+                service
+                    .open(&vm, files, types, &grant)
+                    .map_err(|why| Failure::Arguments(why.to_string()))?,
+            )
+        }
+    };
+    let actors: Vec<_> = files.iter().collect();
     let messages = options
         .messages
         .iter()
-        .map(|text| message(types, kind, text))
+        .map(|text| message(types, kind, text, &actors))
         .collect::<Result<Vec<_>, _>>()?;
     let mut answered = true;
     for message in &messages {
         let outcome = actor.start(message).wait();
         answered &= outcome.is_ok();
         println!("{}", describe(types, kind, outcome));
+        if files.is_some() && !vm.wait_idle(Duration::from_secs(10)) {
+            eprintln!("its work is not done after 10 seconds");
+            answered = false;
+        }
     }
     vm.begin_shutdown();
     let end = vm.wait_closed();

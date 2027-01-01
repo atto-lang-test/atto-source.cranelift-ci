@@ -1,3 +1,4 @@
+use crate::TenantActor;
 use crate::ffi::{self, Raw};
 use std::ffi::{CStr, CString, c_char};
 use std::fmt;
@@ -17,7 +18,8 @@ impl std::error::Error for ValueRefused {}
 /// into JSON. The core does this, so a value looks the same from every host language.
 ///
 /// An enum is `"Case"` or `{"Case": {its fields}}`, an `Option` `"None"` or `{"Some": value}`, and a class an object
-/// with all its fields. An `int` can be longer than what a `f64` holds. An `ActorRef` has no JSON.
+/// with all its fields. An `int` can be longer than what a `f64` holds. An `ActorRef` has no JSON, except
+/// `{"ActorRef": n}` in the methods that take a list of actors.
 pub struct ActorTypes(Raw);
 // The core only reads it after it was made.
 unsafe impl Send for ActorTypes {}
@@ -63,6 +65,28 @@ impl ActorTypes {
         self.to_frame(kind, Some(c"init"), json)
     }
 
+    /// [`Self::message`] in which `{"ActorRef": n}` stands for `actors[n]`, which must be of the right kind, and in the
+    /// tenant that the message goes to. This lets the receiver send to that actor, so never pass JSON from someone
+    /// else.
+    pub fn message_with(
+        &self,
+        kind: u32,
+        json: &str,
+        actors: &[&TenantActor],
+    ) -> Result<Vec<u8>, ValueRefused> {
+        self.to_frame_with(kind, None, json, actors)
+    }
+
+    /// [`Self::arguments`], with actors as in [`Self::message_with`].
+    pub fn arguments_with(
+        &self,
+        kind: u32,
+        json: &str,
+        actors: &[&TenantActor],
+    ) -> Result<Vec<u8>, ValueRefused> {
+        self.to_frame_with(kind, Some(c"init"), json, actors)
+    }
+
     /// What an actor of that kind replied. An actor that answers nothing has empty replies, and they have no JSON.
     pub fn reply(&self, kind: u32, reply: &[u8]) -> Result<String, ValueRefused> {
         let (from, size) = (reply.as_ptr(), reply.len() as u64);
@@ -70,6 +94,28 @@ impl ActorTypes {
             ffi::ores_vm_c_from_frame(self.0, kind, from, size, to, capacity, length)
         })?;
         String::from_utf8(json).map_err(|_| ValueRefused("the reply is not UTF-8".into()))
+    }
+
+    pub(crate) fn raw(&self) -> Raw {
+        self.0
+    }
+
+    fn to_frame_with(
+        &self,
+        kind: u32,
+        type_name: Option<&CStr>,
+        json: &str,
+        actors: &[&TenantActor],
+    ) -> Result<Vec<u8>, ValueRefused> {
+        let type_name: *const c_char = type_name.map_or(null(), CStr::as_ptr);
+        let (from, size) = (json.as_ptr(), json.len() as u64);
+        let actors: Vec<Raw> = actors.iter().map(|actor| actor.0.raw).collect();
+        let (list, count) = (actors.as_ptr(), actors.len() as u32);
+        output(|to, capacity, length| unsafe {
+            ffi::ores_vm_c_to_frame_with(
+                self.0, kind, type_name, from, size, list, count, to, capacity, length,
+            )
+        })
     }
 
     fn to_frame(

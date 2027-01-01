@@ -40,3 +40,19 @@ atto-tenant-run shop.atto 'init:[10]' '{"item":"tea","count":2}' -- --typed-comp
 ```
 
 `atto-suite` runs `typed-cases.tsv` in the same way as `cases.tsv`.
+
+## Files
+
+A tenant reaches only the files that its host grants. `TenantFiles` in `native/tenancy` does that, and `atto-tenant-run` has
+`--files` and the permissions. This copies `in/a.txt` with the guest `copier.atto` from `tests/tenant-vm/lowered/typed`:
+
+```sh
+atto-tenant-run --kind 1 --files 0 --allow-read=in --allow-write=out copier.atto 'init:[{"ActorRef": 0}]' \
+  '{"from":"in/a.txt","to":"out/a.txt"}' -- --typed-compiler atto-nominal-wasm --scratch-bytes 131072
+```
+
+`files-suite` checks it with the same guest. It makes a folder in the current one, and removes it if all is well:
+
+```sh
+TENANT_VM_LIB_DIR=$PWD/core cargo run --release --bin files-suite -- GUESTS
+```
