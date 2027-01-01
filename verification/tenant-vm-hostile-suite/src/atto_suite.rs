@@ -1,5 +1,5 @@
 //! The shared suite of compiled `.atto` actors (`tests/tenant-vm/atto-suite` in atto-source.llvm), run from Rust.
-use atto_tenancy::{CallError, GuestTrust, Status, TenantGuest, TenantVmHost};
+use atto_tenancy::{ActorTypes, CallError, GuestTrust, Status, TenantGuest, TenantVmHost};
 use std::fmt::Display;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,6 +10,8 @@ const TENANTS: usize = 20;
 struct Case {
     name: String,
     guest: TenantGuest,
+    /// None if its actors take plain integers.
+    types: Option<ActorTypes>,
     kind: u32,
     deadline: Duration,
     messages: Vec<Vec<u8>>,
@@ -22,29 +24,58 @@ struct Suite {
     failures: AtomicUsize,
 }
 
-fn message(text: &str) -> Vec<u8> {
-    match text.strip_prefix("bytes:") {
-        Some(length) => vec![0; length.parse().expect("length")],
-        None if text == "empty" => Vec::new(),
-        None => {
-            let value: i64 = text.parse().expect("integer");
-            value.to_le_bytes().to_vec()
+fn message(types: Option<&ActorTypes>, kind: u32, text: &str) -> Vec<u8> {
+    if text == "empty" {
+        Vec::new()
+    } else if let Some(length) = text.strip_prefix("bytes:") {
+        vec![0; length.parse().expect("length")]
+    } else if let Some(digits) = text.strip_prefix("hex:") {
+        assert!(digits.len().is_multiple_of(2), "half a byte: {text}");
+        let byte = |at| u8::from_str_radix(&digits[at..at + 2], 16).expect("hex");
+        (0..digits.len()).step_by(2).map(byte).collect()
+    } else if let Some(types) = types {
+        match text.strip_prefix("init:") {
+            Some(arguments) => types.arguments(kind, arguments),
+            None => types.message(kind, text),
         }
+        .unwrap_or_else(|why| panic!("bad message in cases: {text}: {why}"))
+    } else {
+        let value: i64 = text.parse().expect("integer");
+        value.to_le_bytes().to_vec()
     }
 }
 
-fn describe(outcome: Result<Vec<u8>, CallError>) -> String {
-    match outcome {
-        Ok(reply) => match <[u8; 8]>::try_from(reply.as_slice()) {
-            Ok(bytes) => i64::from_le_bytes(bytes).to_string(),
-            Err(_) => format!("{} bytes", reply.len()),
-        },
-        Err(error) => error.status.to_string(),
+impl Case {
+    /// `want` says in which form.
+    fn describe(&self, outcome: Result<Vec<u8>, CallError>, want: &str) -> String {
+        let reply = match outcome {
+            Ok(reply) => reply,
+            Err(error) => return error.status.to_string(),
+        };
+        if want.starts_with("hex:") {
+            let digits: String = reply.iter().map(|byte| format!("{byte:02x}")).collect();
+            return format!("hex:{digits}");
+        }
+        match &self.types {
+            Some(_) if reply.is_empty() => "empty".into(),
+            Some(types) => types
+                .reply(self.kind, &reply)
+                .unwrap_or_else(|why| why.to_string()),
+            None => match <[u8; 8]>::try_from(reply.as_slice()) {
+                Ok(bytes) => i64::from_le_bytes(bytes).to_string(),
+                Err(_) => format!("{} bytes", reply.len()),
+            },
+        }
+    }
+
+    fn only_replies(&self) -> bool {
+        let status = |answer: &String| answer.starts_with(|c: char| c.is_ascii_uppercase());
+        !self.answers.iter().any(status)
     }
 }
 
 impl Suite {
-    fn load(&self, folder: &Path, name: &str) -> TenantGuest {
+    fn load(&self, folder: &Path, name: &str) -> (TenantGuest, Option<ActorTypes>) {
         let guest = folder.join(format!("atto_{name}"));
         let manifest = std::fs::read_to_string(guest.join("manifest.json")).expect("manifest");
         let field = |name: &str| {
@@ -54,9 +85,17 @@ impl Suite {
         };
         let library = guest.join(field("library"));
         let library = library.to_str().expect("the path is not UTF-8");
-        self.host
-            .load_guest(library, field("sha256"), GuestTrust::Reviewed)
-            .expect("the guest was refused")
+        let sha256 = field("sha256");
+        let loaded = self
+            .host
+            .load_guest(library, sha256, GuestTrust::Reviewed)
+            .expect("the guest was refused");
+        let actors = guest.join("actors.json");
+        let types = actors.exists().then(|| {
+            let actors = std::fs::read_to_string(actors).expect("actors.json");
+            ActorTypes::read(&actors, sha256).expect("actors.json was refused")
+        });
+        (loaded, types)
     }
 
     fn read_cases(&self, folder: &Path, path: &str) -> Vec<Case> {
@@ -67,12 +106,18 @@ impl Suite {
             .map(|line| {
                 let c: Vec<&str> = line.split('\t').collect();
                 assert_eq!(c.len(), 7, "bad case: {line}");
+                let (guest, types) = self.load(folder, c[1]);
+                let kind = c[2].parse().expect("kind");
+                let messages = c[4].split(' ');
                 let case = Case {
                     name: c[0].into(),
-                    guest: self.load(folder, c[1]),
-                    kind: c[2].parse().expect("kind"),
+                    guest,
+                    kind,
                     deadline: Duration::from_millis(c[3].parse().expect("deadline")),
-                    messages: c[4].split(' ').map(message).collect(),
+                    messages: messages
+                        .map(|text| message(types.as_ref(), kind, text))
+                        .collect(),
+                    types,
                     answers: c[5].split(' ').map(String::from).collect(),
                     end: c[6].into(),
                 };
@@ -97,20 +142,21 @@ impl Suite {
         let tenant = format!("{}.{number}", c.name);
         let vm = self.host.open(&tenant, &c.guest, c.deadline).expect("open");
         let actor = vm.spawn(c.kind).expect("spawn");
-        let got: Vec<String> = if without_waiting {
+        let outcomes: Vec<_> = if without_waiting {
             let started: Vec<_> = c.messages.iter().map(|m| actor.start(m)).collect();
-            started.into_iter().map(|t| describe(t.wait())).collect()
+            started.into_iter().map(|t| t.wait()).collect()
         } else {
-            let call = |message: &[u8]| {
-                let mut reply = [0; 8];
+            let call = |message: &Vec<u8>| {
+                let mut reply = [0; 4096];
                 let length = actor.call(message, &mut reply)?;
                 Ok(reply[..length].to_vec())
             };
-            c.messages.iter().map(|m| describe(call(m))).collect()
+            c.messages.iter().map(call).collect()
         };
         let mut ok = true;
-        for (i, (got, want)) in got.iter().zip(&c.answers).enumerate() {
-            ok &= self.check(format_args!("{}: answer {}", c.name, i + 1), got, want);
+        for (i, (outcome, want)) in outcomes.into_iter().zip(&c.answers).enumerate() {
+            let got = c.describe(outcome, want);
+            ok &= self.check(format_args!("{}: answer {}", c.name, i + 1), &got, want);
         }
         let shutdown = vm.begin_shutdown().to_string();
         ok &= self.check(
@@ -153,7 +199,7 @@ fn main() {
                 let suite = &suite;
                 scope.spawn(move || {
                     suite.run_case(c, number, false);
-                    if c.answers.iter().all(|answer| answer.parse::<i64>().is_ok()) {
+                    if c.only_replies() {
                         suite.run_case(c, number + TENANTS, true);
                     }
                 });
