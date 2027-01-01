@@ -111,6 +111,27 @@ run_denied() {
     printf 'ok   denied\n'
 }
 
+# `atto test --race` picks the order of a program. The same order twice has to
+# give the same record, and a thread is not a deadlock.
+run_scheduled() { # run_scheduled NAME [SEEDS] [TURNS]
+    local name="$1" seeds="${2:-4}" turns="${3:-4}" seed turn status at
+    ATTO_SCHEDULE_CONTROL=1 bash "$llvm/scripts/build-native-source-cli.sh" "$output/$name.o" "$output/$name-scheduled" > "$output/$name-scheduled.log" 2>&1 ||
+        { fail "$name-scheduled" 'it did not link' "$output/$name-scheduled.log"; return 0; }
+    for ((seed = 1; seed <= seeds; seed++)); do
+        for ((turn = 1; turn <= turns; turn++)); do
+            at="$output/$name-scheduled/$seed-$turn"
+            rm -f "$at"
+            printf 'random %s\n' "$seed" > "$at.plan"
+            status=0
+            "$output/$name-scheduled/native-cli" --threads 8 --schedule-plan "$at.plan" --schedule-trace "$at" > "$at.log" 2>&1 &
+            finish $! 120 || status=$?
+            if ((status != 42)); then fail "$name-scheduled" "seed $seed: exit $status, expected 42" "$at.log"; return 0; fi
+            if ! cmp -s "$output/$name-scheduled/$seed-1" "$at"; then fail "$name-scheduled" "seed $seed gave two different records"; return 0; fi
+        done
+    done
+    printf 'ok   %s-scheduled\n' "$name"
+}
+
 # Each of these loses a thread or its handle, and names the error it must give.
 run_reject() { # run_reject NAME
     local name="$1" expected
@@ -127,12 +148,14 @@ run_reject() { # run_reject NAME
 one() { # one KIND NAME
     if [[ "$1" == reject ]]; then run_reject "$2"; return; fi
     build "$1" "$2" || return 0
+    if [[ "$1" == scheduled ]]; then run_scheduled "$2" 1 1; return; fi
     "run_$1" "$2"
     if [[ "$2" == join-int ]]; then run_denied; fi
+    if [[ "$2" == tasks || "$2" == messages ]]; then run_scheduled "$2"; fi
 }
 
 programs=()
-for file in "$fixtures"/pass/*.atto "$fixtures"/stopped/*.atto "$fixtures"/reject/*.atto; do
+for file in "$fixtures"/pass/*.atto "$fixtures"/stopped/*.atto "$fixtures"/scheduled/*.atto "$fixtures"/reject/*.atto; do
     name="$(basename "$file" .atto)"
     kind="$(basename "$(dirname "$file")")"
     if [[ $# -gt 0 && " $* " != *" $name "* ]]; then continue; fi
