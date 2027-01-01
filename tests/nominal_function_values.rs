@@ -363,11 +363,11 @@ fn a_function_value_has_one_owner() {
             "equality",
             "",
             format!("{f} val g = f == f; return 1;"),
-            "binary operand",
+            "invalid operator ==",
         ),
         (
             "a union",
-            "fnc u((int | fnc(int) => int) v): int { return 1; }",
+            "fnc u(int | (fnc(int) => int) v): int { return 1; }",
             "return 1;".into(),
             "E_FUNCTION_TYPE",
         ),
@@ -385,9 +385,15 @@ fn a_function_value_has_one_owner() {
         ),
         (
             "a task that gives an Option with a function",
-            "susp fnc t(): int { val x = task { val Option<fnc(int) => int> o = Some(|int n| -> n); ^ o; }; return 1; }",
+            "susp fnc t(): int { val x = task<Option<fnc(int) => int>> { return Some(|int n| -> n); }; return 1; }",
             "return 1;".into(),
             "Sendable",
+        ),
+        (
+            "a task that uses an object with a function",
+            "susp fnc t(): int { val b = new Button(|int n| -> n + 2); val x = task<int> { return b.on_press(40); }; return await x; }",
+            "return 1;".into(),
+            "E_",
         ),
         (
             "actor state with a function inside",
