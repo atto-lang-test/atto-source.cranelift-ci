@@ -781,6 +781,7 @@ impl Checker<'_> {
             uses_channel_probe: false,
             uses_nio: false,
             uses_files: false,
+            uses_env: false,
             tail_initial_reads: 0,
             channel_reads: 0,
             tasks: Vec::new(),
