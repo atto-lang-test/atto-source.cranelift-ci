@@ -616,7 +616,7 @@ impl Expander {
                 "E_GENERIC: write the type arguments of {name}; they are not inferred yet"
             )));
         };
-        if !self.reaches(owner, &name, unit) && !function.public {
+        if !self.reaches(owner, name, unit) && !function.public {
             return Err(error("private imported function"));
         }
         let mut function = function.clone();

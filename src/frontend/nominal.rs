@@ -10454,6 +10454,8 @@ mod library_checks {
             ),
             imports: vec![],
             source_identity: Some(PathBuf::from("/library.atto")),
+            scope: None,
+            importer_scope: None,
         };
         let source = "pub fnc main(): int { val b = new library.Box(); return b.answer(); }";
         assert!(parse(source, &[imported("Entry")]).is_ok());
