@@ -57,6 +57,9 @@ The facts are those of `--index-nominal-facts-v1`, and also cover:
   `as`, a re-export or an imported namespace. The `unit` record lists every file
   that was loaded in `dependencies`, with its SHA-256, or `null` if it could not
   be read. Files that were only searched for a name in a package are not listed.
+  Files of the shared library (`"atto.core/num"`) come with the compiler, so they
+  are not listed either, and a call into one is a
+  `builtin-or-unresolved-calls-not-exported` gap.
   A call into the compiler's own library has no record.
 - **Files without `main`**, which others import.
 - **Modules.** `twice` in `module text` is `text.twice/1`.

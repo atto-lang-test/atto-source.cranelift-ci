@@ -210,6 +210,40 @@ fn an_uncertain_call_has_no_record() {
 }
 
 #[test]
+fn a_call_into_the_shared_library_is_a_gap() {
+    let tree = Tree::new(&[
+        (
+            "a.atto",
+            "import module bounds from \"atto.core/index_bounds\";
+import twice from \"./b.atto\";
+pub fnc main(): int {
+  if bounds.valid_index(1, 3) do
+    return twice(21);
+  fi
+  return 0;
+}
+",
+        ),
+        (
+            "b.atto",
+            "import fnc severity_name from \"atto.std/log\";
+pub fnc twice(int x): int { stdio.println(severity_name(9)); return x + x; }
+",
+        ),
+    ]);
+    let gap = "builtin-or-unresolved-calls-not-exported";
+    let facts = tree.accepted("a.atto");
+    assert_eq!(calls(&facts), ["main/0 call b.atto::twice/1 5:12"]);
+    assert!(
+        facts.contains(gap) && !facts.contains("atto.core"),
+        "{facts}"
+    );
+    let facts = tree.accepted("b.atto");
+    assert!(calls(&facts).is_empty() && facts.contains(gap), "{facts}");
+    assert!(!facts.contains("dependencies"), "{facts}");
+}
+
+#[test]
 fn a_bad_import_is_rejected_with_the_files_to_watch() {
     let using = |name: &str| {
         format!(

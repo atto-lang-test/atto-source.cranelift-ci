@@ -227,6 +227,13 @@ fn facts(
     }
     let mut calls: BTreeMap<&str, Vec<_>> = BTreeMap::new();
     for (call, reached) in inventory.calls.iter().zip(reached) {
+        // A file of the shared library comes with the compiler. It is no unit
+        // of the project, so a call into it stays a gap.
+        let named =
+            |file: &Option<PathBuf>| file.as_ref().is_none_or(|f| header.files.contains_key(f));
+        let reached = reached
+            .as_ref()
+            .filter(|targets| targets.reached.iter().all(|(file, _)| named(file)));
         calls
             .entry(&call.function)
             .or_default()
