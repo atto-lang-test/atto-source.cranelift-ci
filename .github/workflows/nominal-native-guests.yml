@@ -23,8 +23,8 @@ jobs:
           persist-credentials: false
       - name: Run emitted guests against the pinned native record and array runtime
         env:
-          # A commit of atto-source.llvm main. Compiled code needs its atto_int_array_view.
-          RUNTIME_COMMIT: b28c4110fe93bd753cdd6c0e651bb9c6ef0d064a
+          # A commit of atto-source.llvm main. Compiled code calls its array views and error functions.
+          RUNTIME_COMMIT: efd562aeb2843d3591554ad9515d4a80dda7719a
         run: |
           set -euo pipefail
           git init -q "$RUNNER_TEMP/native"
@@ -48,7 +48,7 @@ jobs:
           # Commits of atto-common-source and atto-source.llvm. Move COMMON_COMMIT when
           # contracts/stdlib-guests-v1/results/cranelift.tsv is recorded again.
           COMMON_COMMIT: 05022a0a21ab81c8d634b66393526ed8a1b0c7d8
-          RUNTIME_COMMIT: b28c4110fe93bd753cdd6c0e651bb9c6ef0d064a
+          RUNTIME_COMMIT: efd562aeb2843d3591554ad9515d4a80dda7719a
         run: |
           set -euo pipefail
           fetch() {
