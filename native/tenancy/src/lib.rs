@@ -4,10 +4,12 @@
 //! Every type here may be used from any thread. A tenant keeps its host running, and an actor keeps its tenant's
 //! handle, so they can be dropped in any order.
 mod ffi;
+mod files;
 mod turn;
 mod types;
 
 use ffi::Raw;
+pub use files::{FileGrant, FileScopes, TenantFiles};
 use std::ffi::CString;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
@@ -16,7 +18,7 @@ use turn::Queue;
 pub use turn::TenantTurn;
 pub use types::{ActorTypes, ValueRefused};
 
-const REQUIRED_API_VERSION: u32 = 4;
+const REQUIRED_API_VERSION: u32 = 6;
 
 macro_rules! codes {
     ($(#[$doc:meta])* $name:ident { $($variant:ident = $code:literal),+ $(,)? }) => {
@@ -77,6 +79,8 @@ pub enum Error {
     UntrustedGuest,
     /// The file is not a guest library with that SHA-256.
     NotThatGuest,
+    /// A file grant that is not valid, or for an actor that takes no requests for files. Says why.
+    GrantRefused(String),
     /// The core refused.
     Refused(Status),
 }
@@ -92,6 +96,7 @@ impl fmt::Display for Error {
                 "untrusted guests are refused until the tenant-VM core has passed its security review",
             ),
             Self::NotThatGuest => f.write_str("not a guest library with that SHA-256"),
+            Self::GrantRefused(why) => f.write_str(why),
             Self::Refused(status) => write!(f, "the tenant-VM core refused: {status}"),
         }
     }
@@ -350,6 +355,14 @@ impl TenantVm {
             Status::Ok => Ok(usage),
             status => Err(Error::Refused(status)),
         }
+    }
+
+    /// Blocks until the tenant has nothing to do, or has ended: no turn runs, no message waits, and no request is open
+    /// at a service. False if that takes longer than the timeout.
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let timeout = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+        let status = unsafe { ffi::ores_vm_c_wait_idle(self.0.host.raw, self.0.raw, timeout) };
+        Status::from_code(status) == Status::Ok
     }
 
     /// Ends the tenant now, also in the middle of a turn. Does not wait.
