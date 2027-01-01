@@ -2,7 +2,6 @@
 // scheduled: yes
 // flags: --carriers 4 --threads 4
 // order: shared 30 | own 30 | 90
-// threads: own:Own=1
 // Tasks, shared and isolated actors and native threads work for each other.
 fnc spin(int n): int {
   let int x = 1;
