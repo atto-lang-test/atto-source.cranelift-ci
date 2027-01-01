@@ -187,7 +187,7 @@ fn has_named_integer_intrinsic(expr: &Raw) -> bool {
         Raw::Call(name, args) => {
             matches!(
                 name.as_str(),
-                "Integer.rem" | "Integer.mod" | "Integer.bitXor"
+                "Integer.rem" | "Integer.mod" | "Integer.bit_xor"
             ) || args.iter().any(has_named_integer_intrinsic)
         }
         Raw::Not(v) | Raw::NamedActual(_, v) | Raw::Typed(_, v) | Raw::Cover(_, v) => {
@@ -303,7 +303,7 @@ impl Lower<'_> {
                 Box::new(self.lowered(b, env, used, order, depth + 1)?),
             ),
             Raw::Div(_, _) => return Err("E_PIPE_DIV_REQUIRES_LINKED_NATIVE".into()),
-            Raw::Call(name, args) if name == "Integer.bitXor" => {
+            Raw::Call(name, args) if name == "Integer.bit_xor" => {
                 if args.len() != 2 {
                     return Err("E_INTEGER_INTRINSIC_ARITY".into());
                 }

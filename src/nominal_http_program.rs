@@ -5095,6 +5095,8 @@ mod tests {
             source_identity: None,
             scope: None,
             importer_scope: None,
+            package: None,
+            importer_package: None,
         };
         let source = r#"
             define actor Proxy as
