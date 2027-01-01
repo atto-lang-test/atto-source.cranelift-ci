@@ -53,5 +53,25 @@ and channels; `try`, `trap`, `defer` and `recover`; `match` inside a larger
 expression; generic declarations; and `mtd` methods outside a class. The last two
 have no agreed site key yet.
 
+## Objects for debugging
+
+`orescranelift emit-debug-nominal-object-v1 SOURCE.atto UNIT MAP.json > OBJECT`
+compiles the same nominal programs for atto-debugger. Nothing is counted.
+Instead, each spawn, send and broadcast of a general actor first calls
+`atto_source_mail_site_v1(SITES, ROW)`, which the native runtime of
+atto-source.llvm stores with the event (its `docs/ACTOR_EVENTS_V1.md`).
+
+- `MAP.json` is a map as above with one site for each statement that spawns or
+  sends, and `ROW` is its position. The statement of a call inside an argument
+  or a member is the one that contains it.
+- `SITES` points to 32 bytes that name the list: the SHA-256 of
+  `atto-actor-sites-v1`, the SHA-256 of the source in hexadecimal, and for each
+  row `semantic_id`, line and column separated by tabs. Every part ends in a
+  line feed. A reader can thus tell whether a map fits a recording.
+- The object only links with a runtime that was built with
+  `ATTO_ACTOR_EVENTS=1`.
+- Programs without a spawn or send fail with `E_DEBUG_UNSUPPORTED`, and the
+  others as for coverage.
+
 `orescranelift --instrument-capabilities` prints the capability manifest.
 Coverage is level L1: the backend has no error or cleanup hooks, which L2 needs.

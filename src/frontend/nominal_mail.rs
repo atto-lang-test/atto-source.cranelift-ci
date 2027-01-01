@@ -1226,7 +1226,7 @@ impl Checker<'_> {
         let ordinal = self.declarations.mail_index(id);
         Ok(self.cli_value(
             Ty::ActorRef(id),
-            CliOp::MailSpawn(ordinal, selection),
+            CliOp::MailSpawn(ordinal, selection, self.site),
             operands,
         ))
     }
@@ -1296,7 +1296,12 @@ impl Checker<'_> {
                 let schema = Declarations::sum_schema(result).expect("Result schema");
                 Ok(self.cli_value(
                     result,
-                    CliOp::MailSend(self.declarations.mail_index(actor), ordinal, schema),
+                    CliOp::MailSend(
+                        self.declarations.mail_index(actor),
+                        ordinal,
+                        schema,
+                        self.site,
+                    ),
                     vec![receiver, value],
                 ))
             }
