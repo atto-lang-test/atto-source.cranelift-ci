@@ -219,7 +219,7 @@ fn dropped_arrays_give_their_slots_back() {
 fn functions_that_drop_their_arrays_free_them() {
     for (what, source) in programs() {
         let program = crate::nominal_frontend::parse(source, &[]).unwrap();
-        let lifetimes = array_lifetime::ArrayLifetimes::new(&program);
+        let lifetimes = array_lifetime::ArrayLifetimes::new(&program, array_lifetime::Kind::Arrays);
         assert!(
             (0..program.functions.len()).any(|index| lifetimes.call_frees(&program, index)),
             "{what}: nothing is freed"
