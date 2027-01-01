@@ -6,8 +6,8 @@ use crate::nominal_frontend::{
     Value as Guest, loop_can_exit,
 };
 use cranelift_codegen::ir::{
-    AbiParam, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind,
-    Value, condcodes::IntCC, types,
+    AbiParam, AliasRegionData, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData, StackSlotData,
+    StackSlotKind, Value, condcodes::IntCC, types,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -146,6 +146,14 @@ struct TextImports<T> {
 /// Offsets in the runtime's `AttoIntArrayView`.
 const VIEW_ELEMENTS: i32 = 0;
 const VIEW_LENGTH: i32 = 16;
+/// Memory that generated code reaches in one way only, so that a write there
+/// changes nothing else it has loaded. An access without a region is taken to
+/// touch neither: use these for every access to an element or a view.
+#[derive(Clone, Copy)]
+enum Apart {
+    Elements = 1,
+    Views = 2,
+}
 #[derive(Clone, Copy)]
 struct ArrayImports<T> {
     begin: T,
@@ -897,10 +905,19 @@ impl Lower<'_, '_> {
         let arrays = self.imports.arrays.as_ref().ok_or("E_NOMINAL_ARRAY_ABI")?;
         Ok(call(self.builder, arrays.size, &[region, token]))
     }
+    fn apart(&mut self, memory: Apart) -> MemFlagsData {
+        let region = self.builder.func.dfg.alias_regions.insert(AliasRegionData {
+            user_id: memory as u32,
+            description: match memory {
+                Apart::Elements => "array elements".into(),
+                Apart::Views => "array views".into(),
+            },
+        });
+        MemFlagsData::new().with_alias_region(Some(region))
+    }
     fn view_size(&mut self, view: Value) -> Value {
-        self.builder
-            .ins()
-            .load(I64, MemFlagsData::new(), view, VIEW_LENGTH)
+        let flags = self.apart(Apart::Views);
+        self.builder.ins().load(I64, flags, view, VIEW_LENGTH)
     }
     /// The address of one element of a viewed array; fails outside its length.
     /// The array may have grown since the view was taken, so both the length
@@ -913,10 +930,8 @@ impl Lower<'_, '_> {
             .ins()
             .icmp(IntCC::UnsignedLessThan, index, length);
         guard(self.builder, inside, self.fail);
-        let elements = self
-            .builder
-            .ins()
-            .load(I64, MemFlagsData::new(), view, VIEW_ELEMENTS);
+        let flags = self.apart(Apart::Views);
+        let elements = self.builder.ins().load(I64, flags, view, VIEW_ELEMENTS);
         let offset = self.builder.ins().ishl_imm_s(index, 3);
         Ok(self.builder.ins().iadd(elements, offset))
     }
@@ -1448,10 +1463,8 @@ impl Lower<'_, '_> {
                 if let Guest::Viewed(view) = **array {
                     let index = self.expression(index)?;
                     let address = self.view_element(view, index)?;
-                    return Ok(self
-                        .builder
-                        .ins()
-                        .load(I64, MemFlagsData::new(), address, 0));
+                    let flags = self.apart(Apart::Elements);
+                    return Ok(self.builder.ins().load(I64, flags, address, 0));
                 }
                 let token = self.expression(array)?;
                 let index = self.expression(index)?;
@@ -1477,9 +1490,8 @@ impl Lower<'_, '_> {
                     let index = self.expression(index)?;
                     let element = self.expression(element)?;
                     let address = self.view_element(view, index)?;
-                    self.builder
-                        .ins()
-                        .store(MemFlagsData::new(), element, address, 0);
+                    let flags = self.apart(Apart::Elements);
+                    self.builder.ins().store(flags, element, address, 0);
                     return Ok(constant(self.builder, 0));
                 }
                 let array = self.expression(array)?;

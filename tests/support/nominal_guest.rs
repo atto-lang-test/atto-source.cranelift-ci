@@ -83,8 +83,8 @@ int64_t ores_string_equal(int64_t left, int64_t right) {
 }
 int64_t ores_string_starts_with(void) { abort(); }
 int64_t ores_string_replace_literal(void) { abort(); }
-/* A handle is never used again, so one that was dropped stays refused. */
-/* Starts with what compiled code reads: the elements, the capacity, the length. */
+/* Starts with what compiled code reads: the elements, the capacity, the length.
+ * A handle is never used again, so one that was dropped stays refused. */
 static struct { int64_t *values; uint64_t capacity; int64_t length; } arrays[16384];
 static int64_t dropped[16384], arrays_used, arrays_live;
 static int64_t array(int64_t handle) {
@@ -102,7 +102,12 @@ int32_t oreslang_int_array_try_new(void *region, int64_t *out) {
 int32_t oreslang_int_array_try_add(void *region, int64_t handle, int64_t value) {
     int64_t at = array(handle); (void)region;
     if (arrays[at].length == 64) abort();
-    arrays[at].values[arrays[at].length++] = value; return 0;
+    /* Every push moves the elements, so an address kept across one is wrong. */
+    int64_t *old = arrays[at].values, *moved = malloc(64 * sizeof(int64_t));
+    if (!moved) abort();
+    for (int64_t i = 0; i < arrays[at].length; i++) { moved[i] = old[i]; old[i] = -7777; }
+    free(old); arrays[at].values = moved;
+    moved[arrays[at].length++] = value; return 0;
 }
 int64_t oreslang_int_array_length(void *region, int64_t handle) { (void)region; return arrays[array(handle)].length; }
 const void *atto_int_array_view(void *region, int64_t handle) { (void)region; return &arrays[array(handle)]; }
