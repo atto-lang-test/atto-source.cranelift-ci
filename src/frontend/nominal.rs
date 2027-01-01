@@ -9796,7 +9796,8 @@ fn checked_root(
     columns::load_once(
         &declarations,
         &mut functions,
-        &tasks,
+        &mut tasks,
+        &mail_tasks.values().copied().collect(),
         serve_callbacks.iter().copied().chain(entry),
     );
     let channels = declarations
