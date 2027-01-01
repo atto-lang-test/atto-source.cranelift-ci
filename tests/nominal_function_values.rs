@@ -373,3 +373,18 @@ fn coverage_and_index_refuse_a_lambda_and_take_a_named_function() {
         results[2].1
     );
 }
+
+#[test]
+fn a_second_name_shares_a_function() {
+    let source = "
+        fnc keep(rebind (fnc(int) => int) f): (fnc(int) => int) { return take! f; }
+        fnc both((fnc(int) => int) f): int { val g = f; val h = g; return g(1) + h(2) + f(3); }
+        pub fnc main(): int {
+          val int k = 10;
+          val (fnc(int) => int) a = |int x| -> x + k;
+          val b = a;
+          val c = keep(take! a);
+          return b(1) + c(1) + both(b) - 16;
+        }";
+    assert_eq!(run(source), Some(11 + 11 + 36 - 16));
+}
