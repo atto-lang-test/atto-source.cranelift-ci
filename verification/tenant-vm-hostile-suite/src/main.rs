@@ -1,6 +1,7 @@
 //! The shared hostile tenant suite, run from a Rust process through this repository's host library.
 use atto_tenancy::{
-    CallError, End, Error, GuestTrust, Status, TenantActor, TenantGuest, TenantVmHost,
+    CallError, End, Error, GuestTrust, Status, TenantActor, TenantGuest, TenantLimits, TenantUsage,
+    TenantVmHost,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -228,6 +229,84 @@ fn check_host(suite: &Suite, guest_path: &str, digest: &str) {
     }
 }
 
+/// That each limit and each number lands in the field with its name. What the limits do is tested in the core.
+fn check_limits(suite: &Suite) {
+    let defaults = TenantLimits::default();
+    let want = TenantLimits {
+        heap_bytes: 64 << 20,
+        max_queued_bytes: 16 << 20,
+        cpu_budget_ms: 0,
+        max_actors: 4096,
+        mailbox_capacity: 64,
+        max_inflight: 65536,
+        max_parallel_turns: 4,
+        max_payload_bytes: 65536,
+        max_reply_bytes: 65536,
+        turn_deadline_ms: 1000,
+        restart_budget: 3,
+        restart_window_ms: 10000,
+        restart_backoff_ms: 10,
+    };
+    if defaults != want {
+        suite.fail(format!("the default limits are {defaults:?}"));
+    }
+    let host = &suite.host;
+    suite.refused(
+        "no actors",
+        Error::Refused(Status::InvalidArgument),
+        host.open_limited(
+            "a",
+            &suite.guest,
+            &TenantLimits {
+                max_actors: 0,
+                ..defaults
+            },
+        ),
+    );
+    let limits = TenantLimits {
+        max_actors: 1,
+        max_payload_bytes: 24,
+        ..defaults
+    };
+    let vm = host
+        .open_limited("limited", &suite.guest, &limits)
+        .expect("open");
+    let actor = vm.spawn(0).expect("spawn");
+    suite.refused(
+        "one actor too many",
+        Error::Refused(Status::ActorQuota),
+        vm.spawn(0),
+    );
+    for _ in 0..3 {
+        turn(&actor, 0, 1, 0);
+    }
+    let large = actor.call(&[0; 25], &mut []).map_err(|error| error.status);
+    if large != Err(Status::PayloadTooLarge) {
+        suite.fail(format!("a message over the limit: {large:?}"));
+    }
+    let now = vm.usage().expect("usage");
+    if now.turns != 3
+        || now.turn_ns == 0
+        || now.live_actors != 1
+        || now.waiting_messages != 0
+        || now.used_bytes == 0
+        || now.used_bytes > now.committed_bytes
+    {
+        suite.fail(format!("the usage of a live tenant is {now:?}"));
+    }
+    vm.kill();
+    vm.wait_closed();
+    let after = vm.usage().expect("usage after the end");
+    let want = TenantUsage {
+        turns: 3,
+        turn_ns: now.turn_ns,
+        ..TenantUsage::default()
+    };
+    if after != want {
+        suite.fail(format!("after the end the usage is {after:?}"));
+    }
+}
+
 struct Unpark(std::thread::Thread);
 impl Wake for Unpark {
     fn wake(self: Arc<Self>) {
@@ -383,6 +462,7 @@ fn main() {
             .open("neighbour", &suite.guest, neighbour_deadline),
     );
     check_host(&suite, &args[1], &args[2]);
+    check_limits(&suite);
     check_async(&suite);
     suite.neighbour_unharmed(neighbour, &mut state, "host checks");
 

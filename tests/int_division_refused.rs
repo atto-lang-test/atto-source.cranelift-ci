@@ -49,6 +49,9 @@ fn every_front_end_refuses_int_by_int() {
         "pub fnc main(int n) -> int { val Option<int> x = n eq 0 ? None : Some(42 / n); return trap! x.unwrap() |> match<int> over on Ok(v): int -> v, on Err(): int -> 7, end; }",
         // units are declared, but these two values have none
         "define dimension Length; define unit Meter: Length; fnc main():int{return 7 / 2;}",
+        // sized integers follow the same rule
+        "type Narrow = i32 where self > 0; pub fnc main() -> int { val Narrow a = 42; val Narrow b = 2; return a / b; }",
+        "type Narrow = i32 where self > 0; pub fnc main() -> int { val Narrow a = 42; return a / 2; }",
     ] {
         for verb in ["run", "ir", "check"] {
             let (ok, stdout, stderr) = space.command(verb, source);
