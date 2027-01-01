@@ -7936,7 +7936,7 @@ impl<'d> Checker<'d> {
                 if let Some(value) = self.old_state(receiver, name) {
                     return Ok(value);
                 }
-                if let Some(value) = self.mail_member(scope, receiver, name)? {
+                if let Some(value) = self.mail_member(scope, receiver, name, false)? {
                     return Ok(value);
                 }
                 if let Some((index, ty, mutable)) = self.state_member(receiver, name)? {
@@ -8325,6 +8325,11 @@ impl<'d> Checker<'d> {
                 "take!" => {
                     if let Expr::Member(receiver, name) = operand.as_ref()
                         && let Some(value) = self.pipe_mail_member(scope, receiver, name, true)?
+                    {
+                        return Ok(value);
+                    }
+                    if let Expr::Member(receiver, name) = operand.as_ref()
+                        && let Some(value) = self.mail_member(scope, receiver, name, true)?
                     {
                         return Ok(value);
                     }
@@ -9670,11 +9675,12 @@ impl<'d> Checker<'d> {
                 continue;
             }
             arrow::check_round(name, original, next, before)?;
-            // A taken target list is no owner, but its name ended as well.
+            // A taken target list is no owner, but its name ended as well, and so
+            // did the value of mail that was taken.
             if next.moved && !original.moved
+                || next.moved_fields != original.moved_fields
                 || original.ty.owner()
                     && (next.moved != original.moved
-                        || next.moved_fields != original.moved_fields
                         || next.task_result_consumed != original.task_result_consumed)
             {
                 if let Some(audit) = &mut self.audit {
