@@ -25,13 +25,18 @@ enum Kind {
 fn of_store(local: usize) -> std::ops::Range<Column> {
     (local, 0, Kind::Handle)..(local + 1, 0, Kind::Handle)
 }
+/// The row class when `class` is a store. What a function value captures also has
+/// a class number, which is beyond the declared ones.
+fn rows(declarations: &Declarations, class: usize) -> Option<usize> {
+    declarations.classes.get(class)?.rows
+}
 /// The class, field and store local when `array` is a column with elements
 /// that hold no reference.
 fn scalar_column(declarations: &Declarations, array: &Value) -> Option<(usize, usize, usize)> {
     let Value::Field(class, field, store) = array else {
         return None;
     };
-    let row = declarations.classes[*class].rows?;
+    let row = rows(declarations, *class)?;
     let scalar = matches!(
         declarations.classes[row].fields[*field].ty,
         Ty::Int | Ty::Bool | Ty::Enum(_)
@@ -209,9 +214,7 @@ impl Collector<'_> {
             self.value(operand)?;
         }
         match value {
-            Value::Field(class, field, store)
-                if self.declarations.classes[*class].rows.is_some() =>
-            {
+            Value::Field(class, field, store) if rows(self.declarations, *class).is_some() => {
                 if let Value::Local(local) = store.as_ref() {
                     self.uses.columns.insert((*local, *field, Kind::Handle));
                 }
@@ -371,9 +374,7 @@ impl Rewriter<'_> {
         }
         match value {
             Value::Local(local) => *local = self.moved(*local),
-            Value::Field(class, field, store)
-                if self.declarations.classes[*class].rows.is_some() =>
-            {
+            Value::Field(class, field, store) if rows(self.declarations, *class).is_some() => {
                 if let Value::Local(store) = **store {
                     *value = self.column(*class, *field, store, Kind::Handle);
                 }
