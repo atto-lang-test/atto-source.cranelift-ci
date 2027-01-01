@@ -83,6 +83,20 @@ pub fnc main(): int {
 }
 
 #[test]
+fn an_arm_owns_the_object_of_a_value_that_the_match_takes() {
+    let source = "
+fnc keep(rebind Counter c): int { return 5; }
+pub fnc main(): int {
+  let int sum = match Some(new Counter()) over on Some(c) -> c.calls + 1, on None -> 100 end;
+  let Option<Counter> made = Some(new Counter());
+  set sum <- sum + match made over on Some(c) -> c.calls + 10, on None -> 200 end;
+  set sum <- sum + match take! made over on Some(c) -> keep(take! c), on None -> 300 end;
+  return sum;
+}";
+    assert_eq!(run(source), 16);
+}
+
+#[test]
 fn incomplete_or_mistyped_matches_are_rejected() {
     for (body, message) in [
         (
@@ -138,11 +152,14 @@ fn incomplete_or_mistyped_matches_are_rejected() {
             "unbound name v",
         ),
         (
-            "return match Some(new Counter()) over on Some(c) -> 1, on None -> 0 end;",
+            "return match Some(later()) over on Some(c) -> 1, on None -> 0 end;",
             "requires int, bool, String, enum, or nested",
         ),
     ] {
-        let error = compile(&format!("pub fnc main(): int {{ {body} }}")).expect_err(body);
+        let error = compile(&format!(
+            "susp fnc later(): int {{ return 1; }} pub fnc main(): int {{ {body} }}"
+        ))
+        .expect_err(body);
         assert!(
             error.contains("E_NOMINAL_SOURCE") && error.contains(message),
             "{body}\n{error}"
@@ -194,14 +211,14 @@ fn a_nested_payload_can_be_matched_passed_and_returned() {
 const BOX: &str = "
 define pub class Packet as
   pub val Array<int> data;
-  pub constructor(take! Array<int> data) { self.data = take! data; }
+  pub constructor(rebind Array<int> data) { self.data = take! data; }
 end
 fnc filled(int count): Array<int> {
   let mut Array<int> made = new Array<int>();
   for (let int i = 0; i < count; set i <- i + 1) { made.add(i + 5); }
   return take! made;
 }
-fnc keep(take! Option<Array<int>> gone): int { return 0; }
+fnc keep(rebind Option<Array<int>> gone): int { return 0; }
 ";
 
 #[test]

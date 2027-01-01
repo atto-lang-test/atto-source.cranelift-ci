@@ -14,7 +14,7 @@ TWO = """
 """
 POSITIVES = {
     "identity": WITNESS + """
-        fnc same(borrow! Shared<Witness> a, borrow! Shared<Witness> b): bool {
+        fnc same(Shared<Witness> a, Shared<Witness> b): bool {
             return a is b;
         }
         pub fnc main(): int {
@@ -28,7 +28,7 @@ POSITIVES = {
     "field-identity": WITNESS + """
         define class Decision as
             val Shared<Witness> witness;
-            pub same(borrow! Shared<Witness> expected): bool {
+            pub same(Shared<Witness> expected): bool {
                 return self.witness is expected;
             }
         end
@@ -64,7 +64,7 @@ MUTABLE = """define class Counter as
 end
 """
 POSITIVES["mutable-method-loop"] = MUTABLE + """
-    fnc bump(borrow! mut Counter c): void { c.add(3); return; }
+    fnc bump(mut Counter c): void { c.add(3); return; }
     pub fnc main(): int {
         val c = new Counter();
         let int total = 0;
@@ -171,19 +171,19 @@ NEGATIVES = {
     "implicit-owner": WITNESS + "pub fnc main(): int {" + TWO + "val Shared<Witness> c = a; return 42;}",
     "duplicate-copy": WITNESS + "pub fnc main(): int {" + TWO + "val Shared<Witness> c = copy! a; return 42;}",
     "mutable-payload": "define class Witness as let int marker=0; end\npub fnc main(): int {" + TWO + "return 42;}",
-    "mutable-loan": WITNESS + "fnc bad(borrow! mut Shared<Witness> a): int {return 42;} pub fnc main(): int {return 0;}",
-    "dormant-mutable-payload": "define class Witness as let int marker=0; end\nfnc bad(borrow! Shared<Witness> a): int {return 42;} pub fnc main(): int {return 0;}",
+    "mutable-loan": WITNESS + "fnc bad(mut Shared<Witness> a): int {return 42;} pub fnc main(): int {return 0;}",
+    "dormant-mutable-payload": "define class Witness as let int marker=0; end\nfnc bad(Shared<Witness> a): int {return 42;} pub fnc main(): int {return 0;}",
     "nominal-mismatch": WITNESS + "define class Other as final int marker=0; end\npub fnc main(): int {" + TWO + "val Shared<Other> c = share! new Other(); if a is c do return 42; fi return 0;}",
     "moved-owner": WITNESS + "pub fnc main(): int {" + TWO + "val Shared<Witness> c = take! a; if c is a do return 42; fi return 0;}",
     "consumed-share-owner": WITNESS + "pub fnc main(): int {val Witness a = new Witness(); val Shared<Witness> shared = share! a; val Shared<Witness> other = share! a; return 42;}",
-    "argument-loan-conflict": WITNESS + "fnc check(borrow! Shared<Witness> a, take! Shared<Witness> b):int{return 42;} pub fnc main():int{" + TWO + "return check(borrow! a, take! a);}",
+    "argument-loan-conflict": WITNESS + "fnc check(Shared<Witness> a, rebind Shared<Witness> b):int{return 42;} pub fnc main():int{" + TWO + "return check(borrow! a, take! a);}",
 }
 
 NEGATIVES.update({
-    "read-formal-write": MUTABLE + "fnc bad(borrow! Counter c):void { c.add(1); return; } pub fnc main():int {return 42;}",
+    "read-formal-write": MUTABLE + "fnc bad(Counter c):void { c.add(1); return; } pub fnc main():int {return 42;}",
     "exclusive-required": MUTABLE + "fnc bump(mut Counter c):void { c.add(1); return; } pub fnc main():int {val c = new Counter(); bump(c); return 42;}",
-    "read-alias-conflict": MUTABLE + "pub fnc main():int {val c=new Counter(); const Counter loan=c; c.add(1); return 42;}",
-    "write-alias-conflict": MUTABLE + "pub fnc main():int {val c=new Counter(); val writer=borrow! mut c; return c.count;}",
+    "read-alias-conflict": MUTABLE + "pub fnc main():int {val c=new Counter(); const Counter loan=c; c.add(1); return loan.count;}",
+    "write-alias-conflict": MUTABLE + "pub fnc main():int {val c=new Counter(); val writer=borrow! mut c; val int n=c.count; writer.add(1); return n;}",
     "readonly-owner-write": MUTABLE + "pub fnc main():int {const Counter c=new Counter(); c.add(1); return 42;}",
     "fixed-rebind": "pub fnc main():int {val int n=1; set n <- 42; return n;}",
 })
@@ -191,7 +191,7 @@ NEGATIVES.update({
 NEGATIVES.update({
     "array-element-type": "pub fnc main():int {val a = new Array<int>(); a.add(true); return 42;}",
     "array-heterogeneous": "pub fnc main():int {val a = Array.of(1, true); return 42;}",
-    "array-live-element-loan": MUTABLE + "pub fnc main():int {val a=new Array<Counter>(); a.add(new Counter()); val loan=a.get(0); a.add(new Counter()); return 42;}",
+    "array-live-element-loan": MUTABLE + "pub fnc main():int {val a=new Array<Counter>(); a.add(new Counter()); val loan=a.get(0); a.add(new Counter()); return loan.count;}",
     "array-iterator-mutation": "pub fnc main():int {val a=Array.of(1); for(const n of a){a.add(2);} return 42;}",
     "array-borrowed-element-transfer": MUTABLE + "pub fnc main():int {val a=new Array<Counter>(); val c=new Counter(); a.add(c); return 42;}",
 })
@@ -220,7 +220,7 @@ POSITIVES.update({
         define class Buffer as
             let mut Array<int> contents = new Array<int>();
             pub append(mut self)(int value): void { self.contents.add(value); return; }
-            pub replace(mut self)(take! Array<int> next): bool {
+            pub replace(mut self)(rebind Array<int> next): bool {
                 set self.contents <- take! next;
                 return true;
             }
@@ -241,7 +241,7 @@ POSITIVES.update({
 POSITIVES["array-field-replacement-keeps-other-arrays"] = """
     define class Buffer as
         let mut Array<int> contents = new Array<int>();
-        pub replace(mut self)(take! Array<int> next): void { set self.contents <- take! next; return; }
+        pub replace(mut self)(rebind Array<int> next): void { set self.contents <- take! next; return; }
         pub read(): int { return self.contents.get(0); }
     end
     pub fnc main(): int {
@@ -318,7 +318,7 @@ end
 namespace wrapper;
 import module routing from pkg "@acme.demo.router/routing";
 define pub module wrapper as
-  pub fnc same(borrow! Shared<routing.Witness> a, borrow! Shared<routing.Witness> b): bool {
+  pub fnc same(Shared<routing.Witness> a, Shared<routing.Witness> b): bool {
     return a is b;
   }
 end
