@@ -1366,10 +1366,10 @@ impl Lower<'_, '_> {
                     }
                     Binary::Double(op) => self.double(*op, lhs, rhs),
                     Binary::BitAnd => self.builder.ins().band(lhs, rhs),
+                    Binary::BitOr => self.builder.ins().bor(lhs, rhs),
                     Binary::BitXor => self.builder.ins().bxor(lhs, rhs),
                     Binary::Rem | Binary::Mod => {
-                        let valid = self.builder.ins().icmp_imm_s(IntCC::NotEqual, rhs, 0);
-                        self.check(valid, Reason::ZeroDivisor);
+                        self.fault_unless(rhs, control::ZERO_DIVISOR);
                         // MIN rem -1 is 0, but a native remainder may trap on
                         // it. Every value rem 1 is 0 too, so divide by 1.
                         let negative_one = self.builder.ins().icmp_imm_s(IntCC::Equal, rhs, -1);
