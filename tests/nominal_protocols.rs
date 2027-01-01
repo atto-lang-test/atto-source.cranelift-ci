@@ -102,8 +102,8 @@ fn a_handle_has_no_reference_to_take() {
 #[test]
 fn a_function_value_cannot_keep_a_handle() {
     for body in [
-        "val shut = await spawn Door(); val close = (int n) => { shut.abort_protocol(); return n; }; return 42;",
-        "val shut = await spawn Door(); val kept = Some(take! shut); val look = (int n) => { return kept.is_some() ? n : 0; }; return look(42);",
+        "val shut = await spawn Door(); val close = |int n| : int -> { shut.abort_protocol(); return n; }; return 42;",
+        "val shut = await spawn Door(); val kept = Some(take! shut); val look = |int n| : int -> { return kept.is_some() ? n : 0; }; return look(42);",
     ] {
         let main = format!("{DOOR} pub susp fnc main(): int {{ {body} }}");
         let error = refused(&main, &[]);
