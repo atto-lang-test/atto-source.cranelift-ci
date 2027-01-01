@@ -34,6 +34,5 @@ reads. The arms of a `match` are guarded by its subject only.
 
 Programs with `try`, `trap!`, tasks, channels, imports, namespaces, generic
 declarations or a `match` inside an expression are refused with
-`E_INDEX_UNSUPPORTED`. Actors, `susp`, `throw`, `raise` and `panic!` have facts, but
-coverage objects still refuse them. `--index-facts-v1` is unchanged: it covers closed `int` and
+`E_INDEX_UNSUPPORTED`, as coverage objects refuse them. `--index-facts-v1` is unchanged: it covers closed `int` and
 `bool` programs, without positions.

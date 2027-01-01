@@ -40,7 +40,7 @@ pub(crate) fn emit(source: &str, unit: &str) -> Result<String, String> {
     }
     // Facts never accept more than the ordinary compiler does.
     nominal::parse(source, &[])?;
-    let (program, inventory) = nominal::parse_covered(source, false)
+    let (program, inventory) = nominal::parse_covered(source)
         .map_err(|e| e.replace("E_COVERAGE_UNSUPPORTED", "E_INDEX_UNSUPPORTED"))?;
     let calls = nominal::resolved_calls(&program, &inventory);
     facts(source, unit, &inventory, &calls)
