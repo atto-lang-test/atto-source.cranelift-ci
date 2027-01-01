@@ -155,6 +155,7 @@ fn reject_before_publication() {
             "invalid counter parallelism",
         );
         for (body, reason) in [
+            ("val x=7/2;", "E_INT_DIVISION"),
             (
                 "val Future<void> a = cpu task { c.add_int(h,1); return; };",
                 "must be awaited",
@@ -222,7 +223,7 @@ fn failed_tasks_and_dynamic_errors() {
             "shard index out of bounds",
         ),
         (
-            "val Future<void> a=cpu task { c.add_int(h,1); return; }; val x=1/0; await a;",
+            "val Future<void> a=cpu task { c.add_int(h,1); return; }; val x=Integer.div_trunc(1,0); await a;",
             "arithmetic failed",
         ),
         ("val x=9223372036854775807+1;", "arithmetic failed"),

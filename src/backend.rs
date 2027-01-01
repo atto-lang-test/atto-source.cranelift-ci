@@ -1350,7 +1350,7 @@ mod verification_tests {
 
     #[test]
     fn native_tagged_numeric_contract_preserves_status_payload_and_canaries() {
-        let source = "fnc main(a:int,b:int):int{return a/b;}";
+        let source = "fnc main(a:int,b:int):int{return Integer.div_trunc(a, b);}";
         for (a, b, expected) in [
             (7, -3, [91, 0, -2, 0, 95]),
             (i64::MIN, 1, [91, 0, i64::MIN, 0, 95]),
@@ -1361,8 +1361,8 @@ mod verification_tests {
         ] {
             assert_eq!(tagged_guest(source, [a, b, 0, 0]), (0, expected));
         }
-        let left_first = "fnc main(a:int,b:int):int{return (a+1) ^^ (b/0);}";
-        let right_first = "fnc main(a:int,b:int):int{return (b/0) ^^ (a+1);}";
+        let left_first = "fnc main(a:int,b:int):int{return (a+1) ^^ Integer.div_trunc(b, 0);}";
+        let right_first = "fnc main(a:int,b:int):int{return Integer.div_trunc(b, 0) ^^ (a+1);}";
         assert_eq!(
             tagged_guest(left_first, [i64::MAX, 1, 0, 0]),
             (0, [91, 1, 0, 0x10001, 95])
@@ -1400,7 +1400,12 @@ mod verification_tests {
             i64::MAX,
         ];
         for op in ["+", "-", "*", "/", "^^"] {
-            let source = format!("fnc main(a:int,b:int):int{{return a {op} b;}}");
+            let body = if op == "/" {
+                "Integer.div_trunc(a, b)".to_owned()
+            } else {
+                format!("a {op} b")
+            };
+            let source = format!("fnc main(a:int,b:int):int{{return {body};}}");
             let program = crate::frontend::parse(&source).unwrap();
             let mut module = jit_module().unwrap();
             let (mut ctx, id) =
