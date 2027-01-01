@@ -12,13 +12,14 @@ pub(crate) fn emit_closed_object(program: &[ScalarFn]) -> Result<Vec<u8>, String
 /// Exported counter block: one zeroed native-endian i64 per site, in map order.
 pub(crate) const COVERAGE_COUNTERS: &str = "atto_cov_counters_v1";
 
-/// Defines the exported counters of a coverage object, all zero.
+/// Defines exported 64-bit counters, all zero.
 pub(crate) fn counter_block(
     module: &mut ObjectModule,
+    name: &str,
     sites: usize,
 ) -> Result<cranelift_module::DataId, String> {
     let data = module
-        .declare_data(COVERAGE_COUNTERS, Linkage::Export, true, false)
+        .declare_data(name, Linkage::Export, true, false)
         .map_err(|e| format!("E_LINK_AOT_DECLARE {e}"))?;
     let mut zeroed = DataDescription::new();
     zeroed.define_zeroinit(sites * 8);
@@ -100,7 +101,7 @@ fn emit_object(program: &[ScalarFn], cap: usize, sites: usize) -> Result<Vec<u8>
     let counters = if sites == 0 {
         None
     } else {
-        Some(counter_block(&mut module, sites)?)
+        Some(counter_block(&mut module, COVERAGE_COUNTERS, sites)?)
     };
     for function in program {
         let mut ctx = prepare_function_with_counters(
