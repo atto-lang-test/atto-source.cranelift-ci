@@ -82,7 +82,7 @@ REJECTED = {
     "targets-without-effect": "using state.read", "targets-wrong-actor": "does not receive",
     "targets-wrong-payload": "type mismatch",
     "init-sets-on-one-path": "on every path or on none",
-    "targets-taken-in-loop": "loop-carried", "targets-unmarked-slot": "copy! or take!",
+    "targets-taken-in-loop": "E_MOVED", "targets-unmarked-slot": "copy! or take!",
     "targets-unmarked-spawn": "copy! or take!", "targets-used-after-take": "use after move",
 }
 
