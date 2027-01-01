@@ -264,7 +264,7 @@ fn what_is_wrong_is_rejected() {
         ),
         (
             "let Poll<Array<int>> p = Poll.Pending; return 0;",
-            "enum fields are int, double, bool, String or another enum",
+            "enum fields are int, double, bool, String, another enum or the ActorRef of a general actor",
         ),
         ("return Poll<int>;", "E_NOMINAL_SOURCE"),
         (
@@ -419,7 +419,7 @@ fnc or_else<T>(Poll<T> poll, T other): T {
     let files = [("s.atto", shared)];
     let body = "
   let P<int> none = P.Pending;
-  val some = P.Ready { value: 7 };
+  val some = P.Ready { value: 7 } with <T=int>;
   val color = P<C>.Ready { value: C.Green };
   val box = new B<int>(3);
   val big = box.map(|n| -> n > 2);

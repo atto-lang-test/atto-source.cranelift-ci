@@ -774,9 +774,16 @@ impl<'a, 'p> Parser<'a, 'p> {
                         self.task()?;
                         continue;
                     }
+                    let typed = matches!(
+                        self.peek(),
+                        "int" | "u64" | "float" | "bool" | "ShardedCounter"
+                    );
+                    let first = if typed { Some(self.ty()?) } else { None };
                     let id = self.name()?;
                     self.fresh(id)?;
-                    let declared = if self.eat(":") {
+                    let declared = if first.is_some() {
+                        first
+                    } else if self.eat(":") {
                         Some(self.ty()?)
                     } else {
                         None

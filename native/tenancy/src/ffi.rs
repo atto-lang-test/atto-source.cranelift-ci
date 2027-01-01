@@ -1,13 +1,24 @@
-//! `TenantVmCApi.h`, version 4.
-use crate::{TenantLimits, TenantUsage};
+//! `TenantVmCApi.h`, version 11.
+use crate::{TenantLimits, TenantUsage, Upgraded};
 use std::ffi::{c_char, c_void};
 
 pub type Raw = *mut c_void;
 
+#[repr(C)]
+pub struct HostOptions {
+    pub carriers: u32,
+    pub max_vms: u32,
+    pub core_scheduling: u32,
+    pub predictor_flush: u32,
+    pub reserved: [u32; 4],
+}
+
 #[link(name = "tenantvm")]
 unsafe extern "C" {
     pub fn ores_vm_c_api_version() -> u32;
-    pub fn ores_vm_c_host_new(carriers: u32, max_vms: u32) -> Raw;
+    pub fn atto_vm_c_host_new(options: *const HostOptions) -> Raw;
+    pub fn atto_vm_c_core_scheduling(host: Raw) -> i32;
+    pub fn atto_vm_c_predictor_flush(host: Raw) -> i32;
     pub fn ores_vm_c_host_free(host: Raw);
     pub fn ores_vm_c_guest_load(path: *const c_char, sha256: *const c_char) -> Raw;
     pub fn ores_vm_c_guest_free(guest: Raw);
@@ -19,6 +30,13 @@ unsafe extern "C" {
         limits: *const TenantLimits,
         status: *mut i32,
     ) -> Raw;
+    pub fn atto_vm_c_upgrade(
+        host: Raw,
+        vm: Raw,
+        next: Raw,
+        patience_ms: u32,
+        result: *mut UpgradeResult,
+    ) -> i32;
     pub fn ores_vm_c_usage(host: Raw, vm: Raw, usage: *mut TenantUsage) -> i32;
     pub fn ores_vm_c_vm_free(vm: Raw);
     pub fn ores_vm_c_spawn(host: Raw, vm: Raw, kind: u32, status: *mut i32) -> Raw;
@@ -69,6 +87,74 @@ unsafe extern "C" {
         output_capacity: u64,
         output_length: *mut u64,
     ) -> i32;
+    pub fn ores_vm_c_to_frame_with(
+        types: Raw,
+        kind: u32,
+        type_name: *const c_char,
+        json: *const u8,
+        json_length: u64,
+        actors: *const Raw,
+        actor_count: u32,
+        output: *mut u8,
+        output_capacity: u64,
+        output_length: *mut u64,
+    ) -> i32;
+    pub fn ores_vm_c_wait_idle(host: Raw, vm: Raw, timeout_ms: u32) -> i32;
+    pub fn ores_vm_c_files_new(host: Raw, threads: u32) -> Raw;
+    pub fn ores_vm_c_files_free(files: Raw);
+    pub fn ores_vm_c_files_open(
+        files: Raw,
+        vm: Raw,
+        kind: u32,
+        types: Raw,
+        grant: *const FileGrant,
+        status: *mut i32,
+        why: *mut c_char,
+        why_capacity: u32,
+    ) -> Raw;
+    pub fn ores_vm_c_http_has_tls() -> i32;
+    pub fn ores_vm_c_http_new(
+        host: Raw,
+        lookups: u32,
+        ca_file: *const c_char,
+        why: *mut c_char,
+        why_capacity: u32,
+    ) -> Raw;
+    pub fn ores_vm_c_http_free(http: Raw);
+    pub fn ores_vm_c_http_open(
+        http: Raw,
+        vm: Raw,
+        kind: u32,
+        types: Raw,
+        grant: *const HttpGrant,
+        status: *mut i32,
+        why: *mut c_char,
+        why_capacity: u32,
+    ) -> Raw;
+    pub fn atto_vm_c_deploy_new(
+        host: Raw,
+        options: *const DeployOptions,
+        status: *mut i32,
+        why: *mut c_char,
+        why_capacity: u32,
+    ) -> Raw;
+    pub fn atto_vm_c_deploy_free(deploy: Raw);
+    pub fn atto_vm_c_deploy_offer(
+        deploy: Raw,
+        name: *const c_char,
+        built_in: Raw,
+        why: *mut c_char,
+        why_capacity: u32,
+    ) -> i32;
+    pub fn atto_vm_c_deploy_open(
+        deploy: Raw,
+        name: *const c_char,
+        tenant: *const c_char,
+        limits: *const TenantLimits,
+        status: *mut i32,
+    ) -> Raw;
+    pub fn atto_vm_c_deploy_poll(deploy: Raw, timeout_ms: u32) -> i32;
+    pub fn atto_vm_c_deploy_started(deploy: Raw) -> i32;
     pub fn ores_vm_c_from_frame(
         types: Raw,
         kind: u32,
@@ -79,6 +165,42 @@ unsafe extern "C" {
         output_length: *mut u64,
     ) -> i32;
 }
+
+/// `OresVmCFileGrant`. A ceiling is an `OresVmCFileScopes`: allow_read, allow_write, deny_read and deny_write.
+#[repr(C)]
+pub struct FileGrant {
+    pub root: *const c_char,
+    pub ceilings: [[*const c_char; 4]; 6],
+    pub max_written_bytes: u64,
+}
+
+/// `OresVmCHttpGrant`. A ceiling is an `OresVmCHttpScopes`: allow and deny.
+#[repr(C)]
+pub struct HttpGrant {
+    pub ceilings: [[*const c_char; 2]; 6],
+    pub max_open: u32,
+    pub timeout_ms: u32,
+    pub max_body_bytes: u64,
+}
+
+/// `AttoVmCDeployOptions`
+#[repr(C)]
+pub struct DeployOptions {
+    pub socket: *const c_char,
+    pub service: *const c_char,
+    pub store: *const c_char,
+    pub build: *const c_char,
+}
+
+/// `AttoVmCUpgrade`
+#[repr(C)]
+#[derive(Default)]
+pub struct UpgradeResult {
+    pub done: Upgraded,
+    pub kind: u32,
+    pub reserved: u32,
+}
+const _: () = assert!(size_of::<UpgradeResult>() == 32);
 
 /// `OresVmCTurnEnd`
 #[repr(C)]

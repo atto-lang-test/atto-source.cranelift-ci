@@ -10,6 +10,8 @@ use super::*;
 pub(super) struct Named {
     pub(super) types: HashMap<String, (usize, String)>,
     pub(super) functions: HashMap<String, (usize, String)>,
+    /// Every file that the imports name.
+    pub(super) files: Vec<usize>,
 }
 impl Named {
     fn contains(&self, name: &str) -> bool {
@@ -37,6 +39,20 @@ pub(super) fn import_one(
         LinkedImportKind::Type(keyword) => keyword,
         _ => "fnc",
     };
+    let from = Reach {
+        scope: import.importer_scope.clone(),
+        package: import.importer_package.clone(),
+        ..Reach::default()
+    };
+    let mut target = (index, name.clone());
+    let mut forwarded = false;
+    if found.is_empty()
+        && let Some(line) = other.reexport_for(name, keyword == "fnc", &from)?
+    {
+        found.push((line.kind, Visibility::Public));
+        target = line.target.clone().unwrap_or(target);
+        forwarded = true;
+    }
     match found.first() {
         Some((actual, _)) if *actual != keyword => {
             return Err(error(format!(
@@ -50,12 +66,8 @@ pub(super) fn import_one(
             )));
         }
     }
-    let from = Reach {
-        scope: import.importer_scope.clone(),
-        package: import.importer_package.clone(),
-        ..Reach::default()
-    };
-    if !other.reach.shares(name, &from)
+    if !forwarded
+        && !other.reach.shares(name, &from)
         && !found
             .iter()
             .any(|(_, public)| other.reach.opens(*public, &from))
@@ -72,7 +84,6 @@ pub(super) fn import_one(
             "E_DUPLICATE_NAME: the file cannot import {local}, which it already declares or which is reserved"
         )));
     }
-    let target = (index, name.clone());
     let names = match import.kind {
         LinkedImportKind::Function => &mut user.named.functions,
         _ => &mut user.named.types,
@@ -85,7 +96,7 @@ pub(super) fn import_one(
 
 impl RawUnit {
     /// The keyword that declares the type `name`, and whether it is public.
-    fn type_keyword(&self, name: &str) -> Option<(&'static str, Visibility)> {
+    pub(super) fn type_keyword(&self, name: &str) -> Option<(&'static str, Visibility)> {
         let class = self.classes.iter().find(|class| class.name == name);
         let interface = self.interfaces.iter().find(|other| other.name == name);
         let actor = self.actors.iter().find(|actor| actor.name == name);

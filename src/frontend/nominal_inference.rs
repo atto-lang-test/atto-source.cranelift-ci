@@ -56,10 +56,10 @@ const SIMPLE: &[&str] = &[
 ];
 
 /// What an open site uses: a function with its parameter count, an enum, or a
-/// method. A function or method may have type arguments that are written.
+/// method, with the type arguments that are written.
 pub(super) enum Target {
     Function((usize, String, usize), Option<Vec<TypeSyntax>>),
-    Enum(Named),
+    Enum(Named, Vec<TypeSyntax>),
     Method(Option<Vec<TypeSyntax>>),
 }
 
@@ -205,6 +205,22 @@ impl Declarations {
             .map(|ty| self.resolve_type(0, ty).ok())
             .collect()
     }
+    /// The type arguments that are written decide before anything else.
+    fn give(
+        &self,
+        known: &mut Known<'_>,
+        name: &str,
+        written: &[TypeSyntax],
+    ) -> Result<(), String> {
+        let parameters = known.parameters;
+        for (parameter, ty) in parameters.iter().zip(arrange(name, parameters, written)?) {
+            if let Some(ty) = ty {
+                let ty = self.resolve_type(0, &ty)?;
+                known.types.insert(&parameter.name, ty);
+            }
+        }
+        Ok(())
+    }
     /// Reads the type parameters in `pattern` off the type of its argument. The
     /// first answer stays; the ordinary check reports an argument against it.
     fn learn(&self, known: &mut Known<'_>, pattern: &TypeSyntax, ty: Ty) {
@@ -336,7 +352,7 @@ impl Checker<'_> {
             Target::Method(written) => {
                 return self.open_method(scope, callee, site, written.as_deref(), args);
             }
-            Target::Enum(_) => return Err(error("a generic enum is not a function")),
+            Target::Enum(..) => return Err(error("a generic enum is not a function")),
         };
         let function = &declarations.templates.functions[key];
         let (answer, ty) = self.read_call(scope, key.0, function, written, args)?;
@@ -448,13 +464,7 @@ impl Checker<'_> {
             types: HashMap::new(),
         };
         if let Some(written) = written {
-            let written = arrange(&function.name, &function.type_parameters, written)?;
-            for (parameter, ty) in function.type_parameters.iter().zip(written) {
-                if let Some(ty) = ty {
-                    let ty = declarations.resolve_type(0, &ty)?;
-                    known.types.insert(&parameter.name, ty);
-                }
-            }
+            declarations.give(&mut known, &function.name, written)?;
         }
         let mut problem = None;
         let mut functions = Vec::new();
@@ -588,7 +598,7 @@ impl Checker<'_> {
             return self.expression(scope, &closed_variant(expr)).map(Some);
         }
         let declarations = self.declarations;
-        let (site, Target::Enum(key)) = &declarations.templates.sites[site] else {
+        let (site, Target::Enum(key, written)) = &declarations.templates.sites[site] else {
             return Err(error("a generic function has no variants"));
         };
         let item = &declarations.templates.enums[key];
@@ -600,13 +610,14 @@ impl Checker<'_> {
             parameters: &item.type_parameters,
             types: HashMap::new(),
         };
+        declarations.give(&mut known, &key.1, written)?;
         let wanted = expected.and_then(|ty| declarations.arguments_of(ty, key));
         for (parameter, ty) in item
             .type_parameters
             .iter()
             .zip(wanted.into_iter().flatten())
         {
-            known.types.insert(&parameter.name, ty);
+            known.types.entry(&parameter.name).or_insert(ty);
         }
         let mut problem = None;
         let mut waiting = given;

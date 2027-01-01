@@ -6,7 +6,7 @@ fn verify_counter_sources() {
     for (path, expected) in [
         (
             "stdlib/core/counter_math.atto",
-            "8950977fdb4facfbd0fc7f10521800cd87952255b18be121d704567ec4abd0f6",
+            "cc9233830cfd37233de2db34104e47cd265de8493b59a1eb7aca00aebf03fad7",
         ),
         (
             "stdlib/std/sharded_counter.atto",
@@ -14,7 +14,7 @@ fn verify_counter_sources() {
         ),
         (
             "shared/counter_v1/mod.rs",
-            "48e37c9725920cf43b2ea6fd1e6e1c314d410efb6fe8f1a7c00d93e07e55da15",
+            "e79d56c86170f095b4fbbb1e2226f33b98d80cc2a56141db97599c5e27abf3e4",
         ),
         (
             "shared/counter_v1/runtime.rs",

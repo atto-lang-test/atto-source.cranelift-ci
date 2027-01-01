@@ -134,37 +134,57 @@ impl Parser {
     /// The type arguments of `name<int>(...)`. Without a closing `>` directly
     /// before `(`, the `<` is a comparison and nothing is read.
     pub(super) fn call_type_arguments(&mut self, callee: &Expr) -> Option<Vec<TypeSyntax>> {
-        if self.peek() != "<" || !matches!(callee, Expr::Name(_) | Expr::Member(..)) {
+        if !matches!(callee, Expr::Name(_) | Expr::Member(..)) {
             return None;
         }
-        let (at, targets) = (self.at, self.targets.len());
-        self.at += 1;
-        let mut arguments = Vec::new();
-        while let Ok(ty) = self.type_argument(0) {
-            arguments.push(ty);
-            if arguments.len() < 4 && self.eat(",") {
-                continue;
-            }
-            if self.eat(">") && self.peek() == "(" {
-                return Some(arguments);
-            }
-            break;
-        }
-        self.at = at;
-        self.targets.truncate(targets);
-        None
+        self.type_arguments_before(|parser| parser.peek() == "(")
     }
     /// `Poll<int>` directly before the `.` of a variant. A comparison never
     /// has a `.` there.
     pub(super) fn variant_owner(&mut self, owner: &Expr) -> Option<Expr> {
-        let name = match owner {
-            Expr::Name(name) => vec![name.clone()],
-            Expr::Member(module, name) => match module.as_ref() {
-                Expr::Name(module) => vec![module.clone(), name.clone()],
-                _ => return None,
-            },
-            _ => return None,
+        let name = owner_path(owner)?;
+        let args = self.type_arguments_before(|parser| parser.peek() == ".")?;
+        Some(owner_type(name, args))
+    }
+    /// `Poll.Pending with <T=int>`, which means `Poll<T=int>.Pending`.
+    pub(super) fn variant_clause(&mut self, value: &mut Expr) -> Result<bool, String> {
+        if self.peek() != "with" || self.tokens.get(self.at + 1).is_none_or(|next| next != "<") {
+            return Ok(false);
+        }
+        let variant = match value {
+            Expr::Call(callee, _) | Expr::Variant(callee, _) => callee.as_mut(),
+            value => value,
         };
+        let (path, owner, name) = match variant {
+            Expr::Member(owner, name) if matches!(owner.as_ref(), Expr::Type(_)) => {
+                return Err(error(format!(
+                    "E_GENERIC: the type arguments of {name} are given twice"
+                )));
+            }
+            Expr::Member(owner, name) => (owner_path(owner), owner, name),
+            _ => return Err(error(CLAUSE)),
+        };
+        let path = path.ok_or_else(|| error(CLAUSE))?;
+        self.at += 2;
+        let mut args = Vec::new();
+        loop {
+            if args.len() == 4 {
+                return Err(error(format!(
+                    "E_GENERIC: {name} has more than 4 type arguments"
+                )));
+            }
+            args.push(self.type_argument(0)?);
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.need(">")?;
+        **owner = owner_type(path, args);
+        Ok(true)
+    }
+    /// `<int, E=String>`, if what comes after it fits. Otherwise the `<` is a
+    /// comparison and nothing is read.
+    fn type_arguments_before(&mut self, fits: impl Fn(&Self) -> bool) -> Option<Vec<TypeSyntax>> {
         if self.peek() != "<" {
             return None;
         }
@@ -176,12 +196,8 @@ impl Parser {
             if args.len() < 4 && self.eat(",") {
                 continue;
             }
-            if self.eat(">") && self.peek() == "." {
-                return Some(Expr::Type(TypeSyntax {
-                    name,
-                    args,
-                    lifetime: None,
-                }));
+            if self.eat(">") && fits(self) {
+                return Some(args);
             }
             break;
         }
@@ -189,6 +205,31 @@ impl Parser {
         self.targets.truncate(targets);
         None
     }
+}
+
+const CLAUSE: &str = "E_GENERIC: `with <T=int>` gives type arguments to a variant of an enum";
+/// `Poll` or `module.Poll`.
+fn owner_path(owner: &Expr) -> Option<Vec<String>> {
+    match owner {
+        Expr::Name(name) => Some(vec![name.clone()]),
+        Expr::Member(module, name) => match module.as_ref() {
+            Expr::Name(module) => Some(vec![module.clone(), name.clone()]),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+fn path_expr(path: &[String]) -> Expr {
+    let mut names = path.iter().cloned();
+    let first = Expr::Name(names.next().expect("a name"));
+    names.fold(first, |owner, name| Expr::Member(Box::new(owner), name))
+}
+fn owner_type(name: Vec<String>, args: Vec<TypeSyntax>) -> Expr {
+    Expr::Type(TypeSyntax {
+        name,
+        args,
+        lifetime: None,
+    })
 }
 
 const LABEL: &str = "$named";
@@ -424,6 +465,7 @@ fn walk_statement(statement: &mut Stmt, visit: &mut Visit<'_>) -> Result<(), Str
             walk_body(body, visit)?;
             walk_body(catch, visit)
         }
+        Stmt::TaskScope(body) => walk_body(body, visit),
         Stmt::Protect(body, cleanup) => {
             walk_body(body, visit)?;
             for (_, ty, value) in &mut cleanup.captures {
@@ -926,23 +968,26 @@ impl Expander {
             Node::Expr(_) | Node::Place(_) | Node::Store(..) => Ok(()),
         }
     }
-    /// `Poll.Ready` where `Poll` is generic. Its type arguments follow from the
-    /// type that is expected there, or from the fields.
+    /// `Poll.Ready` where `Poll` is generic. The type arguments that are not
+    /// written follow from the type that is expected there, or from the fields.
     fn variant(&mut self, unit: usize, owner: &mut Expr) -> Result<(), String> {
-        let path = match owner {
-            Expr::Name(name) => vec![name.clone()],
-            Expr::Member(module, name) => match module.as_ref() {
-                Expr::Name(module) => vec![module.clone(), name.clone()],
-                _ => return Ok(()),
+        let (path, written) = match owner {
+            Expr::Type(ty) => (ty.name.clone(), ty.args.clone()),
+            _ => match owner_path(owner) {
+                Some(path) => (path, Vec::new()),
+                None => return Ok(()),
             },
-            _ => return Ok(()),
         };
-        let Some(key) = self
-            .place(unit, &path)
-            .filter(|key| self.enums.contains_key(key))
-        else {
+        let Some(key) = self.place(unit, &path) else {
             return Ok(());
         };
+        let Some(item) = self.enums.get(&key) else {
+            return Ok(());
+        };
+        let given = arrange(&key.1, &item.type_parameters, &written)?;
+        if given.iter().all(Option::is_some) {
+            return Ok(());
+        }
         let site = self.site.clone();
         self.site.2 += 1;
         if let Some(Answer::Types(arguments)) = self.answers.get(&site) {
@@ -955,9 +1000,13 @@ impl Expander {
             *owner = Expr::Type(ty);
             return Ok(());
         }
-        self.templates.sites.push((site, Target::Enum(key)));
-        let written = std::mem::replace(owner, Expr::Int(0));
-        *owner = inference::open_callee(written, self.templates.sites.len() - 1);
+        let mut written = written;
+        self.settle(unit, &mut written)?;
+        self.templates
+            .sites
+            .push((site, Target::Enum(key, written)));
+        let name = path_expr(&path);
+        *owner = inference::open_callee(name, self.templates.sites.len() - 1);
         Ok(())
     }
     /// The unit and name of `name` or `import.name`, as written in `unit`.

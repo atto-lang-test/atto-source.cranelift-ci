@@ -45,6 +45,12 @@ void oreslang_int_array_drop(int64_t region, int64_t token) {
 }
 int64_t ores_record_region_begin(void) { return 0; }
 int64_t ores_record_region_end(void) { return 0; }
+int64_t ores_record_region_mark(void) { return record_count; }
+int32_t ores_record_region_release(int64_t mark) {
+    /* A released handle stays refused. */
+    for (int64_t i = mark + 1; i <= record_count; ++i) records[i][7] = INT64_MIN;
+    return 1;
+}
 int64_t ores_record_new(int64_t schema, int64_t fields, const int64_t* values) {
     if (record_count == 65535 || fields > 7) return 0;
     ++record_count; records[record_count][7] = schema;
@@ -71,6 +77,10 @@ int64_t ores_record_set(int64_t handle, int64_t schema, int64_t field, int64_t v
 /* The text of an error is never read here. */
 int64_t ores_string_region_begin(int64_t bytes) { (void)bytes; return 0; }
 int64_t ores_string_region_end(void) { return 0; }
+int64_t ores_string_region_mark(void) { return 0; }
+int32_t ores_string_region_release(int64_t mark, int64_t* kept, int64_t count) {
+    (void)mark; (void)kept; (void)count; return 0;
+}
 int32_t ores_string_region_is_healthy(void) { return 1; }
 int64_t ores_string_literal(const char* at, int64_t size) { (void)at; (void)size; return 1; }
 #define UNUSED(name) int64_t name(void) { abort(); }
@@ -219,7 +229,7 @@ fn dropped_arrays_give_their_slots_back() {
 fn functions_that_drop_their_arrays_free_them() {
     for (what, source) in programs() {
         let program = crate::nominal_frontend::parse(source, &[]).unwrap();
-        let lifetimes = array_lifetime::ArrayLifetimes::new(&program);
+        let lifetimes = array_lifetime::ArrayLifetimes::new(&program, array_lifetime::Kind::Arrays);
         assert!(
             (0..program.functions.len()).any(|index| lifetimes.call_frees(&program, index)),
             "{what}: nothing is freed"
