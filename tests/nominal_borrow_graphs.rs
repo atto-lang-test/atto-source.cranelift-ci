@@ -10,7 +10,7 @@ define class Box as
   pub grow(): int { set self.value <- self.value + 1; return self.value; }
   pub add(int n): int { set self.value <- self.value + n; return self.value; }
 end
-define enum Shape { Empty, Count { int n } }
+define enum Shape { Empty, Count { n: int } }
 fnc show(Box b): int { return b.value; }
 fnc eat(rebind Box b): int { return b.value; }
 "#;

@@ -6335,6 +6335,7 @@ impl<'d> Checker<'d> {
             // a new mutable right for a bare owning value.
             if matches!(arg, Expr::Name(name) if Self::local(scope, name)?.access == Access::Write)
             {
+                self.audit_write(scope, arg);
                 value = self.acquire_write(scope, value, &previous_reads)?;
             } else {
                 return Err(error(format!(
@@ -6382,7 +6383,11 @@ impl<'d> Checker<'d> {
             && formal.ty.owner()
         {
             if let Some(root) = value.root {
-                audit.call_borrow(root, exclusive);
+                let local = match &value.value {
+                    Value::Local(local) => Some(*local),
+                    _ => None,
+                };
+                audit.call_borrow(local, root, exclusive);
             } else if fresh_temporary {
                 audit.call_temporary_borrow(exclusive);
             } else {
@@ -6992,6 +6997,15 @@ impl<'d> Checker<'d> {
             return Ok(self.cli_value(binding.ty, CliOp::ByteOptionTake(schema), vec![value]));
         }
         Ok(TypedValue::owned(binding.ty, value))
+    }
+    /// Record that `place` is about to be written or lent for writing.
+    fn audit_write(&mut self, scope: &Scope, place: &Expr) {
+        if let Some(audit) = &mut self.audit
+            && let Expr::Name(name) = place
+            && let Some(binding) = scope.get(name)
+        {
+            audit.write(binding);
+        }
     }
     fn acquire_write(
         &mut self,
@@ -7698,7 +7712,7 @@ impl<'d> Checker<'d> {
             if let Expr::Prefix(op, _) = expr
                 && !matches!(
                     op.as_str(),
-                    "borrow!" | "take!" | "await" | "copy!" | "!" | "not" | "-"
+                    "borrow!" | "borrow! mut" | "take!" | "await" | "copy!" | "!" | "not" | "-"
                 )
             {
                 audit.unsupported("prefix outside bounded ownership observation");
@@ -8362,6 +8376,7 @@ impl<'d> Checker<'d> {
                 "borrow! mut" | "mut" => {
                     let before = self.temporary_loans.clone();
                     let inner = self.expression(scope, operand)?;
+                    self.audit_write(scope, operand);
                     self.acquire_write(scope, inner, &before)?
                 }
                 "copy!" => {
@@ -9350,12 +9365,8 @@ impl<'d> Checker<'d> {
                         ));
                     }
                     if signature.params[0].loan == Loan::BorrowMut {
-                        if let Some(audit) = &mut self.audit
-                            && let Expr::Member(source, _) = callee
-                            && let Expr::Name(name) = source.as_ref()
-                            && let Some(binding) = scope.get(name)
-                        {
-                            audit.write(binding);
+                        if let Expr::Member(source, _) = callee {
+                            self.audit_write(scope, source);
                         }
                         receiver = self.acquire_write(scope, receiver, &previous_reads)?;
                     } else if receiver.root == Some(RECEIVER)
@@ -9575,7 +9586,7 @@ impl<'d> Checker<'d> {
         }
         Ok(())
     }
-    fn check_loop_backedge(&self, before: &Scope, after: &Scope) -> Result<(), String> {
+    fn check_loop_backedge(&mut self, before: &Scope, after: &Scope) -> Result<(), String> {
         for (name, original) in before {
             let Some(next) = after.get(name).filter(|next| next.index == original.index) else {
                 continue;
@@ -9596,6 +9607,9 @@ impl<'d> Checker<'d> {
                         || next.moved_fields != original.moved_fields
                         || next.task_result_consumed != original.task_result_consumed)
             {
+                if let Some(audit) = &mut self.audit {
+                    audit.needed_later(next);
+                }
                 return Err(error("loop-carried owner move has no ownership join"));
             }
         }
@@ -10176,7 +10190,6 @@ impl<'d> Checker<'d> {
                         ));
                     };
                     if let Some(audit) = &mut self.audit
-                        && access == Access::Own
                         && !shared
                         && let Value::Local(source) = &value.value
                     {
