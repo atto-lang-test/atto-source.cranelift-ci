@@ -398,6 +398,9 @@ impl RootLower<'_, '_, '_> {
         if let Guest::SuspCall(function, args) = expression {
             return self.inline_suspend(*function, args);
         }
+        if let Guest::HeldAwait(future, local, calls) = expression {
+            return self.start_held(future, *local, calls);
+        }
         if let Guest::StreamSink(source, stages, lease, max_bytes, newline, result, option) =
             expression
         {
@@ -868,6 +871,49 @@ impl RootLower<'_, '_, '_> {
             && self.lower.prepared_outputs[function].is_none()
             && self.inline_offsets.contains_key(&function)
             && !self.program.functions[function].suspends
+    }
+    /// Runs a kept call. The record's schema names the function it was made for.
+    fn start_held(
+        &mut self,
+        future: &Guest,
+        local: usize,
+        calls: &[(i64, usize, Vec<Guest>)],
+    ) -> Result<Value, String> {
+        let record = self.root_value(future)?;
+        self.lower.store_local(local, record)?;
+        if let [(_, function, args)] = calls {
+            return self.inline_suspend(*function, args);
+        }
+        let schema = self.lower.imports.schema.ok_or("E_NOMINAL_DISPATCH_ABI")?;
+        let found = call(self.lower.builder, schema, &[record]);
+        let join = self.lower.builder.create_block();
+        self.lower.builder.append_block_param(join, I64);
+        for (schema, function, args) in calls {
+            let selected = self
+                .lower
+                .builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, found, *schema);
+            let target = self.lower.builder.create_block();
+            let next = self.lower.builder.create_block();
+            self.lower
+                .builder
+                .ins()
+                .brif(selected, target, &[], next, &[]);
+            self.lower.builder.switch_to_block(target);
+            self.lower.builder.seal_block(target);
+            let value = self.inline_suspend(*function, args)?;
+            self.lower
+                .builder
+                .ins()
+                .jump(join, &[BlockArg::Value(value)]);
+            self.lower.builder.switch_to_block(next);
+            self.lower.builder.seal_block(next);
+        }
+        self.lower.builder.ins().jump(self.lower.fail, &[]);
+        self.lower.builder.switch_to_block(join);
+        self.lower.builder.seal_block(join);
+        Ok(self.lower.builder.block_params(join)[0])
     }
     fn inline_suspend(&mut self, index: usize, args: &[Guest]) -> Result<Value, String> {
         if self.inline_active.contains(&index) {
@@ -1924,6 +1970,7 @@ fn emit_root(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let text = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -1991,7 +2038,7 @@ fn emit_root(
         array_context,
         array_frame: None,
         actor_heap: None,
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -2127,6 +2174,7 @@ fn emit_serve_lane(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let text = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -2189,7 +2237,7 @@ fn emit_serve_lane(
         array_context,
         array_frame: None,
         actor_heap: None,
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -2411,6 +2459,7 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
             }
         }
         Guest::ChannelNew(_, value) | Guest::TrapAwait(_, value) => local_reads(value, reads),
+        Guest::HeldAwait(future, _, _) => local_reads(future, reads),
         Guest::CliMixedSelect(streams, arms, _, _) => {
             for (_, stream) in streams {
                 local_reads(stream, reads);
@@ -3386,6 +3435,7 @@ fn emit_actor<'a>(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let actor_text_refs = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -3486,7 +3536,7 @@ fn emit_actor<'a>(
         array_context,
         array_frame: None,
         actor_heap: Some([heap, domain, epoch]),
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -3591,6 +3641,7 @@ fn emit_actor<'a>(
         let serve_callbacks = serve_refs(module, &mut ctx, graph);
         let task_callbacks = task_refs(module, &mut ctx, graph);
         let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+        let counters = graph.counters(module, &mut ctx);
         let text = refs_for_text(module, &mut ctx, texts);
         let mut fbctx = FunctionBuilderContext::new();
         let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -3623,7 +3674,7 @@ fn emit_actor<'a>(
             array_context: None,
             array_frame: None,
             actor_heap: Some(heap),
-            counters: Counters::Refused,
+            counters,
             depth,
             breaks: Vec::new(),
             continues: Vec::new(),
@@ -3854,6 +3905,7 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
             }
         }
         Guest::ChannelNew(_, value) | Guest::TrapAwait(_, value) => http_expression_ops(value, ops),
+        Guest::HeldAwait(future, _, _) => http_expression_ops(future, ops),
         Guest::CliMixedSelect(streams, arms, _, _) => {
             for (_, stream) in streams {
                 http_expression_ops(stream, ops);
@@ -4011,6 +4063,7 @@ fn emit_task(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let texts = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -4066,7 +4119,7 @@ fn emit_task(
         array_context,
         array_frame: None,
         actor_heap: None,
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -4265,6 +4318,7 @@ pub(super) fn emit_pipe_receive(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let texts = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -4311,7 +4365,7 @@ pub(super) fn emit_pipe_receive(
         array_context: Some(arrays),
         array_frame: None,
         actor_heap: None,
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: vec![],
         continues: vec![],
