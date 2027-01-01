@@ -7799,6 +7799,8 @@ impl<'d> Checker<'d> {
                     | Expr::Task(..)
                     | Expr::Spawn(..)
                     | Expr::StateGuard(..)
+                    | Expr::IsError(..)
+                    | Expr::Caught(..)
             ) {
                 audit.unsupported("expression outside bounded ownership observation");
             }
@@ -9616,6 +9618,9 @@ impl<'d> Checker<'d> {
         for handler in &mut self.exceptional_ownership {
             Self::merge_moves(handler, scope);
         }
+        if let Some(audit) = &mut self.audit {
+            audit.may_throw(scope);
+        }
     }
     fn enter_loop_edges(&mut self) {
         self.loop_edges.push(LoopOwnershipEdges {
@@ -11409,7 +11414,9 @@ fn checked_units(
         if let Some(audit) = &mut checker.audit
             && (signature.routine
                 || signature.name.contains('<')
-                || signature.result.owner() && signature.named_lifetime.is_none()
+                || signature.result.owner()
+                    && signature.named_lifetime.is_none()
+                    && !matches!(signature.result, Ty::Class(_))
                 || declarations
                     .classes
                     .iter()
