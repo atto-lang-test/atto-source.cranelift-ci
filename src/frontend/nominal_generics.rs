@@ -13,21 +13,22 @@ const MAX_COPIES: usize = 256;
 const MAX_COPY_NAME: usize = 1024;
 pub(super) const UNIT: &str = "$unit";
 
-/// `T`, or `T: Eq` for a type whose values `eq` can compare.
+/// `T`, or `T: Eq` for a type whose values `eq` can compare. `T = int` is used
+/// where nothing else says what `T` is.
 #[derive(Clone)]
 pub(super) struct TypeParameter {
     pub(super) name: String,
     pub(super) equality: bool,
+    pub(super) default: Option<TypeSyntax>,
 }
 impl TypeParameter {
     /// Whether the receiver of a method names the parameters of its class. It
     /// may leave out a limit, but not add one.
     pub(super) fn repeats(receiver: &[Self], class: &[Self]) -> bool {
         receiver.len() == class.len()
-            && receiver
-                .iter()
-                .zip(class)
-                .all(|(own, of)| own.name == of.name && (of.equality || !own.equality))
+            && receiver.iter().zip(class).all(|(own, of)| {
+                own.name == of.name && own.default.is_none() && (of.equality || !own.equality)
+            })
     }
 }
 
@@ -78,20 +79,37 @@ impl Parser {
                     self.peek()
                 )));
             }
-            names.push(TypeParameter { name, equality });
+            let default = if self.eat("=") {
+                Some(self.ty(0)?)
+            } else {
+                None
+            };
+            names.push(TypeParameter {
+                name,
+                equality,
+                default,
+            });
             if names.len() > 4 {
                 return Err(error("type parameter limit"));
-            }
-            if self.peek() == "=" {
-                return Err(error(
-                    "E_GENERIC: defaults of type parameters are not supported yet",
-                ));
             }
             if !self.eat(",") {
                 break;
             }
         }
         self.need(">")?;
+        for (at, parameter) in names.iter().enumerate() {
+            let later = |name: &str| names[at..].iter().any(|known| known.name == name);
+            if parameter
+                .default
+                .as_ref()
+                .is_some_and(|ty| mentions(ty, &later))
+            {
+                return Err(error(format!(
+                    "E_GENERIC: the default of {} may use only the type parameters before it",
+                    parameter.name
+                )));
+            }
+        }
         self.cover_refuse("generic declarations");
         Ok(names)
     }
@@ -104,6 +122,15 @@ impl Parser {
             "E_GENERIC: ActorTargets is not supported in a generic declaration yet",
         ))
     }
+    /// One type argument: a type, or `T = type` for the parameter `T`.
+    pub(super) fn type_argument(&mut self, depth: usize) -> Result<TypeSyntax, String> {
+        if self.tokens.get(self.at + 1).is_none_or(|next| next != "=") {
+            return self.ty(depth);
+        }
+        let label = self.name()?;
+        self.need("=")?;
+        Ok(labeled(&label, self.ty(depth)?))
+    }
     /// The type arguments of `name<int>(...)`. Without a closing `>` directly
     /// before `(`, the `<` is a comparison and nothing is read.
     pub(super) fn call_type_arguments(&mut self, callee: &Expr) -> Option<Vec<TypeSyntax>> {
@@ -113,7 +140,7 @@ impl Parser {
         let (at, targets) = (self.at, self.targets.len());
         self.at += 1;
         let mut arguments = Vec::new();
-        while let Ok(ty) = self.ty(0) {
+        while let Ok(ty) = self.type_argument(0) {
             arguments.push(ty);
             if arguments.len() < 4 && self.eat(",") {
                 continue;
@@ -144,7 +171,7 @@ impl Parser {
         let (at, targets) = (self.at, self.targets.len());
         self.at += 1;
         let mut args = Vec::new();
-        while let Ok(ty) = self.ty(0) {
+        while let Ok(ty) = self.type_argument(0) {
             args.push(ty);
             if args.len() < 4 && self.eat(",") {
                 continue;
@@ -162,6 +189,62 @@ impl Parser {
         self.targets.truncate(targets);
         None
     }
+}
+
+const LABEL: &str = "$named";
+/// The type argument `label = ty`.
+pub(super) fn labeled(label: &str, ty: TypeSyntax) -> TypeSyntax {
+    TypeSyntax {
+        name: vec![LABEL.into(), label.to_owned()],
+        args: vec![ty],
+        lifetime: None,
+    }
+}
+fn mentions(ty: &TypeSyntax, names: &dyn Fn(&str) -> bool) -> bool {
+    matches!(ty.name.as_slice(), [name] if names(name))
+        || ty.args.iter().any(|ty| mentions(ty, names))
+}
+/// Type arguments in the order of the parameters, as far as they are given:
+/// first by position, then by name (atto-spec 02-types-and-patterns).
+pub(super) fn arrange(
+    name: &str,
+    parameters: &[TypeParameter],
+    arguments: &[TypeSyntax],
+) -> Result<Vec<Option<TypeSyntax>>, String> {
+    if arguments.len() > parameters.len() {
+        return Err(error(format!(
+            "E_GENERIC: {name} takes {} type arguments, found {}",
+            parameters.len(),
+            arguments.len()
+        )));
+    }
+    let mut found = vec![None; parameters.len()];
+    let mut by_name = false;
+    for (position, argument) in arguments.iter().enumerate() {
+        let (at, ty) = match (argument.name.as_slice(), argument.args.as_slice()) {
+            ([marker, label], [ty]) if marker == LABEL => {
+                by_name = true;
+                let mut names = parameters.iter().map(|parameter| &parameter.name);
+                let at = names.position(|name| name == label).ok_or_else(|| {
+                    error(format!("E_GENERIC: {name} has no type parameter {label}"))
+                })?;
+                (at, ty)
+            }
+            _ if by_name => {
+                return Err(error(
+                    "E_GENERIC: a type argument without a name follows a named one",
+                ));
+            }
+            _ => (position, argument),
+        };
+        if found[at].replace(ty.clone()).is_some() {
+            return Err(error(format!(
+                "E_GENERIC: {} of {name} is given twice",
+                parameters[at].name
+            )));
+        }
+    }
+    Ok(found)
 }
 
 /// A type or call reached by `walk`. The outermost type is given; an expression
@@ -182,7 +265,12 @@ pub(super) fn walk_parameters(
         .iter_mut()
         .try_for_each(|parameter| visit(Node::Type(&mut parameter.ty)))
 }
+fn walk_defaults(parameters: &mut [TypeParameter], visit: &mut Visit<'_>) -> Result<(), String> {
+    let mut defaults = parameters.iter_mut().flat_map(|known| &mut known.default);
+    defaults.try_for_each(|ty| visit(Node::Type(ty)))
+}
 fn walk_function(function: &mut RawFunction, visit: &mut Visit<'_>) -> Result<(), String> {
+    walk_defaults(&mut function.type_parameters, visit)?;
     walk_parameters(&mut function.params, visit)?;
     visit(Node::Type(&mut function.result))?;
     walk_body(&mut function.body, visit)
@@ -197,6 +285,7 @@ pub(super) fn walk_fields(fields: &mut [RawField], visit: &mut Visit<'_>) -> Res
     Ok(())
 }
 fn walk_class(class: &mut RawClass, visit: &mut Visit<'_>) -> Result<(), String> {
+    walk_defaults(&mut class.type_parameters, visit)?;
     walk_fields(&mut class.fields, visit)?;
     for method in &mut class.methods {
         walk_function(method, visit)?;
@@ -211,6 +300,7 @@ fn walk_class(class: &mut RawClass, visit: &mut Visit<'_>) -> Result<(), String>
         .try_for_each(|ty| visit(Node::Type(ty)))
 }
 fn walk_interface(interface: &mut RawInterface, visit: &mut Visit<'_>) -> Result<(), String> {
+    walk_defaults(&mut interface.type_parameters, visit)?;
     for method in &mut interface.methods {
         walk_parameters(&mut method.params, visit)?;
         visit(Node::Type(&mut method.result))?;
@@ -257,8 +347,9 @@ pub(super) fn walk_unit(unit: &mut RawUnit, visit: &mut Visit<'_>) -> Result<(),
     for function in &mut unit.functions {
         walk_function(function, visit)?;
     }
-    for ty in unit.enums.iter_mut().flat_map(enums::RawEnum::types_mut) {
-        visit(Node::Type(ty))?;
+    for item in &mut unit.enums {
+        walk_defaults(&mut item.type_parameters, visit)?;
+        item.types_mut().try_for_each(|ty| visit(Node::Type(ty)))?;
     }
     unit.targets
         .iter_mut()
@@ -491,7 +582,7 @@ struct Expander {
     /// Copies whose own types and calls are still to be expanded.
     queue: VecDeque<(usize, Copy)>,
     /// Copies of methods, made once their class is there.
-    method_queue: VecDeque<(MethodKey, Vec<TypeSyntax>)>,
+    method_queue: VecDeque<(MethodKey, String, Vec<TypeSyntax>)>,
 }
 
 /// Replaces every generic use in `units` by a concrete copy. A call without
@@ -511,17 +602,17 @@ pub(super) fn expand(units: &mut [RawUnit], answers: &Answers) -> Result<Templat
     let mut waited = 0;
     loop {
         let Some((index, copy)) = expander.queue.pop_front() else {
-            let Some((key, arguments)) = expander.method_queue.pop_front() else {
+            let Some((key, name, arguments)) = expander.method_queue.pop_front() else {
                 break;
             };
             // A method of a class that only another method's copy will name.
             if !expander.methods.contains_key(&key) && waited < expander.method_queue.len() {
                 waited += 1;
-                expander.method_queue.push_back((key, arguments));
+                expander.method_queue.push_back((key, name, arguments));
                 continue;
             }
             waited = 0;
-            let method = expander.method_copy(&key, &arguments)?;
+            let method = expander.method_copy(&key, name, &arguments)?;
             let (unit, class, ..) = &key;
             units[*unit]
                 .classes
@@ -721,10 +812,11 @@ impl Expander {
             self.methods.insert(key, method);
         }
     }
-    /// One concrete copy of a generic method, with its own uses expanded.
+    /// The concrete copy `copy` of a generic method, with its own uses expanded.
     fn method_copy(
         &mut self,
         key: &MethodKey,
+        copy: String,
         arguments: &[TypeSyntax],
     ) -> Result<RawFunction, String> {
         let (unit, class, name, arity) = key;
@@ -733,7 +825,8 @@ impl Expander {
             .get(key)
             .cloned()
             .ok_or_else(|| error(format!("E_GENERIC: no generic method {name}")))?;
-        let (copy, arguments) = self.bind(*unit, name, &method.type_parameters, arguments)?;
+        let places = (*unit, *unit);
+        let (_, arguments) = self.bind(places, name, &method.type_parameters, arguments)?;
         self.site = (*unit, format!("{class}.{copy}/{arity}"), 0);
         method.name = copy;
         method.type_parameters.clear();
@@ -746,6 +839,18 @@ impl Expander {
         })?;
         walk_function(&mut method, &mut |node| self.node(*unit, node))?;
         Ok(method)
+    }
+    /// Type arguments in a form that means the same in every unit.
+    fn settle(&mut self, unit: usize, arguments: &mut [TypeSyntax]) -> Result<(), String> {
+        for argument in arguments {
+            self.ty(unit, argument)?;
+            let ty = match (argument.name.first(), argument.args.as_mut_slice()) {
+                (Some(marker), [ty]) if marker == LABEL => ty,
+                _ => argument,
+            };
+            *ty = self.resolved(unit, ty)?;
+        }
+        Ok(())
     }
     /// `value.name(...)`, where some class has a generic method of that name.
     /// Only the checker knows the class of `value`, also when the type arguments
@@ -770,28 +875,20 @@ impl Expander {
         self.site.2 += 1;
         match self.answers.get(&site).cloned() {
             Some(Answer::Method((owner, class), mut arguments)) => {
-                for ty in &mut arguments {
-                    self.ty(unit, ty)?;
-                    *ty = self.resolved(unit, ty)?;
-                }
+                self.settle(unit, &mut arguments)?;
                 let copy = copy_name(name, &arguments);
                 if self.is_new((owner, format!("{class}.{copy}"), Some(arity)))? {
                     let key = (owner, class, name.clone(), arity);
-                    self.method_queue.push_back((key, arguments));
+                    self.method_queue.push_back((key, copy.clone(), arguments));
                 }
                 *name = copy;
             }
             Some(_) => {}
             None => {
-                let written = written
-                    .map(|arguments| {
-                        let arguments = arguments.into_iter().map(|mut ty| {
-                            self.ty(unit, &mut ty)?;
-                            self.resolved(unit, &ty)
-                        });
-                        arguments.collect::<Result<Vec<_>, String>>()
-                    })
-                    .transpose()?;
+                let mut written = written;
+                if let Some(written) = &mut written {
+                    self.settle(unit, written)?;
+                }
                 self.templates.sites.push((site, Target::Method(written)));
                 let call = std::mem::replace(callee, Expr::Int(0));
                 *callee = inference::open_callee(call, self.templates.sites.len() - 1);
@@ -863,13 +960,23 @@ impl Expander {
         let Some(key) = self.place(unit, &ty.name) else {
             return Ok(());
         };
+        let generic = self.classes.contains_key(&key)
+            || self.interfaces.contains_key(&key)
+            || self.enums.contains_key(&key);
+        let is_labeled = |ty: &TypeSyntax| ty.name.first().is_some_and(|name| name == LABEL);
+        if !generic && ty.args.iter().any(is_labeled) {
+            return Err(error(format!(
+                "E_GENERIC: {} has no type parameters with names",
+                ty.name.join(".")
+            )));
+        }
         if let Some(interface) = self.interfaces.get(&key) {
             if !self.reaches(key.0, &key.1, unit) && !interface.public {
                 return Err(error(format!("private interface {}", interface.name)));
             }
             let mut interface = interface.clone();
             let (name, arguments) =
-                self.bind(unit, &key.1, &interface.type_parameters, &ty.args)?;
+                self.bind((unit, key.0), &key.1, &interface.type_parameters, &ty.args)?;
             if self.is_new((key.0, name.clone(), None))? {
                 self.remember(&key, &name, &interface.type_parameters, &arguments);
                 interface.name.clone_from(&name);
@@ -890,7 +997,8 @@ impl Expander {
                 return Err(error(format!("private enum {}", item.name)));
             }
             let mut item = item.clone();
-            let (name, arguments) = self.bind(unit, &key.1, &item.type_parameters, &ty.args)?;
+            let (name, arguments) =
+                self.bind((unit, key.0), &key.1, &item.type_parameters, &ty.args)?;
             if self.is_new((key.0, name.clone(), None))? {
                 self.remember(&key, &name, &item.type_parameters, &arguments);
                 item.name.clone_from(&name);
@@ -908,7 +1016,8 @@ impl Expander {
             return Err(error(format!("private class {}", class.name)));
         }
         let mut class = class.clone();
-        let (name, arguments) = self.bind(unit, &key.1, &class.type_parameters, &ty.args)?;
+        let (name, arguments) =
+            self.bind((unit, key.0), &key.1, &class.type_parameters, &ty.args)?;
         if self.is_new((key.0, name.clone(), None))? {
             self.remember(&key, &name, &class.type_parameters, &arguments);
             class.name.clone_from(&name);
@@ -955,13 +1064,23 @@ impl Expander {
         if !self.reaches(owner, name, unit) && !function.public {
             return Err(error("private imported function"));
         }
-        let found = if written.is_none() {
+        // What is left out follows from the arguments of the call.
+        let complete = function.type_parameters.len();
+        let found = if written
+            .as_ref()
+            .is_none_or(|written| written.len() < complete)
+        {
             let site = self.site.clone();
             self.site.2 += 1;
+            let key = (owner, name.clone(), arity);
             let Some(Answer::Types(found)) = self.answers.get(&site) else {
+                let mut written = written;
+                if let Some(written) = &mut written {
+                    self.settle(unit, written)?;
+                }
                 self.templates
                     .sites
-                    .push((site, Target::Function((owner, name.clone(), arity))));
+                    .push((site, Target::Function(key, written)));
                 let call = std::mem::replace(callee, Expr::Int(0));
                 *callee = inference::open_callee(call, self.templates.sites.len() - 1);
                 return Ok(());
@@ -975,8 +1094,12 @@ impl Expander {
         for ty in &mut arguments {
             self.ty(unit, ty)?;
         }
-        let (copy, arguments) =
-            self.bind(unit, &function.name, &function.type_parameters, &arguments)?;
+        let (copy, arguments) = self.bind(
+            (unit, owner),
+            &function.name,
+            &function.type_parameters,
+            &arguments,
+        )?;
         if self.is_new((owner, copy.clone(), Some(arity)))? {
             function.name.clone_from(&copy);
             function.type_parameters.clear();
@@ -1020,25 +1143,37 @@ impl Expander {
         }
         Ok(self.made.insert(key))
     }
-    /// Resolves type arguments written in `unit`; returns the name of the copy.
+    /// Resolves type arguments written in `unit` for a declaration in `owner`,
+    /// whose defaults are read there. Returns the name of the copy.
     fn bind(
         &mut self,
-        unit: usize,
+        (unit, owner): (usize, usize),
         name: &str,
         parameters: &[TypeParameter],
         arguments: &[TypeSyntax],
     ) -> Result<(String, HashMap<String, TypeSyntax>), String> {
-        if parameters.len() != arguments.len() {
-            return Err(error(format!(
-                "E_GENERIC: {name} takes {} type arguments, found {}",
-                parameters.len(),
-                arguments.len()
-            )));
+        let given = arrange(name, parameters, arguments)?;
+        let mut known = HashMap::new();
+        let mut arguments = Vec::new();
+        for (parameter, given) in parameters.iter().zip(given) {
+            let ty = match (given, &parameter.default) {
+                (Some(ty), _) => self.resolved(unit, &ty)?,
+                (None, Some(default)) => {
+                    let mut ty = default.clone();
+                    substitute(&mut ty, &known);
+                    self.ty(owner, &mut ty)?;
+                    self.resolved(owner, &ty)?
+                }
+                (None, None) => {
+                    return Err(error(format!(
+                        "E_GENERIC: {name} needs a type argument for {}",
+                        parameter.name
+                    )));
+                }
+            };
+            known.insert(parameter.name.clone(), ty.clone());
+            arguments.push(ty);
         }
-        let arguments = arguments
-            .iter()
-            .map(|ty| self.resolved(unit, ty))
-            .collect::<Result<Vec<_>, _>>()?;
         for (parameter, argument) in parameters.iter().zip(&arguments) {
             if parameter.equality {
                 self.templates
@@ -1047,8 +1182,7 @@ impl Expander {
             }
         }
         let name = copy_name(name, &arguments);
-        let names = parameters.iter().map(|parameter| parameter.name.clone());
-        Ok((name, names.zip(arguments).collect()))
+        Ok((name, known))
     }
     /// `ty` in a form that means the same in every unit.
     fn resolved(&self, unit: usize, ty: &TypeSyntax) -> Result<TypeSyntax, String> {
@@ -1107,6 +1241,7 @@ fn shown(ty: &TypeSyntax) -> String {
     let args: Vec<_> = ty.args.iter().map(shown).collect();
     match ty.name.as_slice() {
         [marker, unit, name] if marker == UNIT => format!("{name}@{unit}"),
+        [marker, label] if marker == LABEL => format!("{label} = {}", args.join(", ")),
         [name] if name == "$product" => format!("({})", args.join(", ")),
         [name] if name == "$union" => args.join(" | "),
         [name] if name == "$fnc" => format!("fnc({}) => {}", args[1..].join(", "), args[0]),

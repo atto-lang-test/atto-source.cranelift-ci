@@ -7,12 +7,13 @@
 //! pass that is kept has only calls with type arguments, so a call means the
 //! same whether they were written or not.
 use super::*;
-use generics::{TypeParameter, UNIT, placed};
+use generics::{TypeParameter, UNIT, arrange, labeled, placed};
 
 /// The declaration a call is in, and its place among the open calls there.
 pub(super) type Site = (usize, String, usize);
 pub(super) type Answers = HashMap<Site, Answer>;
-/// What the checker found out about one open site.
+/// What the checker found out about one open site. Type arguments carry the name
+/// of their parameter; one that is not there has a default.
 #[derive(Clone)]
 pub(super) enum Answer {
     Types(Vec<TypeSyntax>),
@@ -54,9 +55,9 @@ const SIMPLE: &[&str] = &[
 ];
 
 /// What an open site uses: a function with its parameter count, an enum, or a
-/// method with the type arguments that are written.
+/// method. A function or method may have type arguments that are written.
 pub(super) enum Target {
-    Function((usize, String, usize)),
+    Function((usize, String, usize), Option<Vec<TypeSyntax>>),
     Enum(Named),
     Method(Option<Vec<TypeSyntax>>),
 }
@@ -327,15 +328,15 @@ impl Checker<'_> {
         }
         let declarations = self.declarations;
         let (site, target) = &declarations.templates.sites[site];
-        let key = match target {
-            Target::Function(key) => key,
+        let (key, written) = match target {
+            Target::Function(key, written) => (key, written.as_deref()),
             Target::Method(written) => {
                 return self.open_method(scope, callee, site, written.as_deref(), args);
             }
             Target::Enum(_) => return Err(error("a generic enum is not a function")),
         };
         let function = &declarations.templates.functions[key];
-        let (answer, ty) = self.read_call(scope, key.0, function, None, args)?;
+        let (answer, ty) = self.read_call(scope, key.0, function, written, args)?;
         let answer = Answer::Types(answer);
         declarations.found.borrow_mut().insert(site.clone(), answer);
         ty
@@ -437,17 +438,12 @@ impl Checker<'_> {
             types: HashMap::new(),
         };
         if let Some(written) = written {
-            if written.len() != function.type_parameters.len() {
-                return Err(error(format!(
-                    "E_GENERIC: {} takes {} type arguments, found {}",
-                    function.name,
-                    function.type_parameters.len(),
-                    written.len()
-                )));
-            }
+            let written = arrange(&function.name, &function.type_parameters, written)?;
             for (parameter, ty) in function.type_parameters.iter().zip(written) {
-                let ty = declarations.resolve_type(0, ty)?;
-                known.types.insert(&parameter.name, ty);
+                if let Some(ty) = ty {
+                    let ty = declarations.resolve_type(0, &ty)?;
+                    known.types.insert(&parameter.name, ty);
+                }
             }
         }
         let mut problem = None;
@@ -489,9 +485,13 @@ impl Checker<'_> {
         }
         let mut answer = Vec::new();
         for parameter in &function.type_parameters {
+            let name = parameter.name.as_str();
+            if parameter.default.is_some() && !known.types.contains_key(name) {
+                continue;
+            }
             let ty = known
                 .types
-                .get(parameter.name.as_str())
+                .get(name)
                 .and_then(|ty| declarations.written(*ty))
                 .ok_or_else(|| {
                     let reason = problem
@@ -502,7 +502,7 @@ impl Checker<'_> {
                         function.name, parameter.name
                     ))
                 })?;
-            answer.push(ty);
+            answer.push(labeled(name, ty));
         }
         // Going on finds the other open calls of this body in the same pass.
         let value = declarations
@@ -629,9 +629,13 @@ impl Checker<'_> {
         }
         let mut answer = Vec::new();
         for parameter in &item.type_parameters {
+            let name = parameter.name.as_str();
+            if parameter.default.is_some() && !known.types.contains_key(name) {
+                continue;
+            }
             let ty = known
                 .types
-                .get(parameter.name.as_str())
+                .get(name)
                 .and_then(|ty| declarations.written(*ty))
                 .ok_or_else(|| {
                     let reason = problem
@@ -642,7 +646,7 @@ impl Checker<'_> {
                         key.1, parameter.name
                     ))
                 })?;
-            answer.push(ty);
+            answer.push(labeled(name, ty));
         }
         let answer = Answer::Types(answer);
         declarations.found.borrow_mut().insert(site.clone(), answer);

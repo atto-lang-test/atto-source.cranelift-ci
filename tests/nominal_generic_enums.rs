@@ -234,7 +234,7 @@ fn what_is_wrong_is_rejected() {
         ),
         (
             "let Poll p = Poll.Pending; return 0;",
-            "takes 1 type arguments, found 0",
+            "Poll needs a type argument for T",
         ),
         ("let Color<int> c = Color.Red; return 0;", "generic type"),
         ("val p = Poll.Gone; return 0;", "unknown enum variant Gone"),

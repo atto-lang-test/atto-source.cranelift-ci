@@ -782,7 +782,7 @@ impl Parser {
                 if args.len() == 4 {
                     return Err(error("type argument limit"));
                 }
-                args.push(self.ty(depth + 1)?);
+                args.push(self.type_argument(depth + 1)?);
                 if !self.eat(",") {
                     break;
                 }
