@@ -444,6 +444,8 @@ struct Expander {
     interfaces: HashMap<(usize, String), RawInterface>,
     /// By unit, name and parameter count, like every other function.
     functions: HashMap<(usize, String, usize), RawFunction>,
+    /// The functions that are not generic.
+    plain: HashSet<(usize, String, usize)>,
     made: HashSet<(usize, String, Option<usize>)>,
     templates: Templates,
     /// What the checker found for calls without type arguments.
@@ -487,8 +489,17 @@ pub(super) fn expand(units: &mut [RawUnit], answers: &Answers) -> Result<Templat
             }
         }
     }
+    let mut functions = std::mem::take(&mut expander.functions);
+    for ((unit, ..), function) in &mut functions {
+        walk_function(function, &mut |node| {
+            if let Node::Type(ty) = node {
+                expander.remember_heads(*unit, ty);
+            }
+            Ok(())
+        })?;
+    }
     let mut templates = expander.templates;
-    templates.functions = expander.functions;
+    templates.functions = functions;
     Ok(templates)
 }
 
@@ -568,6 +579,10 @@ impl Expander {
             parameters.extend(function.type_parameters.iter().cloned());
             self.functions.insert(key, function);
         }
+        for function in &plain {
+            self.plain
+                .insert((index, function.name.clone(), function.params.len()));
+        }
         unit.functions = plain;
         for TypeParameter { name, .. } in parameters {
             let key = key(&name);
@@ -593,17 +608,36 @@ impl Expander {
     /// The unit and name of `name` or `import.name`, as written in `unit`.
     fn place(&self, unit: usize, path: &[String]) -> Option<(usize, String)> {
         match path {
-            [name] => Some((unit, name.clone())),
+            [name] => {
+                let home = self.home(unit, name, |unit| {
+                    let key = (unit, name.clone());
+                    self.types.contains_key(&key)
+                        || self.actors.contains(&key)
+                        || self.classes.contains_key(&key)
+                        || self.interfaces.contains_key(&key)
+                });
+                Some((home, name.clone()))
+            }
             [module, name] => Some((*self.imports[unit].get(module)?, name.clone())),
-            _ => None,
+            path => placed_name(path).ok()?,
         }
+    }
+    /// The unit whose declaration `name` means in `unit`.
+    fn home(&self, unit: usize, name: &str, declares: impl Fn(usize) -> bool) -> usize {
+        if declares(unit) || self.imports[unit].contains_key(name) {
+            return unit;
+        }
+        (0..self.reach.len())
+            .find(|owner| declares(*owner) && self.reaches(*owner, name, unit))
+            .unwrap_or(unit)
     }
     fn reaches(&self, owner: usize, name: &str, unit: usize) -> bool {
         owner == unit || self.reach[owner].shares(name, &self.reach[unit])
     }
     /// Replaces the generic classes and interfaces named in `ty` by their copies.
     fn ty(&mut self, unit: usize, ty: &mut TypeSyntax) -> Result<(), String> {
-        if ty.name.first().is_some_and(|name| name == UNIT) {
+        let marked = ty.name.first().is_some_and(|name| name == UNIT);
+        if marked && ty.args.is_empty() {
             return Ok(());
         }
         for argument in &mut ty.args {
@@ -612,6 +646,8 @@ impl Expander {
         let Some(key) = self.place(unit, &ty.name) else {
             return Ok(());
         };
+        // Like in `resolve_type`, this name was checked where it was written.
+        let unit = if marked { key.0 } else { unit };
         if let Some(interface) = self.interfaces.get(&key) {
             if !self.reaches(key.0, &key.1, unit) && !interface.public {
                 return Err(error(format!("private interface {}", interface.name)));
@@ -679,8 +715,17 @@ impl Expander {
             _ => return Ok(()),
         };
         let name = path.last().expect("a name");
-        let function = self
-            .place(unit, &path)
+        let place = match path.as_slice() {
+            [name] => {
+                let home = self.home(unit, name, |unit| {
+                    let key = (unit, name.clone(), arity);
+                    self.functions.contains_key(&key) || self.plain.contains(&key)
+                });
+                Some((home, name.clone()))
+            }
+            path => self.place(unit, path),
+        };
+        let function = place
             .and_then(|(owner, name)| Some((owner, self.functions.get(&(owner, name, arity))?)));
         let Some((owner, function)) = function else {
             return match written {
@@ -734,6 +779,19 @@ impl Expander {
             *name = copy;
         }
         Ok(())
+    }
+    /// Records what each generic type in the signature of a generic function
+    /// names; inference reads the signature once the generics are gone.
+    fn remember_heads(&mut self, unit: usize, ty: &TypeSyntax) {
+        if !ty.args.is_empty()
+            && let Some(key) = self.place(unit, &ty.name)
+            && (self.classes.contains_key(&key) || self.interfaces.contains_key(&key))
+        {
+            self.templates.heads.insert((unit, ty.name.clone()), key);
+        }
+        for argument in &ty.args {
+            self.remember_heads(unit, argument);
+        }
     }
     fn remember(
         &mut self,
@@ -805,6 +863,7 @@ impl Expander {
             let name = match name.as_str() {
                 "string" => "String",
                 "boolean" => "bool",
+                "f64" => "double",
                 name => name,
             };
             if RESERVED.contains(&name) || name.starts_with('$') || primitive_type(name).is_some() {
@@ -824,7 +883,9 @@ impl Expander {
             return Err(error("E_GENERIC: an actor cannot be a type argument yet"));
         }
         match self.types.get(&key) {
-            Some(false) if key.0 != unit => Err(error(format!("private type {written}"))),
+            Some(false) if !self.reaches(key.0, &key.1, unit) => {
+                Err(error(format!("private type {written}")))
+            }
             Some(_) if ty.args.is_empty() => Ok(placed(key.0, key.1)),
             _ => Err(error(format!("unknown type {written}"))),
         }
@@ -832,6 +893,16 @@ impl Expander {
 }
 pub(super) const GENERIC_METHOD: &str = "E_GENERIC: generic methods are not supported yet";
 
+/// The unit and name in a type made by `placed`.
+pub(super) fn placed_name(path: &[String]) -> Result<Option<(usize, String)>, String> {
+    match path {
+        [marker, unit, name] if marker == UNIT => {
+            let unit = unit.parse().map_err(|_| error("type argument unit"))?;
+            Ok(Some((unit, name.clone())))
+        }
+        _ => Ok(None),
+    }
+}
 pub(super) fn placed(unit: usize, name: String) -> TypeSyntax {
     TypeSyntax {
         name: vec![UNIT.into(), unit.to_string(), name],

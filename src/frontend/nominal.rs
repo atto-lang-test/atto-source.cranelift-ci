@@ -59,6 +59,9 @@ mod inverted;
 mod mail;
 #[path = "nominal_migration.rs"]
 mod migration;
+#[path = "nominal_namespace.rs"]
+mod namespace;
+pub(crate) use namespace::shared_names;
 #[path = "nominal_stream.rs"]
 mod stream;
 #[path = "nominal_targets.rs"]
@@ -533,6 +536,8 @@ impl Reach {
     /// Whether `name`, which is not `pub`, can be used from another file
     /// (atto-spec 2026-12-31-same-namespace-access).
     fn shares(&self, name: &str, with: &Reach) -> bool {
+        // `Box<int>` is a copy of the declared `Box`.
+        let name = name.split('<').next().unwrap_or(name);
         !self.module
             && self.scope.is_some()
             && self.scope == with.scope
@@ -2582,7 +2587,7 @@ impl Parser {
     fn internal_name(&self) -> Result<String, String> {
         let mut words = self.tokens[self.at..].iter().map(String::as_str);
         let named = match words.next() {
-            Some("fnc" | "routine" | "class") => true,
+            Some("fnc" | "routine" | "class" | "type") => true,
             Some("susp") => words.next() == Some("fnc"),
             Some("define") => words
                 .find(|word| {
@@ -2592,7 +2597,10 @@ impl Parser {
                     )
                 })
                 .is_some_and(|word| {
-                    matches!(word, "class" | "struct" | "interface" | "enum" | "actor")
+                    matches!(
+                        word,
+                        "class" | "struct" | "interface" | "enum" | "actor" | "type"
+                    )
                 }),
             _ => false,
         };
@@ -2851,6 +2859,8 @@ struct ModuleGraph {
     units: Vec<RawUnit>,
     paths: HashMap<PathBuf, usize>,
     libraries: HashMap<String, usize>,
+    /// Files that no import names, loaded for their namespace.
+    siblings: HashSet<usize>,
 }
 impl ModuleGraph {
     /// Adds the program's file and the modules declared in it. A file module
@@ -2910,19 +2920,22 @@ impl ModuleGraph {
         self.paths.insert(path.clone(), index);
         Ok(index)
     }
-    /// A namespace import binds one file, so no other file of the program may
-    /// add to that file's namespace (atto-spec package-sources-and-authority-v1).
+    /// A namespace import binds one file, so no other imported file may add to
+    /// that namespace (atto-spec package-sources-and-authority-v1). Files of the
+    /// program's own namespace, and files loaded for theirs, share one scope.
     fn check_whole_namespaces(&self, root: usize) -> Result<(), String> {
         for (index, unit) in self.units.iter().enumerate() {
-            if index == root || unit.module.is_some() {
+            let own =
+                unit.reach.scope.is_some() && unit.reach.scope == self.units[root].reach.scope;
+            if index == root || unit.module.is_some() || own || self.siblings.contains(&index) {
                 continue;
             }
             if let Some(name) = &unit.namespace
-                && self
-                    .units
-                    .iter()
-                    .enumerate()
-                    .any(|(other, unit)| other != index && unit.namespace.as_ref() == Some(name))
+                && self.units.iter().enumerate().any(|(other, unit)| {
+                    other != index
+                        && !self.siblings.contains(&other)
+                        && unit.namespace.as_ref() == Some(name)
+                })
             {
                 return Err(error(format!(
                     "E_NAMESPACE_PARTIAL: more than one file adds to namespace {name}"
@@ -2950,11 +2963,13 @@ impl ModuleGraph {
             let enums = unit.enums.iter().map(|declared| declared.export().0);
             let actors = unit.actors.iter().map(|actor| actor.name.as_str());
             let errors = unit.errors.iter().map(errors::RawError::name);
+            let aliases = unit.aliases.iter().map(|(name, _)| name.as_str());
             let types = classes
                 .chain(interfaces)
                 .chain(enums)
                 .chain(actors)
-                .chain(errors);
+                .chain(errors)
+                .chain(aliases);
             let functions = unit.functions.iter().map(|function| {
                 let types: Vec<_> = function.params.iter().map(|formal| &formal.ty).collect();
                 (
@@ -3021,6 +3036,9 @@ impl ModuleGraph {
         let mut bindings = HashMap::new();
         for unit in imports {
             let index = self.imported(unit)?;
+            if unit.local_name.starts_with('$') {
+                self.siblings.insert(index);
+            }
             if bindings.insert(unit.local_name.clone(), index).is_some() {
                 return Err(error("duplicate module binding"));
             }
@@ -3767,6 +3785,9 @@ struct Declarations {
     unary_requests: HashMap<usize, Ty>,
     enums: Vec<enums::Enum>,
     enum_names: HashMap<(usize, String), usize>,
+    /// Names that a module sees in its namespace and does not pass on. The
+    /// number is the parameter count of a function.
+    lent: HashSet<(usize, String, Option<usize>)>,
     errors: Vec<errors::ErrorClass>,
     error_names: HashMap<(usize, String), usize>,
     targets: targets::TargetTypes,
@@ -3943,12 +3964,6 @@ impl Declarations {
         Ty::Future(index)
     }
     /// Whether `unit` can use `name` of `owner` although it is not `pub`.
-    fn reaches(&self, owner: usize, name: &str, unit: usize) -> bool {
-        owner == unit
-            || self.units[owner]
-                .reach
-                .shares(name, &self.units[unit].reach)
-    }
     fn resolve_type(&self, unit: usize, ty: &TypeSyntax) -> Result<Ty, String> {
         if ty.lifetime.is_some() || ty.name.as_slice() == ["Borrow"] {
             return Err(error(
@@ -4123,13 +4138,13 @@ impl Declarations {
                 .ok_or_else(|| error("unknown provider type"));
         }
         if let Some(class) = self.class_names.get(&(owner, name.clone())).copied() {
-            if !self.reaches(owner, name, unit) && !self.classes[class].public {
+            if !self.admits((owner, name, None), unit, self.classes[class].public) {
                 return Err(error(format!("private class {name}")));
             }
             return Ok(Ty::Class(class));
         }
         if let Some(interface) = self.interface_names.get(&(owner, name.clone())).copied() {
-            if !self.reaches(owner, name, unit) && !self.interfaces[interface].public {
+            if !self.admits((owner, name, None), unit, self.interfaces[interface].public) {
                 return Err(error(format!("private interface {name}")));
             }
             return Ok(Ty::Interface(interface));
@@ -4871,6 +4886,7 @@ impl Declarations {
             unary_requests: HashMap::new(),
             enums: Vec::new(),
             enum_names: HashMap::new(),
+            lent: HashSet::new(),
             errors: Vec::new(),
             error_names: HashMap::new(),
             targets: targets::TargetTypes::default(),
@@ -5113,6 +5129,7 @@ impl Declarations {
                 }
             }
         }
+        result.share_functions();
         // References may name later actors, so classify every actor first.
         let http_graph = result.units.iter().any(|unit| unit.uses_http);
         for (unit, raw) in result.units.iter().enumerate() {
@@ -8104,8 +8121,10 @@ impl<'d> Checker<'d> {
                 else {
                     return Ok(None);
                 };
-                if !self.declarations.classes[class].public
-                    && !self.declarations.reaches(*unit, name, current)
+                let public = self.declarations.classes[class].public;
+                if !self
+                    .declarations
+                    .admits((*unit, name, None), current, public)
                 {
                     return Err(error("private static class"));
                 }
@@ -8492,9 +8511,9 @@ impl<'d> Checker<'d> {
                         .function_names
                         .get(&(*imported, name.clone(), args.len()))
                         .ok_or_else(|| error("unknown imported member or arity"))?;
-                    if !self.declarations.functions[index].public
-                        && !self.declarations.reaches(*imported, name, unit)
-                    {
+                    let public = self.declarations.functions[index].public;
+                    let target = (*imported, name.as_str(), Some(args.len()));
+                    if !self.declarations.admits(target, unit, public) {
                         return Err(error("private imported function"));
                     }
                     index

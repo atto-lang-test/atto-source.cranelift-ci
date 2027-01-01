@@ -22,6 +22,8 @@ const MAX_MANIFEST_BYTES: u64 = 4096;
 const MAX_SPECIFIER_BYTES: usize = 256;
 const MAX_PACKAGES: usize = 128;
 const MAX_PACKAGE_DEPTH: usize = 32;
+/// Folders and files looked at to find the files of one namespace.
+const MAX_PACKAGE_ENTRIES: usize = 4096;
 
 struct NamedImport {
     kind: LinkedImportKind,
@@ -864,12 +866,10 @@ enum Header {
     Omitted,
 }
 
-/// A source file's namespace header and the modules it declares, without parsing
-/// the rest. The frontend still checks what is imported.
-fn declared_names(source: &str) -> Result<(Header, HashSet<String>), String> {
+/// The words of a source file outside comments and quoted text; `a.b` is one.
+fn words(source: &str) -> Result<Vec<&str>, String> {
     let bytes = source.as_bytes();
     let mut words: Vec<&str> = Vec::new();
-    let mut names = HashSet::new();
     let mut at = 0;
     while at < bytes.len() {
         if bytes[at..].starts_with(b"//") {
@@ -887,18 +887,28 @@ fn declared_names(source: &str) -> Result<(Header, HashSet<String>), String> {
             {
                 at += 1;
             }
-            let word = &source[start..at];
-            // Another file may use the same name for an `internal` module.
-            let declares = matches!(
-                words[..],
-                [.., "define", "module"] | [.., "define", "pub", "module"]
-            );
-            if declares && !matches!(words[..], [.., "internal", "define", "module"]) {
-                names.insert(word.to_owned());
-            }
-            words.push(word);
+            words.push(&source[start..at]);
         } else {
             at += 1;
+        }
+    }
+    Ok(words)
+}
+
+/// A source file's namespace header and the modules it declares, without parsing
+/// the rest. The frontend still checks what is imported.
+fn declared_names(source: &str) -> Result<(Header, HashSet<String>), String> {
+    let words = words(source)?;
+    let mut names = HashSet::new();
+    for (at, word) in words.iter().enumerate() {
+        // Another file may use the same name for an `internal` module.
+        let before = &words[..at];
+        let declares = matches!(
+            before,
+            [.., "define", "module"] | [.., "define", "pub", "module"]
+        );
+        if declares && !matches!(before, [.., "internal", "define", "module"]) {
+            names.insert((*word).to_owned());
         }
     }
     let header = match words[..] {
@@ -1038,21 +1048,54 @@ pub(crate) fn load_linked_units(
     entry_path: &Path,
     source: ImportHeader<'_>,
 ) -> Result<(String, Vec<LinkedUnit>), String> {
-    load_source_graph(entry_path, source, MAX_MODULE_BYTES)
+    let (body, units, _) = load_source_graph(entry_path, source, MAX_MODULE_BYTES, false)?;
+    Ok((body, units))
 }
 
 pub(crate) fn load_nominal_linked_units(
     entry_path: &Path,
     source: ImportHeader<'_>,
 ) -> Result<(String, Vec<LinkedUnit>), String> {
-    load_source_graph(entry_path, source, MAX_NOMINAL_MODULE_BYTES)
+    let (body, units, _) = load_source_graph(entry_path, source, MAX_NOMINAL_MODULE_BYTES, false)?;
+    Ok((body, units))
+}
+
+/// A program with the files of its namespaces that no import names.
+pub(crate) struct WholeProgram {
+    pub(crate) body: String,
+    pub(crate) units: Vec<LinkedUnit>,
+    pub(crate) siblings: Vec<PathBuf>,
+}
+
+/// Loads a program together with the files that declare a name it uses, in the
+/// namespace of the file that uses it (atto-spec
+/// 2026-12-31-same-namespace-access). `None` when there is no such file.
+///
+/// For a program that does not compile by itself. So unrelated programs can be
+/// in one folder, and a program that needs no other file never looks for one.
+pub(crate) fn load_with_namespaces(
+    entry_path: &Path,
+    source: &str,
+) -> Result<Option<WholeProgram>, String> {
+    let header = source_with_import_header(source)?.unwrap_or(ImportHeader {
+        source: Cow::Borrowed(source),
+        offsets: Vec::new(),
+    });
+    let (body, units, siblings) =
+        load_source_graph(entry_path, header, MAX_NOMINAL_MODULE_BYTES, true)?;
+    Ok((!siblings.is_empty()).then_some(WholeProgram {
+        body,
+        units,
+        siblings,
+    }))
 }
 
 fn load_source_graph(
     entry_path: &Path,
     source: ImportHeader<'_>,
     module_bytes: u64,
-) -> Result<(String, Vec<LinkedUnit>), String> {
+    whole_namespaces: bool,
+) -> Result<(String, Vec<LinkedUnit>, Vec<PathBuf>), String> {
     // Modern cross-file semantics must not be silently enabled for the
     // historical .ores compatibility profile.
     if entry_path.extension().and_then(|ext| ext.to_str()) != Some("atto") {
@@ -1092,8 +1135,107 @@ fn load_source_graph(
         Some(root) => graph.admit_module_names(root, &entry, &body)?,
         None => None,
     };
-    let units = graph.resolve(&entry, root.as_ref(), scope.as_deref(), imports, 0)?;
-    Ok((body, units))
+    let mut units = graph.resolve(&entry, root.as_ref(), scope.as_deref(), imports, 0)?;
+    let siblings = match &root {
+        Some(root) if whole_namespaces => {
+            graph.add_siblings(root, &entry, scope.as_deref(), &body, &mut units)?
+        }
+        _ => Vec::new(),
+    };
+    Ok((body, units, siblings))
+}
+
+/// A file that may add to a namespace.
+struct Candidate {
+    path: PathBuf,
+    scope: String,
+    source: String,
+}
+
+/// The files of a package that are in a shared namespace, in path order.
+fn package_files(package: &PackageRoot, module_bytes: u64) -> Result<Vec<Candidate>, String> {
+    let mut files = Vec::new();
+    // Only the current manifest has folder namespaces.
+    if !package.canonical {
+        return Ok(files);
+    }
+    let mut folders = vec![package.directory.clone()];
+    let mut seen = 0;
+    while let Some(folder) = folders.pop() {
+        let unreadable = |error| format!("E_LINK_NAMESPACE_SCAN {}: {error}", folder.display());
+        for entry in std::fs::read_dir(&folder).map_err(unreadable)? {
+            let entry = entry.map_err(unreadable)?;
+            seen += 1;
+            if seen > MAX_PACKAGE_ENTRIES {
+                return Err(format!(
+                    "E_LINK_NAMESPACE_SCAN: the package has more than {MAX_PACKAGE_ENTRIES} files and folders; import the file that declares the name"
+                ));
+            }
+            // A link is not followed, like for an import.
+            let kind = entry.file_type().map_err(unreadable)?;
+            let path = entry.path();
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if kind.is_dir() {
+                // A folder with its own manifest is another package.
+                if require_no_nested_manifest(&package.directory, &path.join("file")).is_ok() {
+                    folders.push(path);
+                }
+                continue;
+            }
+            let atto = path
+                .extension()
+                .is_some_and(|extension| extension == "atto");
+            if !kind.is_file() || !atto || package.admit_source(&path).is_err() {
+                continue;
+            }
+            // A file that cannot be read or scanned cannot be imported either.
+            let Ok(source) = load_bounded(&path, module_bytes) else {
+                continue;
+            };
+            let Ok((header, _)) = declared_names(&source) else {
+                continue;
+            };
+            if let Some(namespace) = namespace_of(package, &path, &header) {
+                let scope = scope_name(package, &namespace);
+                files.push(Candidate {
+                    path,
+                    scope,
+                    source,
+                });
+            }
+        }
+    }
+    files.sort_by(|first, second| first.path.cmp(&second.path));
+    Ok(files)
+}
+
+fn scope_name(package: &PackageRoot, namespace: &str) -> String {
+    format!("{}:{namespace}", package.directory.display())
+}
+
+/// Whether `source` seems to declare one of the `used` names. Members count
+/// too; the parser has the last word.
+fn mentions_declaration(source: &str, used: &HashSet<String>) -> bool {
+    words(source).is_ok_and(|words| {
+        words.windows(2).any(|pair| {
+            matches!(
+                pair[0],
+                "fnc" | "routine" | "class" | "struct" | "interface" | "enum" | "actor" | "type"
+            ) && used.contains(pair[1])
+        })
+    })
+}
+
+/// The files of a loaded graph, each with its namespace and its source.
+fn loaded_files(units: &[LinkedUnit], files: &mut Vec<(PathBuf, Option<String>, String)>) {
+    for unit in units {
+        if let Some(path) = &unit.source_identity {
+            files.push((path.clone(), unit.scope.clone(), unit.source.clone()));
+        }
+        loaded_files(&unit.imports, files);
+    }
 }
 
 struct SourceGraph<'a> {
@@ -1119,7 +1261,7 @@ impl SourceGraph<'_> {
         let Some(namespace) = namespace_of(package, path, &header) else {
             return Ok(None);
         };
-        let scope = format!("{}:{namespace}", package.directory.display());
+        let scope = scope_name(package, &namespace);
         let prefix = if namespace.is_empty() {
             namespace
         } else {
@@ -1142,6 +1284,102 @@ impl SourceGraph<'_> {
             }
         }
         Ok(Some(scope))
+    }
+
+    /// Adds the files whose declarations the program uses without an import, and
+    /// the files that those need. Returns their paths.
+    fn add_siblings(
+        &mut self,
+        root: &PackageRoot,
+        entry: &Path,
+        entry_scope: Option<&str>,
+        body: &str,
+        units: &mut Vec<LinkedUnit>,
+    ) -> Result<Vec<PathBuf>, String> {
+        let packages = self.packages;
+        let mut files: HashMap<&Path, Vec<Candidate>> = HashMap::new();
+        let mut pending = vec![(
+            entry.to_path_buf(),
+            entry_scope.map(str::to_owned),
+            body.to_owned(),
+        )];
+        loaded_files(units, &mut pending);
+        let mut loaded: HashSet<PathBuf> =
+            pending.iter().map(|(path, _, _)| path.clone()).collect();
+        let mut added = Vec::new();
+        while let Some((_, scope, source)) = pending.pop() {
+            let Some(scope) = scope else { continue };
+            let Some(package) = std::iter::once(root)
+                .chain(packages.values())
+                .find(|package| {
+                    let directory = package.directory.display().to_string();
+                    scope
+                        .strip_prefix(&directory)
+                        .is_some_and(|rest| rest.starts_with(':'))
+                })
+            else {
+                continue;
+            };
+            let used: HashSet<String> = words(&source)?
+                .into_iter()
+                .filter_map(|word| word.split('.').next().map(str::to_owned))
+                .collect();
+            if !files.contains_key(package.directory.as_path()) {
+                let found = package_files(package, self.module_bytes)?;
+                files.insert(&package.directory, found);
+            }
+            for file in &files[package.directory.as_path()] {
+                if file.scope != scope
+                    || loaded.contains(&file.path)
+                    || !mentions_declaration(&file.source, &used)
+                {
+                    continue;
+                }
+                let (header, _) = declared_names(&file.source)?;
+                let (body, imports) = match source_with_import_header(&file.source)? {
+                    Some(header) => split_entry(header)?,
+                    None => (file.source.clone(), Vec::new()),
+                };
+                // A file that does not parse is loaded, which reports why.
+                let names = crate::nominal_frontend::shared_names(&body);
+                if names.is_ok_and(|names| !names.iter().any(|name| used.contains(name))) {
+                    continue;
+                }
+                self.expanded_edges += 1;
+                // No import can spell this name.
+                let local_name = format!("$sibling{}", added.len());
+                self.edges.insert((entry.to_owned(), local_name.clone()));
+                if self.edges.len() > MAX_SOURCE_GRAPH_EDGES {
+                    return Err("E_LINK_SOURCE_GRAPH_LIMIT".into());
+                }
+                self.admit_module_names(package, &file.path, &file.source)?;
+                self.visiting.insert(file.path.clone());
+                let imports = self.resolve(&file.path, Some(package), Some(&scope), imports, 1)?;
+                self.visiting.remove(&file.path);
+                let unit = LinkedUnit {
+                    kind: LinkedImportKind::Namespace,
+                    exported_name: match header {
+                        Header::Named(name) => name,
+                        _ => String::new(),
+                    },
+                    local_name,
+                    expected_namespace: None,
+                    compiler_owned: false,
+                    source: body,
+                    imports,
+                    source_identity: Some(file.path.clone()),
+                    scope: Some(scope.clone()),
+                    importer_scope: entry_scope.map(str::to_owned),
+                };
+                let mut new = Vec::new();
+                loaded_files(std::slice::from_ref(&unit), &mut new);
+                new.retain(|(path, _, _)| loaded.insert(path.clone()));
+                pending.extend(new);
+                added.push(file.path.clone());
+                units.push(unit);
+            }
+        }
+        Ok(added)
     }
 
     fn resolve(
