@@ -255,3 +255,64 @@ fn actors_and_their_messages_come_from_other_files() {
     let error = refused(&source, &[("lib/w.atto", &hidden), ("msg.atto", message)]);
     assert!(error.contains("private actor Worker"), "{error}");
 }
+
+#[test]
+fn error_classes_are_imported_as_classes() {
+    let shared = "pub define class Missing extends Error as pub val int id; end
+        pub fnc find(int id): int { throw! new Missing(\"no\", id); }
+        define class Near extends Error as end";
+    let source = |imports: &[&str]| {
+        let main = "try { return find(7); } catch (Gone e) { return e.id; }";
+        program(imports, main)
+    };
+    let imports = ["class Missing as Gone", "fnc find"];
+    assert_eq!(
+        run_package(&source(&imports), &[("lib/s.atto", shared)]),
+        Some(7)
+    );
+    // The program can extend and throw it under its own name.
+    let extended = "import class Missing as Gone from \"./lib/s.atto\";
+        define class Lost extends Gone as end
+        fnc lost(): int { throw! new Lost(\"lost\", 4); }
+        fnc gone(): int { throw! new Gone(\"gone\", 5); }
+        pub fnc main(): int {
+          try { return lost(); } catch (Gone e) {
+            val int first = e.id;
+            try { return gone(); } catch (Gone other) { return first * 10 + other.id; }
+          }
+        }";
+    assert_eq!(run_package(extended, &[("lib/s.atto", shared)]), Some(45));
+    let near = program(&["class Near"], "return 1;");
+    let error = refused(&near, &[("lib/s.atto", shared)]);
+    assert!(error.contains("Near"), "{error}");
+}
+
+#[test]
+fn an_imported_generic_function_finds_its_type_arguments() {
+    let shared = "pub define class Box<T> as pub val T item; end
+        pub fnc same<T>(T value): T { return value; }
+        pub fnc boxed<T>(T value): Box<T> { return new Box<T>(value); }
+        pub fnc item_of<T>(Box<T> box): T { return box.item; }";
+    for (imports, main, expected) in [
+        (&["fnc same as id"][..], "return id(7);", 7),
+        (
+            &["fnc boxed", "fnc item_of as open"],
+            "return open(boxed(5));",
+            5,
+        ),
+        (
+            &["class Box as Crate", "fnc item_of"],
+            "return item_of(new Crate<int>(3));",
+            3,
+        ),
+        (
+            &["fnc same as id", "fnc boxed as wrap"],
+            "val b = wrap(id(true)); if b.item do return 2; fi return 1;",
+            2,
+        ),
+    ] {
+        let source = program(imports, main);
+        let result = run_package(&source, &[("lib/s.atto", shared)]);
+        assert_eq!(result, Some(expected), "{main}");
+    }
+}
