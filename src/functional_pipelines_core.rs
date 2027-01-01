@@ -1604,6 +1604,12 @@ pub(crate) struct LinkedUnit {
     // Absolute no-follow-admitted path; host-created synthetic units have no source identity.
     #[allow(dead_code)] // Used by the CLI nominal graph; synthetic host units have no identity.
     pub(crate) source_identity: Option<std::path::PathBuf>,
+    /// The namespaces of this file and of the file that imports it, each with
+    /// its package. `None` is a file that shares its names with no other.
+    #[allow(dead_code)] // Used by the CLI nominal graph, like the path.
+    pub(crate) scope: Option<String>,
+    #[allow(dead_code)]
+    pub(crate) importer_scope: Option<String>,
 }
 
 /// Preserve the separately parsed function graph and symbolic calls for
@@ -1700,6 +1706,8 @@ impl ScalarGraph {
                 source: text,
                 imports,
                 source_identity: _,
+                scope: _,
+                importer_scope: _,
             } = unit;
             if reserved_sum_name(requested) || reserved_sum_name(local) {
                 return Err("E_PIPE_TAGGED_SUM_UNSUPPORTED: typed Option/Result/trap is unsupported by the Cranelift scalar backend".into());

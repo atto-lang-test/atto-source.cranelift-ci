@@ -1,4 +1,4 @@
-//! `import namespace x from "./file.atto"` binds the public declarations of a
+//! `import namespace x from "./file.atto"` binds the declarations of a
 //! file that declares no module.
 #[path = "support/nominal_guest.rs"]
 mod nominal_guest;
@@ -11,7 +11,7 @@ define pub class Square as
 end
 pub fnc unit(): Square { return new Square(1); }
 pub fnc doubled(int n): int { return twice(n); }
-fnc twice(int n): int { return n * 2; }
+internal fnc twice(int n): int { return n * 2; }
 ";
 
 fn using_shapes(import: &str, main: &str) -> String {
@@ -77,7 +77,7 @@ fn wrong_imports_are_rejected() {
     let both = "import namespace shapes from \"./shapes.atto\";\nimport namespace shapes as more from \"./more.atto\";";
     let one = [("shapes.atto", SHAPES)];
     for (import, main, files, message) in [
-        // Only public declarations are visible.
+        // A file keeps its `internal` declarations to itself.
         (namespace, "return shapes.twice(2);", &one[..], "private"),
         (
             namespace,
