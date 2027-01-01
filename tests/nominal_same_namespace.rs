@@ -189,3 +189,19 @@ fn one_namespace_holds_a_name_once() {
     let error = refused(both, &[("sub/a.atto", file), ("sub/b.atto", file)]);
     assert!(error.contains("E_DUPLICATE_NAME"), "{error}");
 }
+
+#[test]
+fn error_classes_follow_the_same_rules() {
+    let shared = "define class Missing extends Error as pub val int id; end
+        fnc find(int id): int { throw! new Missing(\"no\", id); }";
+    let caught = "try { return s.find(7); } catch (s.Missing e) { return e.id; }";
+    let source = program(IMPORT, caught);
+    assert_eq!(run_package(&source, &[("s.atto", shared)]), Some(7));
+    let hidden = shared.replacen("define", "internal define", 1);
+    assert!(refused(&source, &[("s.atto", &hidden)]).contains("private class Missing"));
+    let twice = program(
+        &format!("{IMPORT}\ndefine class Missing extends Error as end"),
+        "return 1;",
+    );
+    assert!(refused(&twice, &[("s.atto", shared)]).contains("E_DUPLICATE_NAME: Missing"));
+}
