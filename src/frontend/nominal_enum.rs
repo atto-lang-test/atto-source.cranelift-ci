@@ -12,12 +12,13 @@ const ENUM_SCHEMA: i64 = 1 << 27;
 const MAX_CELLS: usize = 32;
 
 /// One field of a variant: its name (none for `Count: int`) and its type.
-type RawField = (Option<String>, TypeSyntax);
+pub(super) type RawField = (Option<String>, TypeSyntax);
 
 #[derive(Clone)]
 pub(super) struct RawEnum {
-    name: String,
-    public: bool,
+    pub(super) name: String,
+    pub(super) public: bool,
+    pub(super) type_parameters: Vec<generics::TypeParameter>,
     variants: Vec<(String, Vec<RawField>)>,
 }
 impl RawEnum {
@@ -27,6 +28,12 @@ impl RawEnum {
     pub(super) fn types_mut(&mut self) -> impl Iterator<Item = &mut TypeSyntax> {
         let fields = self.variants.iter_mut().flat_map(|(_, fields)| fields);
         fields.map(|(_, ty)| ty)
+    }
+    /// The fields of one variant.
+    pub(super) fn fields(&self, variant: &str) -> Option<&[RawField]> {
+        let mut variants = self.variants.iter();
+        let (_, fields) = variants.find(|(name, _)| name == variant)?;
+        Some(fields)
     }
 }
 struct Variant {
@@ -122,6 +129,8 @@ impl Parser {
     /// B: int = 2 end`.
     pub(super) fn enumeration(&mut self, public: bool) -> Result<RawEnum, String> {
         let name = self.name()?;
+        let targets = self.targets.len();
+        let type_parameters = self.type_parameters()?;
         let braces = self.eat("{");
         if !braces {
             self.need("as")?;
@@ -172,9 +181,13 @@ impl Parser {
         if variants.is_empty() {
             return Err(error("enum requires a variant"));
         }
+        if !type_parameters.is_empty() {
+            self.no_targets_since(targets)?;
+        }
         Ok(RawEnum {
             name,
             public,
+            type_parameters,
             variants,
         })
     }
@@ -340,6 +353,7 @@ impl Declarations {
                 });
             }
         }
+        self.share_types();
         for unit in 0..self.units.len() {
             for raw in self.units[unit].enums.clone() {
                 let id = self.enum_names[&(unit, raw.name.clone())];
@@ -376,18 +390,17 @@ impl Declarations {
             let mut fields = Vec::new();
             let mut used = HashSet::from([0]);
             for (field, syntax) in raw_fields {
-                let nested = match syntax.name.as_slice() {
-                    [name] => self.enum_names.get(&(unit, name.clone())).copied(),
-                    _ => None,
+                let key = match syntax.name.as_slice() {
+                    [name] => Some((unit, name.clone())),
+                    path => generics::placed_name(path)?,
                 };
-                if let Some(nested) = nested {
-                    let raw = self.units[unit]
-                        .enums
-                        .iter()
-                        .find(|raw| Some(&raw.name) == syntax.name.first())
-                        .cloned()
-                        .expect("registered enum");
-                    self.define_enum(unit, nested, &raw, depth + 1)?;
+                if let Some((from, name)) = key
+                    && let Some(nested) = self.enum_names.get(&(from, name.clone())).copied()
+                {
+                    let (home, name) = namespace::type_home(&self.units, from, &name);
+                    let raw = self.units[home].enums.iter().find(|raw| raw.name == name);
+                    let raw = raw.cloned().ok_or_else(|| error("missing enum"))?;
+                    self.define_enum(home, nested, &raw, depth + 1)?;
                 }
                 let ty = self.resolve_member(unit, syntax)?;
                 let kinds = match ty {
@@ -465,7 +478,7 @@ impl Declarations {
         let Some(id) = self.enum_names.get(&(unit, name.to_owned())).copied() else {
             return Ok(self.target_enum(name));
         };
-        if !self.reaches(unit, name, from) && !self.enums[id].public {
+        if !self.admits((unit, name, None), from, self.enums[id].public) {
             return Err(error(format!("private enum {name}")));
         }
         Ok(Some(self.enum_type(id)))
@@ -502,6 +515,10 @@ impl Checker<'_> {
     pub(super) fn enum_of(&self, scope: &Scope, expr: &Expr) -> Result<Option<usize>, String> {
         let unit = self.signature.unit;
         let ty = match expr {
+            // `Poll<int>`, which stands for one copy of a generic enum.
+            Expr::Type(ty) if ty.name.first().is_some_and(|name| name == generics::UNIT) => {
+                Some(self.declarations.resolve_type(unit, ty)?)
+            }
             Expr::Name(name) if !scope.contains_key(name) => {
                 self.declarations.named_enum(unit, name, unit)?
             }
@@ -763,7 +780,11 @@ impl Checker<'_> {
                 return Err(error("E_TYPE: a literal cannot match an enum"));
             }
             let (name, owner) = pattern.path.split_last().expect("pattern path");
-            if !owner.is_empty() {
+            if !owner.is_empty()
+                && !self
+                    .declarations
+                    .copies_enum(ty, self.signature.unit, owner)
+            {
                 let mut path = Expr::Name(owner[0].clone());
                 for part in &owner[1..] {
                     path = Expr::Member(Box::new(path), part.clone());

@@ -189,6 +189,30 @@ fn run_linked_native(
     Ok(())
 }
 
+/// Compiles a program again with the files of its namespaces that declare the
+/// names it uses without an import. Without such files `error` stands.
+fn with_namespaces<T>(
+    path: &std::path::Path,
+    source: &str,
+    error: String,
+    compile: impl Fn(&str, &[functional_pipelines::LinkedUnit]) -> Result<T, String>,
+) -> Result<T, String> {
+    match module_link::load_with_namespaces(path, source) {
+        Ok(None) => Err(error),
+        Ok(Some(program)) => compile(&program.body, &program.units).map_err(|error| {
+            let files: Vec<_> = program
+                .siblings
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            format!("{error}\nalso read for the namespace: {}", files.join(", "))
+        }),
+        Err(other) => Err(format!(
+            "{error}\nlooking for other files of the namespace: {other}"
+        )),
+    }
+}
+
 /// `--check SOURCE.atto --index FILE --index-unit UNIT [--compiler-git-sha SHA]`:
 /// facts of a nominal source. The exit status is 0 if the compiler accepted it,
 /// 1 if FILE says why not, and 2 if there is no FILE.
@@ -764,9 +788,17 @@ fn run() -> Result<(), String> {
             (source.to_owned(), Vec::new())
         };
         if mode == "check-nominal-source-v1" {
-            return nominal_frontend::check(&body, &imports);
+            return nominal_frontend::check(&body, &imports).or_else(|error| {
+                with_namespaces(&path, source, error, |body, units| {
+                    nominal_frontend::check(body, units)
+                })
+            });
         }
-        let program = nominal_frontend::parse(&body, &imports)?;
+        let program = nominal_frontend::parse(&body, &imports).or_else(|error| {
+            with_namespaces(&path, source, error, |body, units| {
+                nominal_frontend::parse(body, units)
+            })
+        })?;
         if mode == "check-source-http-graph-v1" {
             if !program.root_suspends || program.actors.is_empty() {
                 return Err(
