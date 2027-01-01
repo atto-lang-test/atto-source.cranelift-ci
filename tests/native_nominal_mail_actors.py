@@ -49,7 +49,7 @@ EXPECTED = {
     "private-heaps": (0, ("a19:a", "b19:b")),
     "references-and-union-mail": (0, ("number:1#0", "two:0#1", "number:3#2", "boss done")),
     "restart-budget": (2, []),
-    # main reports the closed mailbox while the actor is still working.
+    # A slow main sends after the actor has ended; see ALSO.
     "restart-stored-state": (0, ("on_start", "on_start", "101", "saw 1", "106", "saw 5", "tear_down",
                                  "CLOSED: actor Counter is stopping", "TERMINATED: actor Counter has ended")),
     "serial-receives": (0, ["start 300", "end 300 done 1", "start 150", "end 150 done 2", "start 20", "end 20 done 3"]),
@@ -57,6 +57,11 @@ EXPECTED = {
     "start-hooks-and-methods": (0, ["ready", "spawned", "small -1", "tens 121", "large 178"]),
     "supervised-children": (0, ("started", "360")),
     "text-state": (0, ["ab", LONG, LONG]),
+}
+# Another correct result, where the order depends on timing.
+ALSO = {
+    "restart-stored-state": ["TERMINATED: actor Counter has ended" if line.startswith("CLOSED") else line
+                             for line in EXPECTED["restart-stored-state"][1]],
 }
 STDIN = {"stage-failed-turn-send": "a\nthrow\n"}
 REJECTED = {
@@ -137,6 +142,7 @@ def main():
                                     input=STDIN.get(name, ""), capture_output=True, text=True, timeout=120)
             actual = result.stdout.splitlines()
             matches = sorted(actual) == sorted(lines) if isinstance(lines, tuple) else actual == lines
+            matches = matches or name in ALSO and sorted(actual) == sorted(ALSO[name])
             assert result.returncode == code and matches, \
                 f"{name} on {carriers} carriers: exit {result.returncode}\n{result.stdout}\n{result.stderr}"
 
