@@ -426,3 +426,26 @@ fn an_arm_is_not_in_the_way_of_another() {
         assert!(record.contains("\"verdict\":\"reject\""), "{record}");
     }
 }
+
+#[test]
+fn a_refused_arm_shows_the_loans_of_that_arm() {
+    let records = records(&[
+        // The loan ended before this arm, so the graph may not hold it.
+        "let a = new Box(); val v = borrow! a; val s = 2; \
+         let int n = match s over on 1 -> show(v) on _ -> eat(take! a) + show(a) end; return n;",
+        // This loan is one of the arm itself, and the refusal is about it.
+        "let a = new Box(); let int n = 0; \
+         n = if n < 2 then val v = borrow! a; eat(take! a) + show(v) else 1 fi; return n;",
+    ]);
+    for (record, code) in records.iter().zip(["E_MOVED", "E_BORROW"]) {
+        assert!(record.contains(&format!("\"code\":\"{code}\"")), "{record}");
+    }
+    // Where the loan ends, before the move in the first graph and after it in the second.
+    for (record, before) in records.iter().zip([true, false]) {
+        let arm = blocks(record)
+            .find(|block| block.contains("\"op\":\"Move\""))
+            .unwrap_or_else(|| panic!("no move: {record}"));
+        let (moved, ended) = (arm.find("\"Move\""), arm.find("\"EndBorrow\""));
+        assert_eq!(ended < moved, before, "{record}");
+    }
+}

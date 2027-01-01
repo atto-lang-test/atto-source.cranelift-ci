@@ -1414,8 +1414,7 @@ impl Checker<'_> {
             } else {
                 body
             };
-            self.enter_value_arm(&mut arm, body, &after);
-            let value = self.expression_expected(&mut arm, body, result)?;
+            let value = self.value_arm(&mut arm, body, result, &after)?;
             self.site = enclosing;
             loans.next_arm(self);
             if let Some(audit) = &mut self.audit {
