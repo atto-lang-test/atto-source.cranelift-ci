@@ -130,8 +130,12 @@ impl Binding {
         if other.loan_expired {
             self.loan_expired = true;
         }
-        if self.loan_expired || self.lender_gone {
+        self.loan_ended |= other.loan_ended;
+        if self.loan_expired || self.lender_gone || self.loan_ended {
             self.end_loans();
+            if self.access != other.access {
+                self.access = Access::Read;
+            }
         } else if self.access != other.access
             || self.loan_root != other.loan_root
             || self.lenders != other.lenders
@@ -143,14 +147,20 @@ impl Binding {
     }
     /// The same for code that may turn `before` into `after` on the way.
     pub(super) fn join_change(&mut self, before: &Binding, after: &Binding) {
-        let state = |local: &Binding| {
-            let lenders = local.lenders.clone();
-            let gone = local.lender_gone || local.loan_expired;
-            (local.access, local.loan_root, lenders, gone)
-        };
-        if self.index == after.index && state(before) != state(after) {
+        if self.index == after.index && before.loan_state() != after.loan_state() {
             self.join_loans(after);
         }
+    }
+    fn loan_state(&self) -> (Access, Option<usize>, &BTreeSet<usize>, bool) {
+        let gone = self.lender_gone || self.loan_expired || self.loan_ended;
+        (self.access, self.loan_root, &self.lenders, gone)
+    }
+    /// Whether code that started with this left `after`.
+    pub(super) fn differs(&self, after: &Binding) -> bool {
+        self.loan_state() != after.loan_state()
+            || self.moved != after.moved
+            || self.moved_fields != after.moved_fields
+            || self.task_result_consumed != after.task_result_consumed
     }
     /// End the loans of locals that are not among `outside`.
     pub(super) fn end_lost_loans(&mut self, outside: &HashSet<usize>) {
@@ -282,6 +292,8 @@ impl Checker<'_> {
         binding.moved_fields.clear();
         binding.task_result_consumed = false;
         binding.loan_expired = false;
+        binding.named_loan = root.is_some();
+        binding.loan_ended = false;
         binding.lender_gone = false;
         binding.returned_read_loan = false;
         // A later failure finds the local in this state.

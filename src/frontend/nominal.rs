@@ -62,6 +62,8 @@ mod inference;
 mod interface;
 #[path = "nominal_inverted.rs"]
 mod inverted;
+#[path = "nominal_liveness.rs"]
+mod liveness;
 #[path = "nominal_mail.rs"]
 mod mail;
 #[path = "nominal_migration.rs"]
@@ -5916,6 +5918,10 @@ struct Binding {
     /// it from being set.
     lenders: BTreeSet<usize>,
     loan_expired: bool,
+    /// It borrows by a declaration or `set`, so its loan ends at its last use.
+    named_loan: bool,
+    /// Nothing needs the loan any more, so nothing may use it.
+    loan_ended: bool,
     /// It borrowed a local that has gone out of scope.
     lender_gone: bool,
     returned_read_loan: bool,
@@ -5982,6 +5988,11 @@ struct Checker<'a> {
     member_suspends: Option<bool>,
     loop_edges: Vec<LoopOwnershipEdges>,
     exceptional_ownership: Vec<Scope>,
+    /// The named loans that the code around the current block still needs, and
+    /// the same for the arms and the handler of the current statement.
+    needs: liveness::Needs,
+    arm_needs: liveness::Needs,
+    handler_needs: liveness::Needs,
     /// False inside a cleanup that must finish without suspending.
     cleanup_suspends: bool,
     uses_cleanup: bool,
@@ -6049,6 +6060,9 @@ impl<'d> Checker<'d> {
             member_suspends: None,
             loop_edges: Vec::new(),
             exceptional_ownership: Vec::new(),
+            needs: Default::default(),
+            arm_needs: Default::default(),
+            handler_needs: Default::default(),
             cleanup_suspends: true,
             uses_cleanup: false,
             uses_task_scopes: false,
@@ -6455,6 +6469,8 @@ impl<'d> Checker<'d> {
                 loan_root,
                 lenders: BTreeSet::new(),
                 loan_expired: false,
+                named_loan: false,
+                loan_ended: false,
                 lender_gone: false,
                 returned_read_loan: false,
             },
@@ -6475,6 +6491,11 @@ impl<'d> Checker<'d> {
         }
         if binding.moved {
             return Err(error(format!("E_MOVED: use after move: {name}")));
+        }
+        if binding.loan_ended {
+            return Err(error(format!(
+                "E_BORROW: the loan {name} ended before this use"
+            )));
         }
         if binding.lender_gone {
             return Err(error(format!(
@@ -6694,7 +6715,7 @@ impl<'d> Checker<'d> {
         self.loan_control_depth += 1;
         let mut normal = scope.clone();
         self.exceptional_ownership.push(scope.clone());
-        let (body, body_returns) = self.statements(&mut normal, body)?;
+        let (body, body_returns) = self.arm(&mut normal, body)?;
         let mut on_exit = self.exceptional_ownership.pop().expect("checked cleanup");
         Self::merge_moves(&mut on_exit, &normal);
         on_exit.extend(captured);
@@ -6703,7 +6724,7 @@ impl<'d> Checker<'d> {
         self.cleanup_suspends = suspends && cleanup.suspends;
         let nested = std::mem::replace(&mut self.in_cleanup, true);
         let before = on_exit.clone();
-        let (mut cleanup, cleanup_ends) = self.statements(&mut on_exit, &cleanup.body)?;
+        let (mut cleanup, cleanup_ends) = self.handler(&mut on_exit, &cleanup.body)?;
         if let Some(handle) = ends {
             cleanup.push(Instruction::Eval(Value::Cli(
                 CliOp::TaskScopeClose,
@@ -6729,10 +6750,22 @@ impl<'d> Checker<'d> {
         }
         self.uses_cleanup = true;
         self.loan_control_depth -= 1;
+        // The code after this runs only when the body ended normally. What the
+        // other exits did matters to the cleanup, but not here.
         if !body_returns {
-            Self::merge_moves(scope, &normal);
+            let outside = arrow::locals(scope);
+            for (name, binding) in scope.iter_mut() {
+                let states = (normal.get(name), before.get(name), on_exit.get(name));
+                let (Some(end), Some(before), Some(after)) = states else {
+                    continue;
+                };
+                if end.index == binding.index {
+                    let changed = before.differs(after);
+                    binding.clone_from(if changed { after } else { end });
+                    binding.end_lost_loans(&outside);
+                }
+            }
         }
-        Self::merge_moves(scope, &on_exit);
         self.record_exceptional_ownership(scope);
         result.push(Instruction::Protect(body, pending[0], pending[1], cleanup));
         Ok(body_returns || cleanup_ends)
@@ -6818,13 +6851,14 @@ impl<'d> Checker<'d> {
         }
     }
     fn consume(&mut self, scope: &mut Scope, name: &str) -> Result<TypedValue, String> {
-        if let Some(list) = self.take_targets(scope, name)? {
-            return Ok(list);
-        }
+        // Recorded first, so that the graph shows a second move as well.
         if let (Some(audit), Some(binding)) = (&mut self.audit, scope.get(name))
             && binding.ty.owner()
         {
             audit.take(binding);
+        }
+        if let Some(list) = self.take_targets(scope, name)? {
+            return Ok(list);
         }
         let binding = Self::local(scope, name)?.clone();
         // `take!` ends the use of a value too, such as a string or an int.
@@ -7670,7 +7704,7 @@ impl<'d> Checker<'d> {
                                 && other.index != local.index
                         })
                     {
-                        return Err(error("read conflicts with exclusive object loan"));
+                        return Err(error("E_BORROW: read conflicts with exclusive object loan"));
                     }
                     self.temporary_loans.insert(root);
                     value.root = Some(root);
@@ -7759,7 +7793,7 @@ impl<'d> Checker<'d> {
                                 && other.index != binding.index
                         })
                     {
-                        return Err(error("read conflicts with exclusive object loan"));
+                        return Err(error("E_BORROW: read conflicts with exclusive object loan"));
                     }
                     self.temporary_loans.insert(root);
                     let mut value = TypedValue::borrowed(binding.ty, Value::Local(binding.index));
@@ -9411,12 +9445,19 @@ impl<'d> Checker<'d> {
         }
         Ok(())
     }
-    fn check_loop_backedge(before: &Scope, after: &Scope) -> Result<(), String> {
+    fn check_loop_backedge(&self, before: &Scope, after: &Scope) -> Result<(), String> {
         for (name, original) in before {
             let Some(next) = after.get(name).filter(|next| next.index == original.index) else {
                 continue;
             };
             Self::check_loop_loan(original, next)?;
+            // Empty or not needed at the start of a round, so what the round
+            // before left there does not matter. An object has nothing to free.
+            if (original.moved || original.loan_ended || self.set_in_each_round(name))
+                && matches!(original.ty, Ty::Class(_))
+            {
+                continue;
+            }
             arrow::check_round(name, original, next, before)?;
             // A taken target list is no owner, but its name ended as well.
             if next.moved && !original.moved
@@ -9828,7 +9869,16 @@ impl<'d> Checker<'d> {
         body: &[Stmt],
     ) -> Result<(Vec<Instruction>, bool), String> {
         let enclosing = self.site;
+        let needs = self.needs.clone();
+        let arms = std::mem::take(&mut self.arm_needs);
+        let handler = std::mem::take(&mut self.handler_needs);
         let checked = self.statements_in(scope, body);
+        if checked.is_err()
+            && let Some(audit) = &mut self.audit
+        {
+            audit.stopped(scope);
+        }
+        (self.needs, self.arm_needs, self.handler_needs) = (needs, arms, handler);
         self.site = enclosing;
         checked
     }
@@ -9838,6 +9888,7 @@ impl<'d> Checker<'d> {
         body: &[Stmt],
     ) -> Result<(Vec<Instruction>, bool), String> {
         let block_local_start = self.locals;
+        let needs = self.needs.clone();
         let mut result = Vec::new();
         let mut returned = false;
         let statement_count = body.len();
@@ -9849,6 +9900,9 @@ impl<'d> Checker<'d> {
                 continue;
             }
             Self::end_unused_returned_read_loans(scope, &body[statement_index..]);
+            self.needs.clone_from(&needs);
+            self.end_unused_loans(scope, &body[statement_index..]);
+            self.enter_statement(scope, &body[statement_index..]);
             self.temporary_loans.clear();
             self.temporary_field_loans.clear();
             self.temporary_exclusive.clear();
@@ -9979,6 +10033,7 @@ impl<'d> Checker<'d> {
                     }
                     if let Ty::Row(class) = ty {
                         let index = self.bind(scope, name.clone(), ty, access, *flavor, root)?;
+                        scope.get_mut(name).expect("checked binding").named_loan = root.is_some();
                         self.bind_row_index(class, index)?;
                         self.bind_row(class, index, value.value, &mut result)?;
                         continue;
@@ -9994,6 +10049,7 @@ impl<'d> Checker<'d> {
                         expression = Value::Cli(CliOp::ByteOptionNew(schema), vec![expression]);
                     }
                     let index = self.bind(scope, name.clone(), ty, access, *flavor, root)?;
+                    scope.get_mut(name).expect("checked binding").named_loan = root.is_some();
                     if returned_read_loan {
                         scope
                             .get_mut(name)
@@ -10180,19 +10236,19 @@ impl<'d> Checker<'d> {
                     let condition = self
                         .expression(&mut loop_scope, condition)?
                         .expect(Ty::Bool, false)?;
-                    Self::check_loop_backedge(&before, &loop_scope)?;
+                    self.check_loop_backedge(&before, &loop_scope)?;
                     let mut body_scope = loop_scope.clone();
                     let reads_before = self.tail_initial_reads;
                     let channel_reads_before = self.channel_reads;
                     let body_local_start = self.locals;
                     self.enter_loop_edges();
-                    let (body, body_terminates) = self.statements(&mut body_scope, body)?;
+                    let (body, body_terminates) = self.arm(&mut body_scope, body)?;
                     let edges = self.leave_loop_edges(body_terminates)?;
                     if !body_terminates {
-                        Self::check_loop_backedge(&before, &body_scope)?;
+                        self.check_loop_backedge(&before, &body_scope)?;
                     }
                     if let Some(continuing) = &edges.continues {
-                        Self::check_loop_backedge(&before, continuing)?;
+                        self.check_loop_backedge(&before, continuing)?;
                     }
                     let scoped_ingress = if self.tail_initial_reads != reads_before {
                         LoopScratch::Tail
@@ -10223,7 +10279,7 @@ impl<'d> Checker<'d> {
                     self.loan_control_depth -= 1;
                     // A backedge must preserve live outer owners. A break
                     // may consume one, so its state is joined at loop exit.
-                    Self::check_loop_backedge(&before, &loop_scope)?;
+                    self.check_loop_backedge(&before, &loop_scope)?;
                     if let Some(breaking) = &edges.breaks {
                         self.check_request_join(scope, scope, breaking)?;
                         Self::merge_moves(scope, breaking);
@@ -10297,14 +10353,14 @@ impl<'d> Checker<'d> {
                         if element.owner() { Some(root) } else { None },
                     )?;
                     self.enter_loop_edges();
-                    let (body, body_terminates) = self.statements(&mut loop_scope, body)?;
+                    let (body, body_terminates) = self.arm(&mut loop_scope, body)?;
                     let edges = self.leave_loop_edges(body_terminates)?;
                     self.loan_control_depth -= 1;
                     if !body_terminates {
-                        Self::check_loop_backedge(scope, &loop_scope)?;
+                        self.check_loop_backedge(scope, &loop_scope)?;
                     }
                     if let Some(continuing) = &edges.continues {
-                        Self::check_loop_backedge(scope, continuing)?;
+                        self.check_loop_backedge(scope, continuing)?;
                     }
                     if let Some(breaking) = &edges.breaks {
                         self.check_request_join(scope, scope, breaking)?;
@@ -10328,21 +10384,20 @@ impl<'d> Checker<'d> {
                     let channel_reads_before = self.channel_reads;
                     let body_local_start = self.locals;
                     self.enter_loop_edges();
-                    let (body, body_terminates) = self.statements(&mut inner, body)?;
+                    let (body, body_terminates) = self.arm(&mut inner, body)?;
                     if let Some(audit) = &mut self.audit {
                         audit.loop_exit(&inner);
                     }
                     let edges = self.leave_loop_edges(body_terminates)?;
                     self.loan_control_depth -= 1;
                     if !body_terminates {
-                        Self::check_loop_backedge(scope, &inner)?;
+                        self.check_loop_backedge(scope, &inner)?;
                     }
                     if let Some(continuing) = &edges.continues {
-                        Self::check_loop_backedge(scope, continuing)?;
+                        self.check_loop_backedge(scope, continuing)?;
                     }
-                    if let Some(breaking) = &edges.breaks {
-                        Self::merge_moves(scope, breaking);
-                    }
+                    // Only a `break` leads to the code after the loop.
+                    Self::join_arms(scope, edges.breaks.into_iter());
                     returned = statement_index + 1 == statement_count && !loop_can_exit(&body);
                     let scoped = self.channel_reads != channel_reads_before
                         && matches!(
@@ -10401,7 +10456,7 @@ impl<'d> Checker<'d> {
                     if let Some(audit) = &mut self.audit {
                         audit.try_enter(scope);
                     }
-                    let (body, body_returns) = self.statements(&mut normal, body)?;
+                    let (body, body_returns) = self.arm(&mut normal, body)?;
                     let normal_end = self
                         .audit
                         .as_mut()
@@ -10416,7 +10471,7 @@ impl<'d> Checker<'d> {
                         BindingFlavor::Read,
                         None,
                     )?;
-                    let (catch, catch_returns) = self.statements(&mut on_failure, catch)?;
+                    let (catch, catch_returns) = self.handler(&mut on_failure, catch)?;
                     if !body_returns && !catch_returns {
                         self.check_request_join(scope, &normal, &on_failure)?;
                     }
@@ -10425,12 +10480,12 @@ impl<'d> Checker<'d> {
                         audit.join(normal_end, catch_end);
                     }
                     self.loan_control_depth -= 1;
-                    if !body_returns {
-                        Self::merge_moves(scope, &normal);
-                    }
-                    if !catch_returns {
-                        Self::merge_moves(scope, &on_failure);
-                    }
+                    let ends = [(body_returns, normal), (catch_returns, on_failure)];
+                    Self::join_arms(
+                        scope,
+                        ends.into_iter()
+                            .filter_map(|(returns, end)| (!returns).then_some(end)),
+                    );
                     returned = body_returns && catch_returns;
                     result.push(Instruction::Try(body, failure_slot, catch));
                 }
@@ -10554,7 +10609,7 @@ impl<'d> Checker<'d> {
                         no
                     });
                     let taken = self.state_taken.clone();
-                    let (yes, yes_returns) = self.statements(&mut yes_scope, yes)?;
+                    let (yes, yes_returns) = self.arm(&mut yes_scope, yes)?;
                     let yes_taken = std::mem::replace(&mut self.state_taken, taken);
                     let yes_claimed = self.claimed_http;
                     self.claimed_http = reply_before;
@@ -10565,7 +10620,7 @@ impl<'d> Checker<'d> {
                     } else {
                         None
                     };
-                    let (no, no_returns) = self.statements(&mut no_scope, no)?;
+                    let (no, no_returns) = self.arm(&mut no_scope, no)?;
                     let no_taken = std::mem::take(&mut self.state_taken);
                     self.join_state_taken(yes_taken, yes_returns, no_taken, no_returns)?;
                     if let Some(audit) = &mut self.audit {
@@ -10656,6 +10711,8 @@ impl<'d> Checker<'d> {
         }
         self.require_consumed_try_writes(scope, block_local_start)?;
         if !returned {
+            self.needs = needs;
+            self.end_unused_loans_after(scope, block_local_start);
             self.drop_slots(scope, block_local_start, &mut result);
         }
         Ok((result, returned))
@@ -10723,6 +10780,7 @@ impl<'d> Checker<'d> {
             self.temporary_loans.clear();
             self.temporary_field_loans.clear();
             self.temporary_exclusive.clear();
+            self.keep_loans_of(scope, &self.signature.body[at..]);
             let last = at + 1 == self.signature.body.len();
             if object.is_none()
                 && !(last && matches!(stmt, Stmt::Return(None)))
@@ -10866,8 +10924,12 @@ pub(crate) fn borrow_report(
     };
     let result = checked(source, &[], true, Some(&mut report));
     if report.rows.is_empty() {
-        result?;
-        return Err(error("no checked functions available for borrow report"));
+        let Err(message) = result else {
+            return Err(error("no checked functions available for borrow report"));
+        };
+        report
+            .rows
+            .push(borrow_audit::not_analysed(&report, &message));
     }
     Ok(report.rows.join("\n") + "\n")
 }
@@ -11507,7 +11569,11 @@ mod library_checks {
             rejected.find(r#""op":"Suspend""#).unwrap()
                 < rejected.find(r#""op":"ReadThrough""#).unwrap()
         );
-        assert!(!rejected.contains(r#""op":"EndBorrow""#));
+        // The loan is open at the suspension and ends after the read.
+        assert!(
+            rejected.find(r#""op":"ReadThrough""#).unwrap()
+                < rejected.find(r#""op":"EndBorrow""#).unwrap()
+        );
     }
 
     /// Every path of a graph, as the operations it performs in order.
@@ -12156,10 +12222,15 @@ mod library_checks {
             "val cell = new Cell(); val view = borrow! cell; change(borrow! view); return 0;",
             "val cell = new Cell(); conflict(borrow! cell, borrow! cell); return 0;",
             "val cell = new Cell(); reverse(borrow! cell, borrow! cell); return 0;",
-            "val cell = new Cell(); val view = borrow! cell; val Writer writer = new SetWriter(); writer.write(borrow! cell); return 0;",
-            "val cell = new Cell(); val view = borrow! cell; val probe = new CtorProbe(borrow! cell); return 0;",
+            "val cell = new Cell(); val view = borrow! cell; val Writer writer = new SetWriter(); writer.write(borrow! cell); return view.value;",
+            "val cell = new Cell(); val view = borrow! cell; val probe = new CtorProbe(borrow! cell); return view.value;",
         ] {
             assert!(check(&main(body), &[]).is_err(), "{body}");
+            // Without a later read, the loan is over before the write.
+            if let Some(unused) = body.strip_suffix("return view.value;") {
+                let unused = main(&format!("{unused} return 0;"));
+                assert!(check(&unused, &[]).is_ok(), "{:?}", check(&unused, &[]));
+            }
         }
         // A `mut` parameter may keep its value, but only when the call gives it up.
         let escape = |argument: &str| {
@@ -12311,11 +12382,14 @@ mod library_checks {
         for body in [
             "val alias = mail; await emit(take! mail.value);",
             "await emit(take! mail.value); await emit(take! mail.value);",
-            "val borrowed = mail.value; await emit(take! mail.value);",
+            "val borrowed = mail.value; await emit(take! mail.value); val n = borrowed.n;",
             "await emit(mail.value);",
         ] {
             assert!(check(&source(body), &[]).is_err(), "{body}");
         }
+        // The loan ends after its last use.
+        let ended = "val borrowed = mail.value; val n = borrowed.n; await emit(take! mail.value);";
+        assert!(check(&source(ended), &[]).is_ok());
     }
     #[test]
     fn union_mail_type_patterns_borrow_the_narrowed_request() {
@@ -12480,11 +12554,15 @@ pub susp fnc main() -> int {
             "val moved = take! a; return moved.reading;",
             "val moved = take! m; return b.reading;",
             "val exclusive = borrow! mut a; return exclusive.reading;",
-            "val exclusive = borrow! mut m; return exclusive.reading;",
+            "val exclusive = borrow! mut m; return exclusive.reading + b.reading;",
         ] {
             let source = program(&format!("{shared_loans} {tail}"));
             assert!(check(&source, &[]).is_err(), "{tail}");
         }
+        let unused = program(&format!(
+            "{shared_loans} val exclusive = borrow! mut m; return exclusive.reading;"
+        ));
+        assert!(check(&unused, &[]).is_ok(), "{:?}", check(&unused, &[]));
         let implicit_alias = program("val m = new Meter(); val alias = m; return alias.reading;");
         assert!(check(&implicit_alias, &[]).is_err());
 
@@ -12526,10 +12604,15 @@ pub susp fnc main() -> int {
           val mut pair = new Pair(new Array<int>(), new Array<int>());
           val left = take! pair.left;
           val mut loan = borrow! mut pair.right;
-          return pair.right.size;
+          val size = pair.right.size;
+          return size + loan.size;
         }"#;
-        let positive = source.replace("return pair.right.size;", "return loan.size;");
-        assert!(check(&positive, &[]).is_ok(), "{:?}", check(&positive, &[]));
+        for end in ["return loan.size;", "return pair.right.size;"] {
+            let positive = source
+                .replace("val size = pair.right.size;", "")
+                .replace("return size + loan.size;", end);
+            assert!(check(&positive, &[]).is_ok(), "{:?}", check(&positive, &[]));
+        }
         assert!(check(source, &[]).is_err());
     }
 }
