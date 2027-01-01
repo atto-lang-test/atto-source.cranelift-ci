@@ -9774,7 +9774,7 @@ impl<'d> Checker<'d> {
         let ty = signature.result;
         if signature.suspends {
             if !immediately_awaited {
-                self.require_awaited(&signature, ty)?;
+                self.require_awaited(signature, ty)?;
                 Self::no_rows(&actuals)?;
                 if let Some(audit) = &mut self.audit {
                     audit.unsupported("kept suspending call outside observed ownership profile");
@@ -11423,7 +11423,7 @@ pub(crate) fn borrow_report(
         || !compiler_git_sha.bytes().all(|b| b.is_ascii_hexdigit())
         || source_sha256.len() != 64
         || !source_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-        || !matches!(backend, "llvm" | "cranelift")
+        || !matches!(backend, "llvm" | "cranelift" | "rs")
     {
         return Err(error("invalid borrow report identity"));
     }
