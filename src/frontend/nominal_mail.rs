@@ -170,10 +170,13 @@ impl Parser {
         params: Vec<Parameter>,
     ) -> Result<OutsideMethod, String> {
         let targets = self.targets.len();
+        let entry = self.cover_outside(&owner, &name, params.len());
         if !self.eat(":") {
             self.need("->")?;
         }
         let result = self.ty(0)?;
+        self.cover_signature(Some(&receiver), &params, Some(&result));
+        self.cover_type(None);
         // Without a clause the receiver decides: `mut self` may write.
         let effects = if self.peek() == "using" {
             Some(self.actor_effects()?)
@@ -184,8 +187,10 @@ impl Parser {
             return Err(error("E_STATE: `using state.write` requires `mut self`"));
         }
         self.need("{")?;
-        let body = self.statements(&["}"], 0)?;
+        let mut body = self.statements(&["}"], 0)?;
         self.need("}")?;
+        self.cover_end();
+        body.splice(0..0, entry);
         if !(type_parameters.is_empty() && own_parameters.is_empty()) {
             self.no_targets_since(targets)?;
         }
@@ -1030,7 +1035,7 @@ impl Checker<'_> {
         let mut chain = vec![Instruction::Panic(Value::Text("invalid match tag".into()))];
         let mut all_return = true;
         let mut continuing: Option<Scope> = None;
-        let mut moved = scope.clone();
+        let mut ends = Vec::new();
         for (condition, bindings, body) in arms.into_iter().rev() {
             let mut arm_scope = scope.clone();
             let mut selected = Vec::new();
@@ -1059,7 +1064,7 @@ impl Checker<'_> {
                 selected.push(Instruction::Let(index, value));
             }
             let taken = self.state_taken.clone();
-            let (body, returned) = self.statements(&mut arm_scope, body)?;
+            let (body, returned) = self.arm(&mut arm_scope, body)?;
             if !returned && self.state_taken != taken {
                 return Err(error(
                     "critical state take must agree on every continuing branch",
@@ -1073,12 +1078,12 @@ impl Checker<'_> {
                 if let Some(previous) = &continuing {
                     self.check_request_join(scope, previous, &arm_scope)?;
                 }
-                Self::merge_moves(&mut moved, &arm_scope);
+                ends.push(arm_scope.clone());
                 continuing = Some(arm_scope);
             }
             chain = vec![Instruction::If(condition, selected, chain)];
         }
-        Self::merge_moves(scope, &moved);
+        Self::join_arms(scope, ends.into_iter());
         code.extend(chain);
         Ok((code, all_return))
     }
