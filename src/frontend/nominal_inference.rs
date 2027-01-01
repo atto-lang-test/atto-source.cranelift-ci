@@ -437,7 +437,7 @@ impl Checker<'_> {
                 .insert(site.clone(), Answer::Plain);
             return self.call(scope, callee, args, false);
         };
-        if self.signature.owner != class && !method.public {
+        if self.signature.owner != class && !self.opens(method.public, unit) {
             return Err(error("private method"));
         }
         let (answer, ty) = self.read_call(scope, unit, method, written, args)?;

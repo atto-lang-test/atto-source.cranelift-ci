@@ -17,12 +17,12 @@ pub(super) type RawField = (Option<String>, TypeSyntax);
 #[derive(Clone)]
 pub(super) struct RawEnum {
     pub(super) name: String,
-    pub(super) public: bool,
+    pub(super) public: Visibility,
     pub(super) type_parameters: Vec<generics::TypeParameter>,
     variants: Vec<(String, Vec<RawField>)>,
 }
 impl RawEnum {
-    pub(super) fn export(&self) -> (&str, bool) {
+    pub(super) fn export(&self) -> (&str, Visibility) {
         (&self.name, self.public)
     }
     pub(super) fn types_mut(&mut self) -> impl Iterator<Item = &mut TypeSyntax> {
@@ -42,7 +42,7 @@ struct Variant {
     fields: Vec<(Option<String>, Ty, Vec<usize>)>,
 }
 pub(super) struct Enum {
-    public: bool,
+    public: Visibility,
     variants: Vec<Variant>,
     /// Kind of each cell; the first is the ordinal.
     cells: Vec<Ty>,
@@ -54,7 +54,7 @@ impl Enum {
             fields: vec![],
         });
         Self {
-            public: true,
+            public: Visibility::Public,
             variants: variants.collect(),
             cells: vec![Ty::Int],
         }
@@ -62,7 +62,7 @@ impl Enum {
     /// A record of one string that no source can construct or match.
     pub(super) fn text_record() -> Self {
         Self {
-            public: false,
+            public: Visibility::Private,
             variants: vec![Variant {
                 name: "$record".into(),
                 fields: vec![(Some("$text".into()), Ty::Text, vec![1])],
@@ -127,7 +127,7 @@ type Lowered<'p, T> = (Value, Vec<(Ty, &'p str, Value)>, Option<&'p Expr>, &'p T
 impl Parser {
     /// `define enum Name { A, B { x: int } }`, or `define enum Name as A = 1
     /// B: int = 2 end`.
-    pub(super) fn enumeration(&mut self, public: bool) -> Result<RawEnum, String> {
+    pub(super) fn enumeration(&mut self, public: Visibility) -> Result<RawEnum, String> {
         let name = self.name()?;
         let targets = self.targets.len();
         let type_parameters = self.type_parameters()?;

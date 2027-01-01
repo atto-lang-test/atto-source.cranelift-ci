@@ -610,7 +610,7 @@ struct Expander {
     reach: Vec<Reach>,
     /// Classes, interfaces and enums that are not generic, and whether each is
     /// public.
-    types: HashMap<(usize, String), bool>,
+    types: HashMap<(usize, String), Visibility>,
     actors: HashSet<(usize, String)>,
     classes: HashMap<(usize, String), RawClass>,
     interfaces: HashMap<(usize, String), RawInterface>,
@@ -1042,13 +1042,15 @@ impl Expander {
         let mut owner = unit;
         if !own && !self.imports[unit].contains_key(name) {
             owner = (0..self.reach.len())
-                .find(|owner| declares(*owner) && self.reaches(*owner, name, unit))
+                .find(|owner| {
+                    declares(*owner) && self.reaches(*owner, name, unit, Visibility::Private)
+                })
                 .unwrap_or(unit);
         }
         (owner, name.to_owned())
     }
-    fn reaches(&self, owner: usize, name: &str, unit: usize) -> bool {
-        owner == unit || self.reach[owner].shares(name, &self.reach[unit])
+    fn reaches(&self, owner: usize, name: &str, unit: usize, public: Visibility) -> bool {
+        owner == unit || self.reach[owner].admits(name, public, &self.reach[unit])
     }
     /// Replaces the generic classes and interfaces named in `ty` by their copies.
     fn ty(&mut self, unit: usize, ty: &mut TypeSyntax) -> Result<(), String> {
@@ -1075,7 +1077,7 @@ impl Expander {
         // Like in `resolve_type`, this name was checked where it was written.
         let unit = if marked { key.0 } else { unit };
         if let Some(interface) = self.interfaces.get(&key) {
-            if !self.reaches(key.0, &key.1, unit) && !interface.public {
+            if !self.reaches(key.0, &key.1, unit, interface.public) {
                 return Err(error(format!("private interface {}", interface.name)));
             }
             let mut interface = interface.clone();
@@ -1097,7 +1099,7 @@ impl Expander {
             return Ok(());
         }
         if let Some(item) = self.enums.get(&key) {
-            if !self.reaches(key.0, &key.1, unit) && !item.public {
+            if !self.reaches(key.0, &key.1, unit, item.public) {
                 return Err(error(format!("private enum {}", item.name)));
             }
             let mut item = item.clone();
@@ -1116,7 +1118,7 @@ impl Expander {
         let Some(class) = self.classes.get(&key) else {
             return Ok(());
         };
-        if !self.reaches(key.0, &key.1, unit) && !class.public {
+        if !self.reaches(key.0, &key.1, unit, class.public) {
             return Err(error(format!("private class {}", class.name)));
         }
         let mut class = class.clone();
@@ -1174,7 +1176,7 @@ impl Expander {
         let Some((owner, function)) = function else {
             return self.method(unit, callee, written, arity);
         };
-        if !self.reaches(owner, &function.name, unit) && !function.public {
+        if !self.reaches(owner, &function.name, unit, function.public) {
             return Err(error("private imported function"));
         }
         // What is left out follows from the arguments of the call.
@@ -1391,7 +1393,7 @@ impl Expander {
             return Err(error("E_GENERIC: an actor cannot be a type argument yet"));
         }
         match self.types.get(&key) {
-            Some(false) if !self.reaches(key.0, &key.1, unit) => {
+            Some(public) if !self.reaches(key.0, &key.1, unit, *public) => {
                 Err(error(format!("private type {written}")))
             }
             Some(_) if ty.args.is_empty() => Ok(placed(key.0, key.1)),
