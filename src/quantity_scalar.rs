@@ -765,6 +765,11 @@ impl<'a> Quantities<'a> {
             self.p.expect(Token::Punct(b')'))?;
             Self::scalar(&lhs)?;
             Self::scalar(&rhs)?;
+            let width = if operation == "div_trunc" {
+                Self::one_integer_type(&lhs, &rhs)?
+            } else {
+                Width::I64
+            };
             if self.strict && rhs.range.has(0) {
                 return Err("E_VERIFY_UNPROVEN: named integer divisor may be zero".into());
             }
@@ -787,13 +792,14 @@ impl<'a> Quantities<'a> {
                 "mod" => Expr::NamedMod(left, right),
                 _ => Expr::Div(left, right),
             })?;
+            let (expr, range) = self.checked_width(expr, range, width)?;
             return self.postfix(
                 Typed {
                     expr,
                     dim: SCALAR,
                     scale: Scale::ONE,
                     range,
-                    width: Width::I64,
+                    width,
                 },
                 false,
                 false,
@@ -894,6 +900,27 @@ impl<'a> Quantities<'a> {
             "E_UNIT_PROFILE: expected quantity expression, binding or earlier private helper"
                 .into(),
         )
+    }
+    /// `Integer.div_trunc` takes two values of one integer type and gives that
+    /// type (atto-spec #1289). A literal takes the type of the other operand.
+    fn one_integer_type(lhs: &Typed, rhs: &Typed) -> Result<Width, String> {
+        let narrow = |literal: &Typed| {
+            if literal.range.contained(I32_LO, I32_HI) {
+                Ok(Width::I32)
+            } else {
+                Err("E_I32_RANGE: literal operand out of range".to_owned())
+            }
+        };
+        match (lhs.width, rhs.width) {
+            (Width::I32, Width::I32) => Ok(Width::I32),
+            (Width::I32, Width::Literal) => narrow(rhs),
+            (Width::Literal, Width::I32) => narrow(lhs),
+            (Width::I32, Width::I64) | (Width::I64, Width::I32) => Err(
+                "E_TYPE: Integer.div_trunc requires two values of one integer type, found i32 and int"
+                    .into(),
+            ),
+            _ => Ok(Width::I64),
+        }
     }
     fn checked_width(
         &mut self,
