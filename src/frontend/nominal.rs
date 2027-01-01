@@ -3150,6 +3150,9 @@ impl TypedValue {
             if matches!(self.ty, Ty::Row(_)) {
                 return Err(error(inverted::ESCAPE));
             }
+            if held::target(&self.value).is_some() && !matches!(expected, Ty::Future(_)) {
+                return Err(held::not_awaited());
+            }
             return Err(error(format!(
                 "type mismatch: expected {expected:?}, found {:?}",
                 self.ty
@@ -5449,6 +5452,9 @@ impl<'d> Checker<'d> {
                 }
             });
         }
+        if held::target(&value.value).is_some() && !matches!(expected, Ty::Future(_)) {
+            return Err(held::not_awaited());
+        }
         Err(error(format!(
             "type mismatch: expected {expected:?}, found {:?}",
             value.ty
@@ -7179,6 +7185,12 @@ impl<'d> Checker<'d> {
                     audit.join(right, skipped);
                 }
                 if lhs.ty != rhs.ty {
+                    if [&lhs, &rhs]
+                        .iter()
+                        .any(|side| held::target(&side.value).is_some())
+                    {
+                        return Err(held::not_awaited());
+                    }
                     return Err(error("binary operand type mismatch"));
                 }
                 if let ("==" | "eq" | "!=" | "neq", Ty::Data(id)) = (op.as_str(), lhs.ty) {

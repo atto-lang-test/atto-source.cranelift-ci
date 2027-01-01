@@ -43,6 +43,13 @@ pub(super) fn discarded() -> String {
     )
 }
 
+pub(super) fn not_awaited() -> String {
+    error(
+        "E_AWAIT: type mismatch: a suspending call gives a Future until it is awaited; \
+         write `await` before it, in a susp function",
+    )
+}
+
 /// The code inside `value`, which runs first, and its direct operands.
 fn parts(value: &mut Value) -> (Option<&mut Vec<Instruction>>, Vec<&mut Value>) {
     let operands: Vec<&mut Value> = match value {
