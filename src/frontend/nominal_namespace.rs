@@ -4,7 +4,106 @@
 //! entry for such a name, so a lookup by file and name needs no other step.
 use super::*;
 
+/// The declarations that a file imports one by one, by local name: the unit that
+/// declares each and its name there.
+#[derive(Clone, Default)]
+pub(super) struct Named {
+    pub(super) types: HashMap<String, (usize, String)>,
+    pub(super) functions: HashMap<String, (usize, String)>,
+}
+impl Named {
+    fn contains(&self, name: &str) -> bool {
+        self.types.contains_key(name) || self.functions.contains_key(name)
+    }
+}
+
+/// Binds `import class Foo as Bar from ...` and the like in `user`.
+pub(super) fn import_one(
+    user: &mut RawUnit,
+    other: &RawUnit,
+    index: usize,
+    import: &LinkedUnit,
+) -> Result<(), String> {
+    let (name, local) = (&import.exported_name, &import.local_name);
+    // The keyword and visibility of each declaration with this name.
+    let mut found: Vec<(&str, bool)> = Vec::new();
+    if import.kind == LinkedImportKind::Function {
+        let functions = other.functions.iter().filter(|f| f.name == *name);
+        found.extend(functions.map(|function| ("fnc", function.public)));
+    } else {
+        found.extend(other.type_keyword(name));
+    }
+    let keyword = match import.kind {
+        LinkedImportKind::Type(keyword) => keyword,
+        _ => "fnc",
+    };
+    match found.first() {
+        Some((actual, _)) if *actual != keyword => {
+            return Err(error(format!(
+                "E_IMPORT_KIND: {name} is not a {keyword}; write `import {actual}`"
+            )));
+        }
+        Some(_) => {}
+        None => {
+            return Err(error(format!(
+                "E_IMPORT: the file declares no {keyword} {name}"
+            )));
+        }
+    }
+    let from = Reach {
+        scope: import.importer_scope.clone(),
+        ..Reach::default()
+    };
+    if !other.reach.shares(name, &from) && !found.iter().any(|(_, public)| *public) {
+        return Err(error(format!("private {keyword} {name}")));
+    }
+    let declared = user.type_keyword(local).is_some()
+        || user
+            .functions
+            .iter()
+            .any(|function| function.name == *local);
+    if declared || local == "main" || generics::is_type_word(local) {
+        return Err(error(format!(
+            "E_DUPLICATE_NAME: the file cannot import {local}, which it already declares or which is reserved"
+        )));
+    }
+    let target = (index, name.clone());
+    let names = match import.kind {
+        LinkedImportKind::Function => &mut user.named.functions,
+        _ => &mut user.named.types,
+    };
+    match names.insert(local.clone(), target) {
+        None => Ok(()),
+        Some(_) => Err(error("duplicate import binding")),
+    }
+}
+
 impl RawUnit {
+    /// The keyword that declares the type `name`, and whether it is public.
+    fn type_keyword(&self, name: &str) -> Option<(&'static str, bool)> {
+        let class = self.classes.iter().find(|class| class.name == name);
+        let interface = self.interfaces.iter().find(|other| other.name == name);
+        let actor = self.actors.iter().find(|actor| actor.name == name);
+        let mut enums = self.enums.iter().map(enums::RawEnum::export);
+        let failure = self.errors.iter().find(|class| class.name() == name);
+        let alias = self.aliases.iter().find(|(alias, _, _)| alias == name);
+        class
+            .map(|class| {
+                (
+                    if class.value_type { "struct" } else { "class" },
+                    class.public,
+                )
+            })
+            .or_else(|| interface.map(|interface| ("interface", interface.public)))
+            .or_else(|| actor.map(|actor| ("actor", actor.public)))
+            .or_else(|| failure.map(|class| ("class", class.public())))
+            .or_else(|| {
+                enums
+                    .find(|item| item.0 == name)
+                    .map(|(_, public)| ("enum", public))
+            })
+            .or_else(|| alias.map(|(_, _, public)| ("type", *public)))
+    }
     /// Whether the file declares a class, interface, enum, actor or error `name`.
     pub(super) fn declares_type(&self, name: &str) -> bool {
         self.classes.iter().any(|class| class.name == name)
@@ -14,12 +113,7 @@ impl RawUnit {
             || self.errors.iter().any(|other| other.name() == name)
     }
     pub(super) fn publishes_type(&self, name: &str) -> bool {
-        let class = self.classes.iter().any(|c| c.name == name && c.public);
-        let interface = self.interfaces.iter().any(|i| i.name == name && i.public);
-        let actor = self.actors.iter().any(|a| a.name == name && a.public);
-        let failure = self.errors.iter().any(|e| e.name() == name && e.public());
-        let item = self.enums.iter().any(|e| e.export() == (name, true));
-        class || interface || actor || failure || item
+        self.type_keyword(name).is_some_and(|(_, public)| public)
     }
 }
 
@@ -31,17 +125,24 @@ pub(super) fn sees(units: &[RawUnit], user: usize, owner: usize, name: &str) -> 
         && !name.starts_with('$')
         && units[owner].reach.shares(name, &units[user].reach)
         && !units[user].imports.contains_key(name)
+        && !units[user].named.contains(name)
 }
 
-/// The unit that declares the type written `name` in `user`; `user` itself when
-/// no other file does.
-pub(super) fn type_home(units: &[RawUnit], user: usize, name: &str) -> usize {
-    if units[user].declares_type(name) {
-        return user;
+/// The unit that declares the type written `name` in `user`, and its name there;
+/// `user` itself when no other file does.
+pub(super) fn type_home(units: &[RawUnit], user: usize, name: &str) -> (usize, String) {
+    if !units[user].declares_type(name) {
+        if let Some(target) = units[user].named.types.get(name) {
+            return target.clone();
+        }
+        let mut owners = 0..units.len();
+        if let Some(owner) = owners
+            .find(|owner| sees(units, user, *owner, name) && units[*owner].declares_type(name))
+        {
+            return (owner, name.to_owned());
+        }
     }
-    (0..units.len())
-        .find(|owner| sees(units, user, *owner, name) && units[*owner].declares_type(name))
-        .unwrap_or(user)
+    (user, name.to_owned())
 }
 
 /// The names a file offers to its namespace, or none for a file with modules.
@@ -56,7 +157,7 @@ pub(crate) fn shared_names(source: &str) -> Result<Vec<String>, String> {
     names.extend(unit.actors.into_iter().map(|actor| actor.name));
     names.extend(unit.errors.iter().map(|class| class.name().to_owned()));
     names.extend(unit.enums.iter().map(|item| item.export().0.to_owned()));
-    names.extend(unit.aliases.into_iter().map(|(name, _)| name));
+    names.extend(unit.aliases.into_iter().map(|(name, _, _)| name));
     names.retain(|name| name != "main" && !unit.reach.internal.contains(name));
     Ok(names)
 }
@@ -98,6 +199,21 @@ impl Declarations {
                 }
             }
         }
+        for (user, unit) in self.units.iter().enumerate() {
+            for (local, (owner, name)) in &unit.named.functions {
+                for ((unit, declared, arity), id) in &self.function_names {
+                    let key = (user, local.clone(), *arity);
+                    let function = &self.functions[*id];
+                    if unit == owner
+                        && declared == name
+                        && !self.function_names.contains_key(&key)
+                        && self.admits((*owner, name, Some(*arity)), user, function.public)
+                    {
+                        found.insert(key, Some(*id));
+                    }
+                }
+            }
+        }
         for (key, id) in found {
             let Some(id) = id else { continue };
             if self.units[key.0].reach.module {
@@ -130,6 +246,18 @@ fn share(
     names: &mut HashMap<(usize, String), usize>,
 ) {
     let declared: Vec<_> = names.iter().map(|(key, id)| (key.clone(), *id)).collect();
+    for (user, unit) in units.iter().enumerate() {
+        for (local, target) in &unit.named.types {
+            if let Some(id) = names.get(target).copied()
+                && !unit.declares_type(local)
+            {
+                names.insert((user, local.clone()), id);
+                if unit.reach.module {
+                    lent.insert((user, local.clone(), None));
+                }
+            }
+        }
+    }
     for ((owner, name), id) in declared {
         for user in 0..units.len() {
             if sees(units, user, owner, &name) && !units[user].declares_type(&name) {

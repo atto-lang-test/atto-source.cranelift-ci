@@ -167,11 +167,11 @@ impl Declarations {
                 None => return Err(error("actor name path")),
             },
         };
-        let home = namespace::type_home(&self.units, owner, name);
+        let (home, declared) = namespace::type_home(&self.units, owner, name);
         let public = self.units[home]
             .actors
             .iter()
-            .any(|actor| actor.name == *name && actor.public);
+            .any(|actor| actor.name == declared && actor.public);
         if !self.admits((owner, name, None), unit, public) {
             return Err(error("private actor"));
         }

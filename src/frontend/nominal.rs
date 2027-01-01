@@ -562,9 +562,11 @@ struct RawUnit {
     targets: Vec<TypeSyntax>,
     /// `T` of every written `InvertedArray<T>`.
     stores: Vec<TypeSyntax>,
-    /// Type aliases, until `alias::expand`.
-    aliases: Vec<(String, TypeSyntax)>,
+    /// Type aliases and whether each is public, until `alias::expand`.
+    aliases: Vec<(String, TypeSyntax, bool)>,
     imports: HashMap<String, usize>,
+    /// Imports of one declaration.
+    named: namespace::Named,
     provider: Option<cli::Provider>,
     uses_http: bool,
 }
@@ -611,7 +613,15 @@ fn is_minimum_magnitude(token: &str) -> bool {
 
 impl Parser {
     fn new(source: &str, imports: &[LinkedUnit]) -> Result<Self, String> {
-        let modules = imports.iter().map(|unit| unit.local_name.as_str());
+        let modules = imports
+            .iter()
+            .filter(|unit| {
+                matches!(
+                    unit.kind,
+                    LinkedImportKind::Module | LinkedImportKind::Namespace
+                )
+            })
+            .map(|unit| unit.local_name.as_str());
         Ok(Self {
             tokens: crate::module_names::normalize(lex(source)?, modules).map_err(error)?,
             at: 0,
@@ -2712,7 +2722,7 @@ impl Parser {
                     }
                     attached.push((actor, fields));
                 } else if self.eat("type") {
-                    aliases.push(self.type_alias("as")?);
+                    aliases.push(self.type_alias("as", public)?);
                 } else if self.eat("enum") {
                     enums.push(self.enumeration(public)?);
                 } else if self.eat("interface") {
@@ -2736,7 +2746,7 @@ impl Parser {
             } else if self.eat("class") {
                 self.class_or_error(public, false, &mut classes, &mut errors)?;
             } else if self.eat("type") {
-                aliases.push(self.type_alias("=")?);
+                aliases.push(self.type_alias("=", public)?);
             } else {
                 let suspends = self.eat("susp");
                 let routine = !self.eat("fnc");
@@ -2849,6 +2859,7 @@ impl Parser {
             stores: std::mem::take(&mut self.stores),
             aliases,
             imports: HashMap::new(),
+            named: namespace::Named::default(),
             provider: None,
         })
     }
@@ -2859,8 +2870,8 @@ struct ModuleGraph {
     units: Vec<RawUnit>,
     paths: HashMap<PathBuf, usize>,
     libraries: HashMap<String, usize>,
-    /// Files that no import names, loaded for their namespace.
-    siblings: HashSet<usize>,
+    /// Files that an import binds as a whole.
+    bound: HashSet<usize>,
 }
 impl ModuleGraph {
     /// Adds the program's file and the modules declared in it. A file module
@@ -2868,6 +2879,7 @@ impl ModuleGraph {
     fn add_root(&mut self, mut root: RawUnit) -> usize {
         for mut module in std::mem::take(&mut root.file_modules) {
             module.imports = root.imports.clone();
+            module.named = root.named.clone();
             module.reach.scope.clone_from(&root.reach.scope);
             let name = module.module.as_ref().map(|(name, _)| name.clone());
             root.imports
@@ -2878,9 +2890,6 @@ impl ModuleGraph {
         self.units.len() - 1
     }
     fn imported(&mut self, unit: &LinkedUnit) -> Result<usize, String> {
-        if unit.kind == LinkedImportKind::Function {
-            return Err(error("nominal module imports only"));
-        }
         if unit.compiler_owned {
             if let Some(index) = self.libraries.get(&unit.exported_name).copied() {
                 return Ok(index);
@@ -2896,7 +2905,7 @@ impl ModuleGraph {
                 _ => None,
             };
             Self::validate_export(&parsed, unit)?;
-            parsed.imports = self.imports(&unit.imports)?;
+            self.bind_imports(&mut parsed, &unit.imports)?;
             let index = self.units.len();
             self.units.push(parsed);
             self.libraries.insert(unit.exported_name.clone(), index);
@@ -2913,7 +2922,7 @@ impl ModuleGraph {
         let module = unit.kind == LinkedImportKind::Module;
         let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(module, false)?;
         Self::validate_export(&parsed, unit)?;
-        parsed.imports = self.imports(&unit.imports)?;
+        self.bind_imports(&mut parsed, &unit.imports)?;
         parsed.reach.scope.clone_from(&unit.scope);
         let index = self.units.len();
         self.units.push(parsed);
@@ -2922,18 +2931,19 @@ impl ModuleGraph {
     }
     /// A namespace import binds one file, so no other imported file may add to
     /// that namespace (atto-spec package-sources-and-authority-v1). Files of the
-    /// program's own namespace, and files loaded for theirs, share one scope.
+    /// program's own namespace, and files loaded for theirs, share one scope. An
+    /// import of one declaration binds no namespace.
     fn check_whole_namespaces(&self, root: usize) -> Result<(), String> {
         for (index, unit) in self.units.iter().enumerate() {
             let own =
                 unit.reach.scope.is_some() && unit.reach.scope == self.units[root].reach.scope;
-            if index == root || unit.module.is_some() || own || self.siblings.contains(&index) {
+            if index == root || unit.module.is_some() || own || !self.bound.contains(&index) {
                 continue;
             }
             if let Some(name) = &unit.namespace
                 && self.units.iter().enumerate().any(|(other, unit)| {
                     other != index
-                        && !self.siblings.contains(&other)
+                        && (other == root || self.bound.contains(&other))
                         && unit.namespace.as_ref() == Some(name)
                 })
             {
@@ -2963,7 +2973,7 @@ impl ModuleGraph {
             let enums = unit.enums.iter().map(|declared| declared.export().0);
             let actors = unit.actors.iter().map(|actor| actor.name.as_str());
             let errors = unit.errors.iter().map(errors::RawError::name);
-            let aliases = unit.aliases.iter().map(|(name, _)| name.as_str());
+            let aliases = unit.aliases.iter().map(|(name, _, _)| name.as_str());
             let types = classes
                 .chain(interfaces)
                 .chain(enums)
@@ -2999,11 +3009,17 @@ impl ModuleGraph {
         })
     }
     fn validate_export(parsed: &RawUnit, unit: &LinkedUnit) -> Result<(), String> {
-        if unit.kind == LinkedImportKind::Namespace {
+        if unit.kind != LinkedImportKind::Module {
             if parsed.module.is_some() || !parsed.file_modules.is_empty() {
                 return Err(error(
-                    "a file that declares modules cannot be imported as a namespace yet",
+                    "only the modules of a file that declares modules can be imported yet",
                 ));
+            }
+            if unit.kind != LinkedImportKind::Namespace {
+                return match unit.expected_namespace.as_deref() {
+                    Some(expected) => Self::check_namespace(parsed, expected),
+                    None => Ok(()),
+                };
             }
             // A file without a header has no name of its own.
             return match &parsed.namespace {
@@ -3024,26 +3040,39 @@ impl ModuleGraph {
         {
             return Err(error("module is missing or private"));
         }
-        if unit.expected_namespace.as_deref().is_some_and(|expected| {
-            let expected = (expected != crate::frontend::DEFAULT_NAMESPACE).then_some(expected);
-            parsed.namespace.as_deref() != expected
-        }) {
+        match unit.expected_namespace.as_deref() {
+            Some(expected) => Self::check_namespace(parsed, expected),
+            None => Ok(()),
+        }
+    }
+    fn check_namespace(parsed: &RawUnit, expected: &str) -> Result<(), String> {
+        let expected = (expected != crate::frontend::DEFAULT_NAMESPACE).then_some(expected);
+        if parsed.namespace.as_deref() != expected {
             return Err(error("package namespace mismatch"));
         }
         Ok(())
     }
-    fn imports(&mut self, imports: &[LinkedUnit]) -> Result<HashMap<String, usize>, String> {
-        let mut bindings = HashMap::new();
+    /// Loads the files that `user` imports and binds the local names.
+    fn bind_imports(&mut self, user: &mut RawUnit, imports: &[LinkedUnit]) -> Result<(), String> {
         for unit in imports {
             let index = self.imported(unit)?;
-            if unit.local_name.starts_with('$') {
-                self.siblings.insert(index);
+            let local = unit.local_name.clone();
+            if matches!(
+                unit.kind,
+                LinkedImportKind::Function | LinkedImportKind::Type(_)
+            ) {
+                namespace::import_one(user, &self.units[index], index, unit)?;
+                continue;
             }
-            if bindings.insert(unit.local_name.clone(), index).is_some() {
+            // No import can spell the name of a file loaded for its namespace.
+            if !local.starts_with('$') {
+                self.bound.insert(index);
+            }
+            if user.imports.insert(local, index).is_some() {
                 return Err(error("duplicate module binding"));
             }
         }
-        Ok(bindings)
+        Ok(())
     }
 }
 
@@ -10607,7 +10636,7 @@ fn checked_root(
         return Err(error("source library has no declarations"));
     }
     targets::wrap_result_main(&mut root);
-    root.imports = graph.imports(imports)?;
+    graph.bind_imports(&mut root, imports)?;
     root.reach.scope = imports.iter().find_map(|unit| unit.importer_scope.clone());
     let mut names: HashSet<&str> = root.imports.keys().map(String::as_str).collect();
     for module in &root.file_modules {
