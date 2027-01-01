@@ -576,7 +576,7 @@ impl Reach {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct RawUnit {
     reach: Reach,
     namespace: Option<String>,
@@ -3233,6 +3233,9 @@ impl ModuleGraph {
                 let line = line.parse().map_err(|_| error("invalid re-export"))?;
                 user.bind_reexport(line, &self.units[index], index)?;
                 continue;
+            }
+            if let Some(path) = &unit.source_identity {
+                user.named.files.extend(self.paths.get(path));
             }
             if matches!(
                 unit.kind,
@@ -10837,6 +10840,7 @@ fn checked_root(
         && root.actors.is_empty()
         && root.functions.is_empty()
         && root.file_modules.is_empty()
+        && root.reexports.is_empty()
     {
         return Err(error("source library has no declarations"));
     }
@@ -10857,6 +10861,10 @@ fn checked_root(
     let root_id = graph.add_root(root)?;
     graph.check_whole_namespaces(root_id)?;
     graph.check_shared_names()?;
+    // A check of a library reads all that it publishes.
+    if require_entry {
+        graph.leave_out_unused(root_id);
+    }
     graph.share_modules();
     let mut pass = |units, answers: &_, found| {
         checked_units(

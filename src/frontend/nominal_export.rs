@@ -360,3 +360,45 @@ impl RawUnit {
             .collect()
     }
 }
+
+impl ModuleGraph {
+    /// Empties the files that only an unused re-export names. They are read and
+    /// their names checked, but a program does not grow with what a library
+    /// publishes. A file that the program needs for its namespace is loaded for
+    /// that, when the program does not compile without it.
+    pub(super) fn leave_out_unused(&mut self, root: usize) {
+        if self.units.iter().all(|unit| unit.reexports.is_empty()) {
+            return;
+        }
+        let mut file_of = HashMap::new();
+        for ((path, _), module) in &self.modules {
+            file_of.extend(self.paths.get(path).map(|file| (*module, *file)));
+        }
+        let mut used = HashSet::new();
+        let mut pending = vec![root];
+        while let Some(at) = pending.pop() {
+            if !used.insert(at) {
+                continue;
+            }
+            let unit = &self.units[at];
+            pending.extend(unit.imports.values());
+            pending.extend(&unit.named.files);
+            let named = unit
+                .named
+                .types
+                .values()
+                .chain(unit.named.functions.values());
+            pending.extend(named.map(|(unit, _)| *unit));
+            // A module sees the other declarations of its file.
+            pending.extend(file_of.get(&at));
+        }
+        for (at, unit) in self.units.iter_mut().enumerate() {
+            if !used.contains(&at) {
+                *unit = RawUnit {
+                    reach: unit.reach.clone(),
+                    ..RawUnit::default()
+                };
+            }
+        }
+    }
+}

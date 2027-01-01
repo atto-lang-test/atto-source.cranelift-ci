@@ -1445,13 +1445,29 @@ fn mentions_declaration(source: &str, used: &HashSet<String>) -> bool {
     })
 }
 
+/// A file of a loaded graph.
+struct Loaded {
+    path: PathBuf,
+    scope: Option<String>,
+    source: String,
+    /// Loaded only because another file publishes names of it. The program may
+    /// still need it for its namespace.
+    published: bool,
+}
+
 /// The files of a loaded graph, each with its namespace and its source.
-fn loaded_files(units: &[LinkedUnit], files: &mut Vec<(PathBuf, Option<String>, String)>) {
+fn loaded_files(units: &[LinkedUnit], published: bool, files: &mut Vec<Loaded>) {
     for unit in units {
+        let published = published || unit.local_name.starts_with("$export");
         if let Some(path) = &unit.source_identity {
-            files.push((path.clone(), unit.scope.clone(), unit.source.clone()));
+            files.push(Loaded {
+                path: path.clone(),
+                scope: unit.scope.clone(),
+                source: unit.source.clone(),
+                published,
+            });
         }
-        loaded_files(&unit.imports, files);
+        loaded_files(&unit.imports, published, files);
     }
 }
 
@@ -1515,16 +1531,17 @@ impl SourceGraph<'_> {
     ) -> Result<Vec<PathBuf>, String> {
         let packages = self.packages;
         let mut files: HashMap<&Path, Vec<Candidate>> = HashMap::new();
-        let mut pending = vec![(
-            entry.to_path_buf(),
-            entry_scope.map(str::to_owned),
-            body.to_owned(),
-        )];
-        loaded_files(units, &mut pending);
-        let mut loaded: HashSet<PathBuf> =
-            pending.iter().map(|(path, _, _)| path.clone()).collect();
+        let mut pending = vec![Loaded {
+            path: entry.to_path_buf(),
+            scope: entry_scope.map(str::to_owned),
+            source: body.to_owned(),
+            published: false,
+        }];
+        loaded_files(units, false, &mut pending);
+        let needed = pending.iter().filter(|file| !file.published);
+        let mut loaded: HashSet<PathBuf> = needed.map(|file| file.path.clone()).collect();
         let mut added = Vec::new();
-        while let Some((_, scope, source)) = pending.pop() {
+        while let Some(Loaded { scope, source, .. }) = pending.pop() {
             let Some(scope) = scope else { continue };
             let Some(package) = std::iter::once(root)
                 .chain(packages.values())
@@ -1591,8 +1608,8 @@ impl SourceGraph<'_> {
                     importer_package: Some(package_name(root)),
                 };
                 let mut new = Vec::new();
-                loaded_files(std::slice::from_ref(&unit), &mut new);
-                new.retain(|(path, _, _)| loaded.insert(path.clone()));
+                loaded_files(std::slice::from_ref(&unit), false, &mut new);
+                new.retain(|file: &Loaded| file.published || loaded.insert(file.path.clone()));
                 pending.extend(new);
                 added.push(file.path.clone());
                 units.push(unit);

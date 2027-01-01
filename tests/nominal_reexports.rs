@@ -240,3 +240,78 @@ fn a_namespace_does_not_hold_the_name_yet() {
         assert!(error.contains(reason), "{main}: {error}");
     }
 }
+
+#[test]
+fn interfaces_and_actors_are_published_too() {
+    let shape = "define pub interface Shape as area(): int; end";
+    let worker = "pub define actor Worker as
+        let int total = 0;
+        receive(ActorMail<int> mail): void using state.write {
+          val int by = mail.value;
+          self.handle_state(critical-write |s| -> { s.total = s.total + by; });
+          return;
+        }
+      end";
+    let library = "export pub interface Shape from './deep/shape.atto';
+                   export pub actor Worker as Adder from './deep/worker.atto';";
+    let others = [("deep/shape.atto", shape), ("deep/worker.atto", worker)];
+    let source = "import interface Shape from pkg \"@acme.demo.tools\";
+        define class Side implements Shape as
+          pub val int n;
+          pub area(): int { return self.n * self.n; }
+        end
+        fnc area(Shape s): int { return s.area(); }
+        pub fnc main(): int { return area(new Side(3)); }";
+    let files = [
+        (".atto.pkg.toml", APP),
+        ("tools/.atto.pkg.toml", TOOLS),
+        ("tools/src/lib.atto", library),
+        ("tools/src/deep/shape.atto", shape),
+        ("tools/src/deep/worker.atto", worker),
+    ];
+    assert_eq!(
+        run_object(compile_package(source, &files).unwrap()),
+        Some(9)
+    );
+    // The small C host of these tests runs no actors, but a program is the same
+    // whether it imports the actor from its own file or a published name.
+    let main = "val w = spawn Adder(); w.send(2); return 0;";
+    let published = package(library, &others, "actor Adder", main).unwrap();
+    let direct = package(worker, &[], "actor Worker as Adder", main).unwrap();
+    assert!(published == direct, "the programs differ");
+}
+
+#[test]
+fn a_program_does_not_grow_with_what_a_library_publishes() {
+    let one = "export pub fnc twice from './x.atto';\n";
+    let others = [
+        ("x.atto", "pub fnc twice(int n): int { return n * 2; }"),
+        (
+            "y.atto",
+            "pub fnc helped(int n): int { return n + helper(); }",
+        ),
+        ("z.atto", "pub fnc helper(): int { return 100; }"),
+    ];
+    let small = package(one, &others, "fnc twice", "return twice(2);").unwrap();
+    let all = format!(
+        "{one}export pub fnc helped from './y.atto';\nexport pub fnc helper from './z.atto';"
+    );
+    let large = package(&all, &others, "fnc twice", "return twice(2);").unwrap();
+    assert!(small == large, "unused names are in the program");
+    // y.atto uses a name of z.atto, which is in its namespace, without an import.
+    let object = package(&all, &others, "fnc helped", "return helped(2);");
+    assert_eq!(run_object(object.unwrap()), Some(102));
+}
+
+#[test]
+fn a_published_module_keeps_the_rest_of_its_file() {
+    let others = [(
+        "two.atto",
+        "define pub module net.http as pub fnc port(): int { return base() + 80; } end
+         define pub module other as pub fnc no(): int { return 0; } end
+         fnc base(): int { return 8000; }",
+    )];
+    let library = "export pub module net.http as web from './two.atto';";
+    let object = package(library, &others, "module web", "return web.port();");
+    assert_eq!(run_object(object.unwrap()), Some(8080));
+}

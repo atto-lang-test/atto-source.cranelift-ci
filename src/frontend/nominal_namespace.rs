@@ -10,6 +10,8 @@ use super::*;
 pub(super) struct Named {
     pub(super) types: HashMap<String, (usize, String)>,
     pub(super) functions: HashMap<String, (usize, String)>,
+    /// Every file that the imports name.
+    pub(super) files: Vec<usize>,
 }
 impl Named {
     fn contains(&self, name: &str) -> bool {
