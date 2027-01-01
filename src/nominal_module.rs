@@ -1,7 +1,9 @@
 //! The object that nominal code is emitted into. For a fuzzer it also gets
 //! calls to the hooks that clang's `-fsanitize-coverage=trace-pc-guard,trace-cmp`
-//! uses, so one runner serves this compiler and atto-llvm. Without that, every
-//! call goes straight through to Cranelift and the object is the ordinary one.
+//! uses, and for a search for races those of `trace-loads,trace-stores`, so one
+//! runner serves this compiler and atto-llvm. Without that, every call goes
+//! straight through to Cranelift and the object is the ordinary one.
+use super::Apart;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::{self, AbiParam, InstBuilder, InstructionData, Type, types};
@@ -23,9 +25,18 @@ struct Fuzz {
     compared: [(Type, FuncId); 4],
 }
 
+/// Called with the address before generated code touches an array itself.
+/// Every other access to an array is a call into the runtime.
+#[derive(Clone, Copy)]
+struct Watch {
+    load: FuncId,
+    store: FuncId,
+}
+
 pub(super) struct ObjectModule {
     inner: cranelift_object::ObjectModule,
     fuzz: Option<Fuzz>,
+    watch: Option<Watch>,
 }
 
 impl ObjectModule {
@@ -33,23 +44,35 @@ impl ObjectModule {
         Self {
             inner: cranelift_object::ObjectModule::new(builder),
             fuzz: None,
+            watch: None,
         }
+    }
+
+    fn hook(&mut self, name: &str, arguments: &[Type]) -> Result<FuncId, String> {
+        let mut signature = self.inner.make_signature();
+        signature
+            .params
+            .extend(arguments.iter().map(|ty| AbiParam::new(*ty).uext()));
+        self.inner
+            .declare_function(name, Linkage::Import, &signature)
+            .map_err(|error| error.to_string())
+    }
+
+    /// From here on every function tells which elements and lengths of arrays
+    /// it loads and stores.
+    pub(super) fn watch_arrays(&mut self) -> Result<(), String> {
+        self.watch = Some(Watch {
+            load: self.hook("__sanitizer_cov_load8", &[types::I64])?,
+            store: self.hook("__sanitizer_cov_store8", &[types::I64])?,
+        });
+        Ok(())
     }
 
     /// From here on every function calls the hooks of a fuzzer.
     pub(super) fn cover(&mut self) -> Result<(), String> {
-        let mut hook = |name: &str, arguments: &[Type]| {
-            let mut signature = self.inner.make_signature();
-            signature
-                .params
-                .extend(arguments.iter().map(|ty| AbiParam::new(*ty).uext()));
-            self.inner
-                .declare_function(name, Linkage::Import, &signature)
-                .map_err(|error| error.to_string())
-        };
-        let reached = hook("__sanitizer_cov_trace_pc_guard", &[types::I64])?;
+        let reached = self.hook("__sanitizer_cov_trace_pc_guard", &[types::I64])?;
         let mut compare = |bytes, ty| {
-            let id = hook(&format!("__sanitizer_cov_trace_cmp{bytes}"), &[ty, ty])?;
+            let id = self.hook(&format!("__sanitizer_cov_trace_cmp{bytes}"), &[ty, ty])?;
             Ok::<_, String>((ty, id))
         };
         let compared = [
@@ -96,6 +119,42 @@ impl ObjectModule {
 
     pub(super) fn finish(self) -> cranelift_object::ObjectProduct {
         self.inner.finish()
+    }
+
+    /// As `instrument`, for the accesses that `Lower::apart` marks.
+    fn watch(&mut self, function: &mut ir::Function) {
+        let Some(watch) = self.watch else { return };
+        let arrays = [Apart::Elements as u32, Apart::Views as u32];
+        let load = self.inner.declare_func_in_func(watch.load, function);
+        let store = self.inner.declare_func_in_func(watch.store, function);
+        let mut cursor = FuncCursor::new(function);
+        while let Some(block) = cursor.next_block() {
+            let mut next = cursor.layout().first_inst(block);
+            while let Some(inst) = next {
+                next = cursor.layout().next_inst(inst);
+                let (hook, address, flags, offset) = match cursor.func.dfg.insts[inst] {
+                    InstructionData::Load {
+                        arg, flags, offset, ..
+                    } => (load, arg, flags, offset),
+                    InstructionData::Store {
+                        args,
+                        flags,
+                        offset,
+                        ..
+                    } => (store, args[1], flags, offset),
+                    _ => continue,
+                };
+                let region = cursor.func.dfg.mem_flags[flags].alias_region();
+                if region.is_some_and(|region| {
+                    arrays.contains(&cursor.func.dfg.alias_regions[region].user_id)
+                }) {
+                    cursor.goto_inst(inst);
+                    let address = cursor.ins().iadd_imm_s(address, i64::from(offset));
+                    cursor.ins().call(hook, &[address]);
+                }
+            }
+            cursor.goto_bottom(block);
+        }
     }
 
     /// The hooks only look: no value of the function changes.
@@ -168,6 +227,7 @@ impl Module for ObjectModule {
         control: &mut ControlPlane,
     ) -> ModuleResult<()> {
         self.instrument(&mut ctx.func);
+        self.watch(&mut ctx.func);
         self.inner
             .define_function_with_control_plane(func, ctx, control)
     }

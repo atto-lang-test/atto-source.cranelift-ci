@@ -20,6 +20,21 @@ Whoever links the object defines them. Two things differ from clang:
 - There is one guard for each block of Cranelift's input, not for each edge, and no
   `__sanitizer_cov_trace_switch`: this compiler turns a `match` into comparisons.
 
+## Array accesses
+
+`emit-race-nominal-object-v1` adds these calls instead, and
+`emit-fuzz-race-nominal-object-v1` adds both kinds. `atto test --race` uses them to
+see which elements of an array a receive read. They are those of clang's
+`trace-loads,trace-stores`:
+
+| Call | When |
+| --- | --- |
+| `__sanitizer_cov_load8(address)` | before an element, or the length, of an array is loaded |
+| `__sanitizer_cov_store8(address)` | before an element is stored |
+
+Clang calls them for every load and store. Here only accesses to arrays in
+generated code have them; all other accesses to arrays are calls into the runtime.
+
 The hooks get copies of values and cannot change the program. Blocks that the
 compiler adds itself, such as depth checks and cleanup, have guards too. The object of
 `emit-hosted-nominal-object-v1` does not change.
