@@ -22,7 +22,7 @@ use turn::Queue;
 pub use turn::TenantTurn;
 pub use types::{ActorTypes, ValueRefused};
 
-const REQUIRED_API_VERSION: u32 = 10;
+const REQUIRED_API_VERSION: u32 = 11;
 
 macro_rules! codes {
     ($(#[$doc:meta])* $name:ident { $($(#[$about:meta])* $variant:ident = $code:literal),+ $(,)? }) => {
@@ -91,6 +91,30 @@ pub enum CoreScheduling {
     Required,
 }
 
+codes! {
+    /// What a processor learned about branches from one tenant can steer what it runs ahead of time for the next one.
+    Predictors {
+        /// The host was not asked to prevent it.
+        NotAsked = 0,
+        /// The processor forgets it before another tenant runs there.
+        Flushed = 1,
+        /// There is no kernel module, no permission to use it, or fewer free cores than carriers.
+        Unavailable = 3,
+    }
+}
+
+/// Whether a processor forgets what it learned about branches between two tenants. This needs Linux with the kernel module in
+/// `tools/tenant-vm/kernel` of `atto-source.llvm`, and a free core for each carrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PredictorFlush {
+    #[default]
+    Off,
+    /// [`TenantVmHost::predictors`] says whether it worked.
+    IfPossible,
+    /// The host does not start if it would be [`Predictors::Unavailable`].
+    Required,
+}
+
 /// Who vouches for a guest. The default is the one that is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GuestTrust {
@@ -106,7 +130,8 @@ pub enum GuestTrust {
 pub enum Error {
     /// The library is older than this crate needs.
     CoreTooOld(u32),
-    /// Too few carriers or tenants, the core could not start its threads, or [`CoreScheduling::Required`] is not possible.
+    /// Too few carriers or tenants, the core could not start its threads, or [`CoreScheduling::Required`] or
+    /// [`PredictorFlush::Required`] is not possible.
     HostNotStarted,
     UntrustedGuest,
     /// The file is not a guest library with that SHA-256.
@@ -319,6 +344,16 @@ impl TenantVmHost {
         max_tenants: u32,
         core_scheduling: CoreScheduling,
     ) -> Result<Self, Error> {
+        Self::with_protection(carriers, max_tenants, core_scheduling, PredictorFlush::Off)
+    }
+
+    /// As [`Self::new`].
+    pub fn with_protection(
+        carriers: u32,
+        max_tenants: u32,
+        core_scheduling: CoreScheduling,
+        predictor_flush: PredictorFlush,
+    ) -> Result<Self, Error> {
         let version = unsafe { ffi::ores_vm_c_api_version() };
         if version < REQUIRED_API_VERSION {
             return Err(Error::CoreTooOld(version));
@@ -327,7 +362,8 @@ impl TenantVmHost {
             carriers,
             max_vms: max_tenants,
             core_scheduling: core_scheduling as u32,
-            reserved: [0; 5],
+            predictor_flush: predictor_flush as u32,
+            reserved: [0; 4],
         };
         let host = unsafe { ffi::atto_vm_c_host_new(&options) };
         if host.is_null() {
@@ -342,6 +378,11 @@ impl TenantVmHost {
     /// As it was when the host started.
     pub fn beside_guests(&self) -> BesideGuests {
         BesideGuests::from_code(unsafe { ffi::atto_vm_c_core_scheduling(self.0.raw) })
+    }
+
+    /// As it was when the host started. If a flush fails later, the process ends.
+    pub fn predictors(&self) -> Predictors {
+        Predictors::from_code(unsafe { ffi::atto_vm_c_predictor_flush(self.0.raw) })
     }
 
     /// Admits a lowered guest library by its SHA-256. Loading a library already runs its code, so an untrusted one is

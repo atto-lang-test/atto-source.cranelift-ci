@@ -1,4 +1,4 @@
-//! `TenantVmCApi.h`, version 10.
+//! `TenantVmCApi.h`, version 11.
 use crate::{TenantLimits, TenantUsage, Upgraded};
 use std::ffi::{c_char, c_void};
 
@@ -9,7 +9,8 @@ pub struct HostOptions {
     pub carriers: u32,
     pub max_vms: u32,
     pub core_scheduling: u32,
-    pub reserved: [u32; 5],
+    pub predictor_flush: u32,
+    pub reserved: [u32; 4],
 }
 
 #[link(name = "tenantvm")]
@@ -17,6 +18,7 @@ unsafe extern "C" {
     pub fn ores_vm_c_api_version() -> u32;
     pub fn atto_vm_c_host_new(options: *const HostOptions) -> Raw;
     pub fn atto_vm_c_core_scheduling(host: Raw) -> i32;
+    pub fn atto_vm_c_predictor_flush(host: Raw) -> i32;
     pub fn ores_vm_c_host_free(host: Raw);
     pub fn ores_vm_c_guest_load(path: *const c_char, sha256: *const c_char) -> Raw;
     pub fn ores_vm_c_guest_free(guest: Raw);
