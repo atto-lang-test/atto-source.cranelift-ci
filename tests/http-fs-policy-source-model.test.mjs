@@ -60,7 +60,7 @@ test('FS size, range, replacement and append arithmetic across signed boundaries
   }
 });
 test('mutating the copy budget predicate is detected', () => {
-  const original = 'return source_bytes <= tenant_limit - tenant_used;';
+  const original = 'return source_bytes <= quota_limit - quota_used;';
   assert.ok(source.includes(original));
   assert.equal(model(source).fs_copy_fits_budget(4n,0n,3n,5n,6n), false);
   assert.equal(model(source.replace(original,'return true;')).fs_copy_fits_budget(4n,0n,3n,5n,6n), true);

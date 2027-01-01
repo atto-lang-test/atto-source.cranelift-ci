@@ -3,11 +3,17 @@
 //!
 //! Every type here may be used from any thread. A tenant keeps its host running, and an actor keeps its tenant's
 //! handle, so they can be dropped in any order.
+mod deploy;
 mod ffi;
+mod files;
+mod http;
 mod turn;
 mod types;
 
+pub use deploy::{DeployEndpoint, DeployStore, TenantDeploy};
 use ffi::Raw;
+pub use files::{FileGrant, FileScopes, TenantFiles};
+pub use http::{HttpGrant, HttpScopes, TenantHttp};
 use std::ffi::CString;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
@@ -16,14 +22,14 @@ use turn::Queue;
 pub use turn::TenantTurn;
 pub use types::{ActorTypes, ValueRefused};
 
-const REQUIRED_API_VERSION: u32 = 4;
+const REQUIRED_API_VERSION: u32 = 11;
 
 macro_rules! codes {
-    ($(#[$doc:meta])* $name:ident { $($variant:ident = $code:literal),+ $(,)? }) => {
+    ($(#[$doc:meta])* $name:ident { $($(#[$about:meta])* $variant:ident = $code:literal),+ $(,)? }) => {
         $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum $name {
-            $($variant,)+
+            $($(#[$about])* $variant,)+
             /// A code that is newer than this crate.
             Unknown(i32),
         }
@@ -46,7 +52,8 @@ codes! {
         StaleHandle = 6, ForeignHandle = 7, NotRunning = 8, Busy = 9, PayloadTooLarge = 10, ActorQuota = 11,
         UnknownActor = 12, ActorStopping = 13, MailboxFull = 14, HeapBudget = 15, BadKind = 16, GuestError = 17,
         ReplyTooLarge = 18, TenantFailed = 19, HostClosed = 20, SignalHandlerLost = 21, ActorRestarted = 22,
-        ActorTerminated = 23, ConfidentialComputeUnavailable = 24,
+        ActorTerminated = 23, ConfidentialComputeUnavailable = 24, NoContract = 25, InterfaceChanged = 26,
+        StateChanged = 27,
     }
 }
 codes! {
@@ -55,6 +62,57 @@ codes! {
         None = 0, MemoryFault = 1, WildAccess = 2, StackOverflow = 3, Trap = 4, TurnDeadline = 5, CpuBudget = 6,
         HostKill = 7, HostClosed = 8,
     }
+}
+
+codes! {
+    /// What can run on the other hardware thread of a core while a guest runs on it. Two such threads share caches, so one can
+    /// measure what the other does.
+    BesideGuests {
+        /// The host was not asked to prevent it.
+        NotAsked = 0,
+        /// Nothing.
+        Nothing = 1,
+        /// This machine shows no core with two hardware threads. A virtual machine may hide that it has them.
+        NotNeeded = 2,
+        /// Anything, and the system cannot prevent it.
+        Unavailable = 3,
+    }
+}
+
+/// Whether the other hardware thread of a core stays idle while a guest runs. Linux 5.14 and later can do it, at the price of
+/// throughput.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CoreScheduling {
+    #[default]
+    Off,
+    /// [`TenantVmHost::beside_guests`] says whether it worked.
+    IfPossible,
+    /// The host does not start if it would be [`BesideGuests::Unavailable`].
+    Required,
+}
+
+codes! {
+    /// What a processor learned about branches from one tenant can steer what it runs ahead of time for the next one.
+    Predictors {
+        /// The host was not asked to prevent it.
+        NotAsked = 0,
+        /// The processor forgets it before another tenant runs there.
+        Flushed = 1,
+        /// There is no kernel module, no permission to use it, or fewer free cores than carriers.
+        Unavailable = 3,
+    }
+}
+
+/// Whether a processor forgets what it learned about branches between two tenants. This needs Linux with the kernel module in
+/// `tools/tenant-vm/kernel` of `atto-source.llvm`, and a free core for each carrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PredictorFlush {
+    #[default]
+    Off,
+    /// [`TenantVmHost::predictors`] says whether it worked.
+    IfPossible,
+    /// The host does not start if it would be [`Predictors::Unavailable`].
+    Required,
 }
 
 /// Who vouches for a guest. The default is the one that is refused.
@@ -72,11 +130,16 @@ pub enum GuestTrust {
 pub enum Error {
     /// The library is older than this crate needs.
     CoreTooOld(u32),
-    /// Too few carriers or tenants, or the core could not start its threads.
+    /// Too few carriers or tenants, the core could not start its threads, or [`CoreScheduling::Required`] or
+    /// [`PredictorFlush::Required`] is not possible.
     HostNotStarted,
     UntrustedGuest,
     /// The file is not a guest library with that SHA-256.
     NotThatGuest,
+    /// A grant that is not valid, or for an actor that takes no such requests. Says why.
+    GrantRefused(String),
+    /// The endpoint for `atto-deploy`, its store or the name of a program cannot be used. Says why.
+    DeployRefused(String),
     /// The core refused.
     Refused(Status),
 }
@@ -92,6 +155,7 @@ impl fmt::Display for Error {
                 "untrusted guests are refused until the tenant-VM core has passed its security review",
             ),
             Self::NotThatGuest => f.write_str("not a guest library with that SHA-256"),
+            Self::GrantRefused(why) | Self::DeployRefused(why) => f.write_str(why),
             Self::Refused(status) => write!(f, "the tenant-VM core refused: {status}"),
         }
     }
@@ -189,6 +253,36 @@ pub struct TenantUsage {
 }
 const _: () = assert!(size_of::<TenantLimits>() == 64 && size_of::<TenantUsage>() == 80);
 
+/// What an upgrade did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)] // the start of AttoVmCUpgrade
+pub struct Upgraded {
+    /// 1 for the guest that the tenant was opened with, and one more with each upgrade.
+    pub code_generation: u64,
+    /// Actors that now run the new code.
+    pub switched: u64,
+    /// Actors without state to take over, as `main`. They run the old code until they end.
+    pub left: u64,
+}
+
+/// An upgrade that did not happen. The tenant goes on with the code it had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpgradeRefused {
+    pub status: Status,
+    /// For [`Status::InterfaceChanged`] and [`Status::StateChanged`], the first actor kind in the way.
+    pub kind: Option<u32>,
+}
+impl fmt::Display for UpgradeRefused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the upgrade was refused: {}", self.status)?;
+        match self.kind {
+            Some(kind) => write!(f, ", because of actor kind {kind}"),
+            None => Ok(()),
+        }
+    }
+}
+impl std::error::Error for UpgradeRefused {}
+
 // Each owner below holds a live pointer from the matching C function until its `drop`, and the `Arc`s keep a parent
 // alive for as long as its children. That is what the C API asks for, and it allows every handle on any thread.
 struct HostOwner {
@@ -241,11 +335,37 @@ pub struct TenantVmHost(Arc<HostOwner>);
 impl TenantVmHost {
     /// `carriers` threads run guests, and `max_tenants` can be open at once.
     pub fn new(carriers: u32, max_tenants: u32) -> Result<Self, Error> {
+        Self::with_core_scheduling(carriers, max_tenants, CoreScheduling::Off)
+    }
+
+    /// As [`Self::new`].
+    pub fn with_core_scheduling(
+        carriers: u32,
+        max_tenants: u32,
+        core_scheduling: CoreScheduling,
+    ) -> Result<Self, Error> {
+        Self::with_protection(carriers, max_tenants, core_scheduling, PredictorFlush::Off)
+    }
+
+    /// As [`Self::new`].
+    pub fn with_protection(
+        carriers: u32,
+        max_tenants: u32,
+        core_scheduling: CoreScheduling,
+        predictor_flush: PredictorFlush,
+    ) -> Result<Self, Error> {
         let version = unsafe { ffi::ores_vm_c_api_version() };
         if version < REQUIRED_API_VERSION {
             return Err(Error::CoreTooOld(version));
         }
-        let host = unsafe { ffi::ores_vm_c_host_new(carriers, max_tenants) };
+        let options = ffi::HostOptions {
+            carriers,
+            max_vms: max_tenants,
+            core_scheduling: core_scheduling as u32,
+            predictor_flush: predictor_flush as u32,
+            reserved: [0; 4],
+        };
+        let host = unsafe { ffi::atto_vm_c_host_new(&options) };
         if host.is_null() {
             return Err(Error::HostNotStarted);
         }
@@ -253,6 +373,16 @@ impl TenantVmHost {
             raw: host,
             queue: OnceLock::new(),
         })))
+    }
+
+    /// As it was when the host started.
+    pub fn beside_guests(&self) -> BesideGuests {
+        BesideGuests::from_code(unsafe { ffi::atto_vm_c_core_scheduling(self.0.raw) })
+    }
+
+    /// As it was when the host started. If a flush fails later, the process ends.
+    pub fn predictors(&self) -> Predictors {
+        Predictors::from_code(unsafe { ffi::atto_vm_c_predictor_flush(self.0.raw) })
     }
 
     /// Admits a lowered guest library by its SHA-256. Loading a library already runs its code, so an untrusted one is
@@ -342,6 +472,42 @@ impl TenantVm {
         }))
     }
 
+    /// Gives its actors the code of another guest. They keep their references, their waiting messages and the state of
+    /// their last turn, and a later call with the earlier guest goes back.
+    ///
+    /// No turn of this tenant starts from now on, and this blocks up to `patience` for those that run. If that is not
+    /// enough, the status is [`Status::Busy`]. Other tenants do not wait.
+    ///
+    /// If an actor's messages changed, its old code first handles what waits for it, up to the last message that `next`
+    /// does not take. That is part of `patience` too. Meanwhile a call gets [`Status::InterfaceChanged`] for a message
+    /// that `next` does not take, and [`Status::MailboxFull`] for one that only `next` takes. Afterwards those actors need
+    /// the [`ActorTypes`] of `next`.
+    pub fn upgrade(
+        &self,
+        next: &TenantGuest,
+        patience: Duration,
+    ) -> Result<Upgraded, UpgradeRefused> {
+        let patience_ms = u32::try_from(patience.as_millis()).unwrap_or(u32::MAX);
+        let mut result = ffi::UpgradeResult::default();
+        let status = Status::from_code(unsafe {
+            ffi::atto_vm_c_upgrade(
+                self.0.host.raw,
+                self.0.raw,
+                next.0.0,
+                patience_ms,
+                &mut result,
+            )
+        });
+        match status {
+            Status::Ok => Ok(result.done),
+            Status::InterfaceChanged | Status::StateChanged => Err(UpgradeRefused {
+                status,
+                kind: Some(result.kind),
+            }),
+            _ => Err(UpgradeRefused { status, kind: None }),
+        }
+    }
+
     /// What it has used so far. Still answers after the tenant has ended, and can wait for a moment while it ends.
     pub fn usage(&self) -> Result<TenantUsage, Error> {
         let mut usage = TenantUsage::default();
@@ -350,6 +516,14 @@ impl TenantVm {
             Status::Ok => Ok(usage),
             status => Err(Error::Refused(status)),
         }
+    }
+
+    /// Blocks until the tenant has nothing to do, or has ended: no turn runs, no message waits, and no request is open
+    /// at a service. False if that takes longer than the timeout.
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let timeout = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+        let status = unsafe { ffi::ores_vm_c_wait_idle(self.0.host.raw, self.0.raw, timeout) };
+        Status::from_code(status) == Status::Ok
     }
 
     /// Ends the tenant now, also in the middle of a turn. Does not wait.

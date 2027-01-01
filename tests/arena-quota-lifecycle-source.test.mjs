@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 const pins={
- 'core/arena_limits':'3ae9beff5871758b77ed2dfd8ee6e28971dea4bf',
+ 'core/arena_limits':'541e158913935647d9032a55f24e75a7a6ddde97',
  'alloc/arena_lifecycle':'1e95189c87762a4698f6da2a040dbacd2b14a7fa'
 };
 for(const [path,pin] of Object.entries(pins))test('exact reference '+path,()=>{
