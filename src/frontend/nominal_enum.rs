@@ -1113,6 +1113,13 @@ impl Checker<'_> {
             return Ok(false);
         }
         let takes = subject.access == Access::Own;
+        // A payload that has to be awaited, joined or closed would be dropped by
+        // an arm that does not name it.
+        if takes && !self.declarations.enum_owns(subject.ty) {
+            return Err(error(
+                "E_TYPE: this match requires int, bool, String, enum, or nested Option and Result payloads, or ones that an arm can own",
+            ));
+        }
         if !takes && self.match_lender(subject).is_none() {
             return Err(error("E_BORROW: this match reads a value without an owner"));
         }
