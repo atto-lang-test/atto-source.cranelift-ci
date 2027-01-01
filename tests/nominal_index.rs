@@ -134,7 +134,7 @@ pub fnc main(): int { val w = spawn Worker(); w.send(1); return 0; }
 #[test]
 fn suspending_and_failing_actors_have_facts() {
     let source = "define actor Worker as
-  let int total = 0;
+  state { let int total = 0; }
   on_start(): void using state.write { self.handle_state(critical-write |s| -> { s.total = 1; }); }
   susp receive(ActorMail<bool> mail): void {
     if mail.value { panic! new Error(\"stop\"); }

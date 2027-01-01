@@ -1137,14 +1137,16 @@ fn parse_actor(source: &str) -> Result<ActorDecl, String> {
     let actor_type = c.ident()?;
     c.expect_word("as")?;
     let mut fields: Vec<FieldDecl> = Vec::new();
-    loop {
-        let mutable = if c.word("let") {
-            true
-        } else if c.word("val") {
-            false
-        } else {
-            break;
-        };
+    if c.word("let") || c.word("val") {
+        return Err("E_ACTOR_FIELD: an actor keeps its fields in a state block: state { let int count = 0; }".into());
+    }
+    c.expect_word("state")?;
+    c.expect_punct(b'{')?;
+    while !c.punct(b'}') {
+        let mutable = c.word("let");
+        if !mutable {
+            c.expect_word("val")?;
+        }
         c.expect_word("int")?;
         let name = c.ident()?;
         if name == "value" || name == "main" {
