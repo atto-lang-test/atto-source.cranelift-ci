@@ -161,7 +161,7 @@ fn loans_as_interfaces_keep_the_rules_of_loans() {
         let source = with(&format!(
             "fnc two(mut Source a, mut Source b): int {{ return a.next() + b.next(); }}
              fnc mixed(mut Source a, Source b): int {{ return a.next() + b.left(); }}
-             fnc keep(take! Source s): int {{ return s.left(); }}
+             fnc keep(rebind Source s): int {{ return s.left(); }}
              fnc hold(mut Source s): Source {{ return s; }}
              pub fnc main(): int {{ {body} }}"
         ));
