@@ -292,7 +292,7 @@ struct Parameter {
 struct RawField {
     name: String,
     ty: TypeSyntax,
-    public: bool,
+    public: Visibility,
     mutable: bool,
     writable_ref: bool,
     init: Option<Expr>,
@@ -304,7 +304,7 @@ struct RawClass {
     type_parameters: Vec<generics::TypeParameter>,
     /// A concrete copy of a generic class.
     copy: bool,
-    public: bool,
+    public: Visibility,
     /// Declared as a struct: built by a field literal, never by `new`.
     value_type: bool,
     /// Declared `inverted`: collections of it are stored in columns.
@@ -320,7 +320,7 @@ struct RawInterface {
     name: String,
     /// Not empty only for a generic interface, like `RawClass::type_parameters`.
     type_parameters: Vec<generics::TypeParameter>,
-    public: bool,
+    public: Visibility,
     parents: Vec<TypeSyntax>,
     methods: Vec<RawInterfaceMethod>,
 }
@@ -333,7 +333,7 @@ struct RawInterfaceMethod {
 }
 #[derive(Clone)]
 struct RawConstructor {
-    public: bool,
+    public: Visibility,
     /// Written `private`: only the class itself may call it.
     class_only: bool,
     params: Vec<Parameter>,
@@ -348,7 +348,7 @@ struct RawFunction {
     copy: bool,
     type_parameter: Option<String>,
     lifetimes: Vec<String>,
-    public: bool,
+    public: Visibility,
     receiver: Receiver,
     routine: bool,
     suspends: bool,
@@ -361,7 +361,7 @@ struct RawFunction {
 #[derive(Clone)]
 struct RawActor {
     name: String,
-    public: bool,
+    public: Visibility,
     contract: Option<(TypeSyntax, TypeSyntax)>,
     pipe_contract: Option<(TypeSyntax, TypeSyntax)>,
     isolated: bool,
@@ -527,11 +527,23 @@ fn fails(statement: &Stmt) -> bool {
     }
 }
 
+/// Who may use a declaration or a member, besides its own file or class.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Visibility {
+    /// No keyword: for a top-level declaration, the files of the namespace.
+    Private,
+    /// `pub[pkg]`: the files of the package.
+    Package,
+    /// `pub`.
+    Public,
+}
+
 /// Which other files of its namespace may use a file's declarations.
 #[derive(Clone, Default)]
 struct Reach {
     /// The namespace with its package. `None` is a file on its own.
     scope: Option<String>,
+    package: Option<String>,
     /// The members of a module need `pub`, whoever asks.
     module: bool,
     /// Top-level declarations written `internal`.
@@ -547,6 +559,18 @@ impl Reach {
             && self.scope.is_some()
             && self.scope == with.scope
             && !self.internal.contains(name)
+    }
+    /// Whether `user` may use the top-level `name` of this file.
+    fn admits(&self, name: &str, visibility: Visibility, user: &Reach) -> bool {
+        self.opens(visibility, user) || self.shares(name, user)
+    }
+    /// Whether `visibility` opens a declaration of this file to `user`.
+    fn opens(&self, visibility: Visibility, user: &Reach) -> bool {
+        match visibility {
+            Visibility::Private => false,
+            Visibility::Package => self.package.is_some() && self.package == user.package,
+            Visibility::Public => true,
+        }
     }
 }
 
@@ -570,7 +594,7 @@ struct RawUnit {
     /// `T` of every written `InvertedArray<T>`.
     stores: Vec<TypeSyntax>,
     /// Type aliases and whether each is public, until `alias::expand`.
-    aliases: Vec<(String, TypeSyntax, bool)>,
+    aliases: Vec<(String, TypeSyntax, Visibility)>,
     imports: HashMap<String, usize>,
     /// Imports of one declaration.
     named: namespace::Named,
@@ -1357,6 +1381,9 @@ impl Parser {
                 value = owner;
                 continue;
             }
+            if self.variant_clause(&mut value)? {
+                continue;
+            }
             if let Some(arguments) = self.call_type_arguments(&value) {
                 value = Expr::Generic(Box::new(value), arguments);
             }
@@ -2114,7 +2141,7 @@ impl Parser {
     fn function(
         &mut self,
         name: String,
-        public: bool,
+        public: Visibility,
         method: bool,
         routine: bool,
     ) -> Result<RawFunction, String> {
@@ -2214,7 +2241,7 @@ impl Parser {
             body,
         })
     }
-    fn class(&mut self, public: bool) -> Result<RawClass, String> {
+    fn class(&mut self, public: Visibility) -> Result<RawClass, String> {
         let name = self.name()?;
         errors::reserved(&name)?;
         self.cover_type(Some(("class", &name)));
@@ -2240,8 +2267,8 @@ impl Parser {
         let mut constructor = None;
         while !self.eat("end") {
             let member = self.at;
-            let member_public = self.eat("pub");
-            let class_only = !member_public && self.eat("private");
+            let member_public = self.visibility()?;
+            let class_only = member_public == Visibility::Private && self.eat("private");
             if matches!(self.peek(), "val" | "final" | "let") {
                 let mutable = self.eat("let");
                 let permits_mut = mutable || self.eat("val");
@@ -2346,7 +2373,7 @@ impl Parser {
             extends,
         })
     }
-    fn interface(&mut self, public: bool) -> Result<RawInterface, String> {
+    fn interface(&mut self, public: Visibility) -> Result<RawInterface, String> {
         let name = self.name()?;
         errors::reserved(&name)?;
         let type_parameters = self.type_parameters()?;
@@ -2394,7 +2421,7 @@ impl Parser {
             methods,
         })
     }
-    fn actor(&mut self, public: bool) -> Result<RawActor, String> {
+    fn actor(&mut self, public: Visibility) -> Result<RawActor, String> {
         let isolated = self.eat("isolated");
         let serial = if isolated { false } else { self.eat("serial") };
         let unary = !isolated && !serial && self.eat("unary");
@@ -2641,10 +2668,27 @@ impl Parser {
             )),
         }
     }
+    /// `pub`, `pub[pkg]` or nothing.
+    fn visibility(&mut self) -> Result<Visibility, String> {
+        if !self.eat("pub") {
+            return Ok(Visibility::Private);
+        }
+        if matches!(self.peek(), "[" | "(") {
+            let package = self.eat("[") && self.eat("pkg") && self.eat("]");
+            return package.then_some(Visibility::Package).ok_or_else(|| {
+                error("E_VISIBILITY: only `pub` and `pub[pkg]` are visibility keywords")
+            });
+        }
+        Ok(Visibility::Public)
+    }
     fn at_module(&self) -> bool {
         let word = |offset| self.tokens.get(self.at + offset).map(String::as_str);
-        word(0) == Some("define")
-            && (word(1) == Some("module") || (word(1) == Some("pub") && word(2) == Some("module")))
+        let marker = match (word(1), word(2)) {
+            (Some("pub"), Some("[")) => 4,
+            (Some("pub"), _) => 1,
+            _ => 0,
+        };
+        word(0) == Some("define") && word(1 + marker) == Some("module")
     }
     fn unit_body(&mut self, module: bool, allow_library: bool) -> Result<RawUnit, String> {
         let namespace_header = if self.eat("use") {
@@ -2670,11 +2714,12 @@ impl Parser {
                 return Err(error("a compiler library must start with its module"));
             }
             self.need("define")?;
-            let public = self.eat("pub");
+            let public = self.visibility()?;
             self.need("module")?;
             let name = self.name()?;
             self.need("as")?;
-            Some((name, public))
+            // Every file of the package may use a plain module as well.
+            Some((name, public == Visibility::Public))
         } else {
             None
         };
@@ -2716,7 +2761,7 @@ impl Parser {
             if module.is_none() && self.eat("internal") {
                 internal.insert(self.internal_name()?);
             }
-            let mut public = self.eat("pub");
+            let mut public = self.visibility()?;
             if self.eat("declare") {
                 self.need("actor")?;
                 declared.push(self.name()?);
@@ -2728,7 +2773,7 @@ impl Parser {
                 grouped.extend(block.first().map(|method| method.owner.clone()));
                 methods.extend(block);
             } else if self.eat("define") {
-                public |= self.eat("pub");
+                public = public.max(self.visibility()?);
                 if self.eat("state") {
                     self.need("on")?;
                     self.need("actor")?;
@@ -2868,6 +2913,7 @@ impl Parser {
         Ok(RawUnit {
             reach: Reach {
                 scope: None,
+                package: None,
                 module: module.is_some(),
                 internal,
             },
@@ -2960,6 +3006,7 @@ impl ModuleGraph {
         Self::validate_export(&parsed, (modules, exported), unit)?;
         self.bind_imports(&mut parsed, &unit.imports)?;
         parsed.reach.scope.clone_from(&unit.scope);
+        parsed.reach.package.clone_from(&unit.package);
         for mut inner in std::mem::take(&mut parsed.file_modules) {
             inner.namespace.clone_from(&parsed.namespace);
             let Some((name, _)) = inner.module.clone() else {
@@ -2988,6 +3035,7 @@ impl ModuleGraph {
         module.imports = file.imports.clone();
         module.named = file.named.clone();
         module.reach.scope.clone_from(&file.reach.scope);
+        module.reach.package.clone_from(&file.reach.package);
         let index = self.units.len();
         if let Some((name, _)) = &module.module
             && file.imports.insert(name.clone(), index).is_some()
@@ -3716,13 +3764,13 @@ impl TypedValue {
 struct Field {
     name: String,
     ty: Ty,
-    public: bool,
+    public: Visibility,
     mutable: bool,
     writable_ref: bool,
     init: Option<Expr>,
 }
 struct Interface {
-    public: bool,
+    public: Visibility,
     /// Every interface this one extends, directly or not.
     ancestors: Vec<usize>,
     methods: HashMap<(String, usize), InterfaceMethod>,
@@ -3748,7 +3796,7 @@ impl InterfaceMethod {
 struct Class {
     name: String,
     unit: usize,
-    public: bool,
+    public: Visibility,
     value_type: bool,
     inverted: bool,
     /// The class behind `InvertedArray` of this one.
@@ -3825,7 +3873,7 @@ struct Signature {
     unit: usize,
     owner: Option<usize>,
     constructor: Option<usize>,
-    public: bool,
+    public: Visibility,
     routine: bool,
     suspends: bool,
     actor: Option<usize>,
@@ -4513,7 +4561,7 @@ impl Declarations {
                 || self.units.len() != 1
                 || self.units[unit].module.is_some()
                 || function.name.starts_with('$')
-                || (owner.is_none() && function.public)
+                || (owner.is_none() && function.public != Visibility::Private)
             {
                 return Err(error(
                     "E_LIFETIME: elided field result requires a synchronous single-file checked callable",
@@ -4524,7 +4572,7 @@ impl Declarations {
                 .map(Some);
         }
         if owner.is_some()
-            || function.public
+            || function.public != Visibility::Private
             || function.routine
             || function.suspends
             || function.static_method
@@ -4643,7 +4691,7 @@ impl Declarations {
         if !matches!(receiver.as_ref(), Expr::Name(name) if name == origin)
             || !self.classes[parent_class].fields.iter().any(|candidate| {
                 candidate.name == *field
-                    && (candidate.public || owner == Some(parent_class))
+                    && (candidate.public == Visibility::Public || owner == Some(parent_class))
                     && candidate.ty == result
             })
         {
@@ -4845,7 +4893,7 @@ impl Declarations {
         // Arbitrary generic members, owned generic returns and generic
         // module exports still require their own effect/type contracts.
         if owner.is_some()
-            || function.public
+            || function.public != Visibility::Private
             || function.routine
             || function.suspends
             || function.static_method
@@ -5775,7 +5823,7 @@ impl Declarations {
                 } else {
                     Loan::Borrow
                 };
-                if !implementation.public
+                if implementation.public != Visibility::Public
                     || implementation.params.first().map(|param| param.loan) != Some(receiver)
                     || implementation.result != contract.result
                     || implementation.params[1..]
@@ -7348,7 +7396,7 @@ impl<'d> Checker<'d> {
             .enumerate()
             .find(|(_, candidate)| candidate.name == field)
             .ok_or_else(|| error("E_LIFETIME: unknown immediate result field"))?;
-        if !selected.public || selected.ty != Ty::Int {
+        if selected.public != Visibility::Public || selected.ty != Ty::Int {
             return Err(error(
                 "E_LIFETIME: result permits only an immediate public int field read",
             ));
@@ -7801,7 +7849,10 @@ impl<'d> Checker<'d> {
                     // Like a function, a constructor without `pub` belongs to its module.
                     let own_module = signature.unit == self.signature.unit
                         && !self.declarations.class_only_constructors.contains(&class);
-                    if !signature.public && !own_module && self.signature.owner != Some(class) {
+                    if !self.opens(signature.public, signature.unit)
+                        && !own_module
+                        && self.signature.owner != Some(class)
+                    {
                         return Err(error("private explicit constructor"));
                     }
                     if arguments.len() != signature.params.len() {
@@ -7987,7 +8038,8 @@ impl<'d> Checker<'d> {
                             .ok_or_else(|| error("unknown moved field"))?;
                         let binding = Self::local(scope, name)?;
                         if !field.ty.owner()
-                            || (!field.public && self.signature.owner != Some(class))
+                            || (self.signature.owner != Some(class)
+                                && !self.opens(field.public, self.declarations.classes[class].unit))
                             || binding.access != Access::Own
                             || binding.moved_fields.contains(&index)
                             || self.temporary_loans.contains(&binding.index)
@@ -8643,9 +8695,7 @@ impl<'d> Checker<'d> {
                         .static_names
                         .get(&(class, name.clone(), args.len()))
                         .ok_or_else(|| error(format!("unknown static method or arity {name}")))?;
-                    if self.signature.owner != Some(class)
-                        && !self.declarations.functions[index].public
-                    {
+                    if self.signature.owner != Some(class) && !self.opens_function(index) {
                         return Err(error("private static method"));
                     }
                     index
@@ -9011,9 +9061,7 @@ impl<'d> Checker<'d> {
                         .get(&(class, name.clone(), args.len()))
                         .ok_or_else(|| error(format!("unknown method or arity {name}")))?;
                     self.declarations.uses_method(index);
-                    if self.signature.owner != Some(class)
-                        && !self.declarations.functions[index].public
-                    {
+                    if self.signature.owner != Some(class) && !self.opens_function(index) {
                         return Err(error("private method"));
                     }
                     let signature = &self.declarations.functions[index];
@@ -10763,6 +10811,9 @@ fn checked_root(
     targets::wrap_result_main(&mut root);
     graph.bind_imports(&mut root, imports)?;
     root.reach.scope = imports.iter().find_map(|unit| unit.importer_scope.clone());
+    root.reach.package = imports
+        .iter()
+        .find_map(|unit| unit.importer_package.clone());
     let mut names: HashSet<&str> = root.imports.keys().map(String::as_str).collect();
     for module in &root.file_modules {
         if let Some((name, _)) = &module.module
@@ -10836,7 +10887,7 @@ fn checked_units(
     };
     let root_suspends = if let Some(entry) = entry {
         let signature = &declarations.functions[entry];
-        if !signature.public
+        if signature.public != Visibility::Public
             || !signature.params.is_empty()
             || !matches!(signature.result, Ty::Int | Ty::Void)
         {
@@ -11588,6 +11639,8 @@ mod library_checks {
             source_identity: Some(PathBuf::from("/library.atto")),
             scope: None,
             importer_scope: None,
+            package: None,
+            importer_package: None,
         };
         let source = "pub fnc main(): int { val b = new library.Box(); return b.answer(); }";
         assert!(parse(source, &[imported("Entry")]).is_ok());

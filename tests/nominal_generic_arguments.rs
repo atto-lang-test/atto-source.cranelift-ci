@@ -202,3 +202,146 @@ fn what_is_wrong_is_rejected() {
         assert!(message.contains(reason), "{declaration}: {message}");
     }
 }
+
+const VARIANTS: &str = "
+define enum Poll<T> { Ready { value: T }, Pending }
+define enum Either<L, R> { Left { value: L }, Right { value: R } }
+define enum Opt<T, D = T> as Full: T, Empty: D end
+define class Point as pub val int x; pub constructor(int x) { self.x = x; } end
+fnc ready<T>(Poll<T> p): int {
+  return match p over on Ready { value } -> 1, on Pending -> 0 end;
+}
+";
+fn variants(body: &str) -> String {
+    format!("{VARIANTS}\npub fnc main(): int {{ {body} }}")
+}
+
+/// `with <T=int>` after a variant is another spelling of `Poll<T=int>`.
+#[test]
+fn a_type_clause_after_a_variant_compiles_to_the_same_object() {
+    for (clause, before) in [
+        (
+            "Poll.Ready { value: 7 } with <T=int>",
+            "Poll<int>.Ready { value: 7 }",
+        ),
+        ("Poll.Pending with <T=int>", "Poll<int>.Pending"),
+        ("Poll.Pending with <T=String>", "Poll<String>.Pending"),
+        // The same list as after the enum, so also by position.
+        ("Poll.Pending with <int>", "Poll<int>.Pending"),
+        (
+            "Either.Right { value: true } with <int>",
+            "Either<int, bool>.Right { value: true }",
+        ),
+        ("Opt.Full(7) with <T=int>", "Opt<int>.Full(7)"),
+        ("Opt.Full(7) with <D=bool>", "Opt<int, bool>.Full(7)"),
+        (
+            "Either.Left { value: 1 } with <R=bool, L=int>",
+            "Either<int, bool>.Left { value: 1 }",
+        ),
+        // What is left out follows from the field, in both places.
+        (
+            "Either.Left { value: 1 } with <R=bool>",
+            "Either<int, bool>.Left { value: 1 }",
+        ),
+        (
+            "Either<R=bool>.Left { value: 1 }",
+            "Either<int, bool>.Left { value: 1 }",
+        ),
+    ] {
+        let object = |value: &str| compile(&variants(&format!("val a = {value}; return 0;")));
+        let with_clause = object(clause).unwrap_or_else(|message| panic!("{clause}: {message}"));
+        assert!(with_clause == object(before).unwrap(), "{clause}");
+    }
+}
+
+#[test]
+fn a_type_clause_works_wherever_a_value_stands() {
+    for (body, expected) in [
+        ("return ready(Poll.Pending with <T=int>);", 0),
+        ("return ready(Poll.Ready { value: 7 } with <T=int>);", 1),
+        // It binds more tightly than an operator, on both sides.
+        (
+            "return Poll.Pending with <T=int> eq Poll.Pending with <T=int> ? 3 : 4;",
+            3,
+        ),
+        (
+            "val p = true ? Poll.Pending with <T=int> : Poll.Ready { value: 2 }; return ready(p);",
+            0,
+        ),
+        (
+            "return match Poll.Ready { value: 6 } with <T=int> over
+               on Ready { value } -> value, on Pending -> 0 end;",
+            6,
+        ),
+        (
+            "let Either<int, bool> e = Either.Left { value: 5 } with <R=bool>;
+             return match e over on Left { value } -> value, on Right { value } -> 0 end;",
+            5,
+        ),
+    ] {
+        if let Some(result) = run(&variants(body)) {
+            assert_eq!(result, expected, "{body}");
+        }
+    }
+}
+
+#[test]
+fn wrong_type_clauses_are_refused() {
+    for (body, reason) in [
+        ("val a = Poll<int>.Pending with <T=int>;", "are given twice"),
+        (
+            "val a = Poll.Pending with <T=int> with <T=int>;",
+            "are given twice",
+        ),
+        (
+            "val a = Either.Left { value: 1 } with <R=int, R=int>;",
+            "given twice",
+        ),
+        (
+            "val a = Poll.Ready { value: 7 } with <T=bool>;",
+            "type mismatch",
+        ),
+        (
+            "val a = Either.Left { value: 1 } with <X=bool>;",
+            "no type parameter X",
+        ),
+        (
+            "val a = Either.Left { value: true } with <L=bool>;",
+            "R does not follow",
+        ),
+        (
+            "let Poll<int> a = Poll.Pending with <T=bool>;",
+            "type mismatch",
+        ),
+        (
+            "let Either<int, int> a = Either.Left { value: 1 } with <R=bool>;",
+            "type mismatch",
+        ),
+        (
+            "val a = Poll.Pending with <int, int>;",
+            "takes 1 type arguments, found 2",
+        ),
+        ("val a = Poll.Pending with <>;", "expected"),
+        ("val a = Poll.Pending with {T=int};", "expected ;"),
+        // Not a copy with other fields, and not after a call.
+        (
+            "val a = Poll.Ready { value: 7 } with {value: 8};",
+            "expected ;",
+        ),
+        (
+            "val a = ready(Poll<int>.Pending) with <T=int>;",
+            "to a variant of an enum",
+        ),
+        (
+            "val a = new Point(1) with <T=int>;",
+            "to a variant of an enum",
+        ),
+        (
+            "val p = new Point(1); val a = p.x with <T=int>;",
+            "p has no type parameters",
+        ),
+    ] {
+        let message = compile(&variants(&format!("{body} return 0;"))).expect_err(body);
+        assert!(message.contains(reason), "{body}: {message}");
+    }
+}

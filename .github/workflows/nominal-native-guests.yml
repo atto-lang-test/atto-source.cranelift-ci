@@ -23,8 +23,8 @@ jobs:
           persist-credentials: false
       - name: Run emitted guests against the pinned native record and array runtime
         env:
-          # A commit of atto-source.llvm main. Compiled code calls its array views and error functions.
-          RUNTIME_COMMIT: efd562aeb2843d3591554ad9515d4a80dda7719a
+          # A commit of atto-source.llvm main. Compiled code calls its array views, error and loop round functions.
+          RUNTIME_COMMIT: 670313d4bebf15cdfebd9940ff8b75786ddc5dd5
         run: |
           set -euo pipefail
           git init -q "$RUNNER_TEMP/native"
@@ -48,7 +48,7 @@ jobs:
           # Commits of atto-common-source and atto-source.llvm. Move COMMON_COMMIT when
           # contracts/stdlib-guests-v1/results/cranelift.tsv is recorded again.
           COMMON_COMMIT: 3b237f16d97e8b1c50db8bc9112689a3b8f62c6f
-          RUNTIME_COMMIT: efd562aeb2843d3591554ad9515d4a80dda7719a
+          RUNTIME_COMMIT: 670313d4bebf15cdfebd9940ff8b75786ddc5dd5
         run: |
           set -euo pipefail
           fetch() {
@@ -122,3 +122,30 @@ jobs:
           sudo apt-get install -y -qq libsqlite3-dev
           cargo build --locked --bin attoc-cranelift
           python3 tests/native_nominal_mail_actors.py --compiler target/debug/attoc-cranelift --native-builder "$RUNNER_TEMP/native/scripts/build-native-source-cli.sh" ${{ matrix.sanitize }}
+  loop-rounds:
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitize: ['0', '1']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Run loops that make more text and objects than one call may hold
+        env:
+          # The test and the runtime are in atto-source.llvm.
+          RUNTIME_COMMIT: 670313d4bebf15cdfebd9940ff8b75786ddc5dd5
+          SANITIZE: ${{ matrix.sanitize }}
+        run: |
+          set -euo pipefail
+          git init -q "$RUNNER_TEMP/native"
+          GIT_TERMINAL_PROMPT=0 git -C "$RUNNER_TEMP/native" -c credential.helper= fetch --depth=1 --no-tags https://github.com/atto-lang/atto-source.llvm.git "$RUNTIME_COMMIT"
+          test "$(git -C "$RUNNER_TEMP/native" rev-parse FETCH_HEAD)" = "$RUNTIME_COMMIT"
+          git -C "$RUNNER_TEMP/native" checkout -q FETCH_HEAD
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld libsqlite3-dev
+          cargo build --locked --bin orescranelift
+          CC=clang CXX=clang++ CLANG=clang node "$RUNNER_TEMP/native/tests/loop_rounds_v1.mjs" --compiler "$PWD/target/debug/orescranelift" --emit emit-hosted-nominal-object-v1 --sanitize "$SANITIZE"

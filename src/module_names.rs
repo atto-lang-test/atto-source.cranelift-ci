@@ -77,11 +77,7 @@ pub(crate) fn shared_dotted(tokens: &[String]) -> Vec<String> {
         .filter_map(|at| {
             // `define module` or `define pub module`.
             let name = declared_name(tokens, at)?;
-            let define = if tokens[at - 1] == "define" {
-                at
-            } else {
-                at - 1
-            };
+            let define = tokens[..at].iter().rposition(|token| token == "define")? + 1;
             let count = components(tokens, name);
             (count > 1 && shared(&define)).then(|| path(tokens, name, count))
         })
