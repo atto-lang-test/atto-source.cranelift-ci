@@ -388,3 +388,27 @@ fn type_aliases_are_declarations() {
     let error = refused(source, &[("s.atto", shared), ("deep/m.atto", module)]);
     assert!(error.contains("private"), "{error}");
 }
+
+#[test]
+fn a_thread_starts_a_function_of_another_file() {
+    let source = |import: &str, entry: &str| {
+        format!(
+            "{import}
+            define module m as pub fnc one(int n): int {{ return n; }} end
+            pub susp fnc main(): int {{
+              return await thread.create({entry}, 21).run().join();
+            }}"
+        )
+    };
+    let shared = "fnc twice(int n): int { return n * 2; }
+        pub fnc open(int n): int { return n; }
+        internal fnc hidden(int n): int { return n; }";
+    let files = [("s.atto", shared)];
+    for (import, entry) in [("", "twice"), (IMPORT, "s.twice"), (IMPORT, "s.open")] {
+        compile_package(&source(import, entry), &files).unwrap();
+    }
+    for (import, entry) in [("", "hidden"), (IMPORT, "s.hidden"), ("", "m.open")] {
+        let error = refused(&source(import, entry), &files);
+        assert!(error.contains("E_THREAD: a thread starts"), "{error}");
+    }
+}
