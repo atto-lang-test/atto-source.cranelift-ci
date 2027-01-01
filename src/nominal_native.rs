@@ -32,6 +32,8 @@ mod nio;
 use nio::NioImports;
 #[path = "nominal_actor_native.rs"]
 mod generic_actor;
+#[path = "nominal_thread_native.rs"]
+mod thread;
 use generic_actor::{GenericActorImports, TaskImports};
 #[path = "nominal_actor_v2_native.rs"]
 mod actor_v2;
@@ -281,7 +283,8 @@ impl Imports<FuncId> {
             .any(|a| a.pipe.is_some() || a.generic.as_ref().is_some_and(|g| g.v2))
             || program.tasks.iter().any(|t| t.layout.is_some())
             || (uses_arrays && !program.tasks.is_empty())
-            || !program.channels.is_empty())
+            || !program.channels.is_empty()
+            || !program.threads.is_empty())
         .then(|| V2Imports::declare(module))
         .transpose()?;
         let pipe = program
@@ -544,6 +547,7 @@ struct FunctionGraph<'a> {
     tasks: &'a BTreeMap<usize, (FuncId, FuncId, FuncId)>,
     task_v2_prepare: &'a BTreeMap<usize, FuncId>,
     layouts: &'a BTreeMap<ActorValueLayout, LayoutData>,
+    threads: &'a [cranelift_module::DataId],
     array_access: Option<AccessIds<FuncId>>,
     counters: Counters<'a, cranelift_module::DataId>,
 }
@@ -604,9 +608,15 @@ fn task_refs(
         })
         .collect()
 }
+/// The data one function refers to: value layouts, and thread descriptors.
+#[derive(Default)]
+struct ValueLayouts {
+    layouts: BTreeMap<ActorValueLayout, cranelift_codegen::ir::GlobalValue>,
+    threads: Vec<cranelift_codegen::ir::GlobalValue>,
+}
 type V2References = (
     BTreeMap<usize, FuncRef>,
-    BTreeMap<ActorValueLayout, cranelift_codegen::ir::GlobalValue>,
+    ValueLayouts,
     Option<AccessIds<FuncRef>>,
 );
 fn v2_refs(
@@ -630,7 +640,12 @@ fn v2_refs(
         })
         .collect();
     let access = graph.array_access.map(|ids| ids.references(module, ctx));
-    (prepare, layouts, access)
+    let threads = graph
+        .threads
+        .iter()
+        .map(|data| module.declare_data_in_func(*data, &mut ctx.func))
+        .collect();
+    (prepare, ValueLayouts { layouts, threads }, access)
 }
 /// How one function gives back the array slots it used.
 #[derive(Clone, Copy)]
@@ -680,7 +695,7 @@ struct Lower<'a, 'b> {
     serve_callbacks: BTreeMap<usize, (FuncRef, FuncRef)>,
     task_callbacks: BTreeMap<usize, (FuncRef, FuncRef, FuncRef)>,
     task_v2_prepare: BTreeMap<usize, FuncRef>,
-    value_layouts: BTreeMap<ActorValueLayout, cranelift_codegen::ir::GlobalValue>,
+    value_layouts: ValueLayouts,
     array_access: Option<AccessIds<FuncRef>>,
     texts: BTreeMap<String, cranelift_codegen::ir::GlobalValue>,
     locals: LocalStorage,
@@ -956,6 +971,11 @@ impl Lower<'_, '_> {
     fn view_size(&mut self, view: Value) -> Value {
         let flags = self.apart(Apart::Views);
         self.builder.ins().load(I64, flags, view, VIEW_LENGTH)
+    }
+    fn view_read(&mut self, view: usize, index: Value) -> Result<Value, String> {
+        let address = self.view_element(view, index)?;
+        let flags = self.apart(Apart::Elements);
+        Ok(self.builder.ins().load(I64, flags, address, 0))
     }
     /// The address of one element of a viewed array; fails outside its length.
     /// The array may have grown since the view was taken, so both the length
@@ -1471,9 +1491,19 @@ impl Lower<'_, '_> {
                 self.array_size(token)?
             }
             Guest::ArrayGetCopy(schema, array, index) => {
-                let array = self.expression(array)?;
+                let view = match **array {
+                    Guest::Viewed(view) => Some(view),
+                    _ => None,
+                };
+                let array = match view {
+                    Some(view) => self.load_local(view)?,
+                    None => self.expression(array)?,
+                };
                 let index = self.expression(index)?;
-                let count = self.array_size(array)?;
+                let count = match view {
+                    Some(_) => self.view_size(array),
+                    None => self.array_size(array)?,
+                };
                 let some = self.builder.create_block();
                 let none = self.builder.create_block();
                 let join = self.builder.create_block();
@@ -1485,7 +1515,10 @@ impl Lower<'_, '_> {
                 self.builder.ins().brif(valid, some, &[], none, &[]);
                 self.builder.switch_to_block(some);
                 self.builder.seal_block(some);
-                let value = self.array_read(array, index)?;
+                let value = match view {
+                    Some(view) => self.view_read(view, index)?,
+                    None => self.array_read(array, index)?,
+                };
                 let tag = constant(self.builder, 1);
                 let result = self.allocate_record(*schema, 0, &[tag, value])?;
                 self.builder.ins().jump(join, &[BlockArg::Value(result)]);
@@ -1501,9 +1534,7 @@ impl Lower<'_, '_> {
             Guest::ArrayGet(array, index) => {
                 if let Guest::Viewed(view) = **array {
                     let index = self.expression(index)?;
-                    let address = self.view_element(view, index)?;
-                    let flags = self.apart(Apart::Elements);
-                    return Ok(self.builder.ins().load(I64, flags, address, 0));
+                    return self.view_read(view, index);
                 }
                 let token = self.expression(array)?;
                 let index = self.expression(index)?;
@@ -2822,6 +2853,7 @@ fn emit_with<'a>(
     validate_calls(&edges, &program.functions)?;
     let mut reachable = vec![false; program.functions.len()];
     let mut pending = vec![program.entry];
+    pending.extend(program.threads.iter().map(|thread| thread.function));
     for task in &program.tasks {
         let mut called = Vec::new();
         collect_code(&task.function.body, &mut literals, &mut called);
@@ -3022,6 +3054,7 @@ fn emit_with<'a>(
         }
     }
     let layouts = actor_v2::declare_layouts(&mut module, program)?;
+    let threads = thread::declare_descriptors(&mut module, program)?;
     let array_access = if imports.v2.is_some() {
         let access = AccessIds::declare(&mut module)?;
         access.emit(&mut module, &imports)?;
@@ -3040,6 +3073,7 @@ fn emit_with<'a>(
         tasks: &task_ids,
         task_v2_prepare: &task_v2_prepare,
         layouts: &layouts,
+        threads: &threads,
         array_access,
         counters,
     };
@@ -3051,6 +3085,7 @@ fn emit_with<'a>(
     }
     if hosted {
         http_program::emit_entries(&mut module, &imports, &graph, program, &texts)?;
+        thread::emit_entries(&mut module, &imports, &graph)?;
         if !program.mail_actors.is_empty() {
             mail::emit_descriptors(&mut module, &graph, program)?;
         }

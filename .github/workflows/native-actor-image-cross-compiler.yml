@@ -42,14 +42,14 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: atto-lang/atto-source.llvm
-          ref: ${{ inputs.llvm_ref || '51040bb8a09bc9edb38288da47b5faf1e5c29cd1' }}
+          ref: ${{ inputs.llvm_ref || '1b13c5feac8ee72092acba99ad80d195f3d49045' }}
           path: _llvm
           persist-credentials: false
       - name: atto-polyglot-actors
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: atto-lang/atto-polyglot-actors
-          ref: ${{ inputs.polyglot_ref || '19c72ab512a3302d076bf639d93e0d53d083f2f3' }}
+          ref: ${{ inputs.polyglot_ref || '7c4e0e1dd8e61bc1f35a63a3d0c2ddcd5c946c2f' }}
           path: _polyglot
           persist-credentials: false
       - name: Record the three commits
