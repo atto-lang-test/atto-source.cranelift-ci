@@ -26,6 +26,33 @@ fn an_alias_is_a_second_name_for_a_type() {
 }
 
 #[test]
+fn an_alias_can_name_a_function_type() {
+    let source = "
+        type Change = fnc(Number, Number) => Number;
+        type Pair = (Number, Number);
+        type Number = int;
+        fnc add(int a, int b): int { return a + b; }
+        fnc keep(Change f): fnc(int, int) -> int { return f; }
+        fnc first(fnc(int, int) => Pair f): int { val (a, b) = f(1, 42); return a - b; }
+        pub fnc main(): int {
+          val Change a = keep(add);
+          val |int, int|. => int b = a;
+          val Change c = |Number x, Number y| : Number -> x * y;
+          return b(4, 2) + c(4, 2) + first(|int a, int b| : Pair -> (b, a))
+            + first(|int a, int b| : (int, int) -> (a, b));
+        }";
+    assert_eq!(run(source), Some(6 + 8 + 41 - 41));
+    // An alias hides nothing: a function value still cannot be a field.
+    let refusal = compile(
+        "type Change = fnc(int) => int;
+        define class Step as pub val Change run; end
+        pub fnc main(): int { return 1; }",
+    )
+    .expect_err("a function in a field");
+    assert!(refusal.contains("E_FUNCTION_TYPE"), "{refusal}");
+}
+
+#[test]
 fn a_wrong_alias_is_refused() {
     for (alias, text) in [
         ("type A = B; type B = A;", "refers to itself"),
