@@ -5821,6 +5821,7 @@ impl Declarations {
                 }
             }
         }
+        result.check_sendable()?;
         result.infer_kept_parameters();
         result.infer_receivers();
         result.check_implementations()?;

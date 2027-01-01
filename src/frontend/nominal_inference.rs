@@ -75,8 +75,8 @@ pub(super) struct Templates {
     /// writes, by the file it is written in.
     pub(super) heads: HashMap<(usize, Vec<String>), Named>,
     pub(super) sites: Vec<(Site, Target)>,
-    /// Arguments of `T: Eq` parameters, with the declaration that asks.
-    pub(super) equalities: Vec<(String, TypeSyntax)>,
+    /// Arguments of `T: Eq` and `T: Sendable`, with the declaration that asks.
+    pub(super) limits: Vec<(generics::Limit, String, TypeSyntax)>,
 }
 
 /// The callee of a call that waits for its type arguments.
@@ -300,9 +300,28 @@ impl Declarations {
         let origin = copy.and_then(|copy| self.templates.origins.get(&copy));
         origin.is_some_and(|(origin, _)| Some(origin) == self.generic_named(unit, path).as_ref())
     }
+    /// The arguments of parameters with this limit.
+    fn limited(&self, by: generics::Limit) -> impl Iterator<Item = (&String, &TypeSyntax)> {
+        let limits = self.templates.limits.iter();
+        limits.filter_map(move |(limit, name, ty)| (*limit == by).then_some((name, ty)))
+    }
+    /// `T: Sendable` takes what a task can take and give back. The fields of every
+    /// class have to be known, because what they hold counts too.
+    pub(super) fn check_sendable(&self) -> Result<(), String> {
+        for (name, ty) in self.limited(generics::Limit::Sendable) {
+            let argument = self.resolve_type(0, ty)?;
+            if self.actor_value_layout(argument).is_err() {
+                return Err(error(format!(
+                    "E_GENERIC_BOUND: {name} needs a Sendable type, and {} cannot go to a task",
+                    generics::shown(ty)
+                )));
+            }
+        }
+        Ok(())
+    }
     /// `T: Eq` takes the types that `eq` compares by value.
     pub(super) fn check_equalities(&self) -> Result<(), String> {
-        for (name, ty) in &self.templates.equalities {
+        for (name, ty) in self.limited(generics::Limit::Eq) {
             let equal = ty.args.is_empty()
                 && matches!(
                     self.resolve_type(0, ty)?,
