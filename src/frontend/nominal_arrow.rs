@@ -5,8 +5,8 @@
 //! at one point and borrow one at another. The checker follows that on every
 //! path, and where paths join it allows only what is legal on all of them.
 //!
-//! No drop is emitted when a local is set: its old object belongs to the
-//! region of the call, which ends with the call.
+//! Setting a local frees the array it owned. An object needs no such step: it
+//! belongs to the region of the call, which ends with the call.
 use super::*;
 
 /// Marks the right side of `let a <- b;`.
@@ -42,6 +42,33 @@ pub(super) fn refuse_self_move(name: &str, value: &Expr) -> Result<(), String> {
         return Err(error(format!("E_SELF_MOVE: {name} is set from itself")));
     }
     Ok(())
+}
+fn field_transfer(field: &str) -> String {
+    error(format!(
+        "E_FIELD_TRANSFER: a field never borrows; write take! to move the value into {field}, or copy! to copy it"
+    ))
+}
+/// `set self.field <- b;` where the field has the type `T`. A copy for `int`
+/// would accept it, but nothing says that `T` is a value.
+pub(super) fn check_generic_stores(class: &mut RawClass) -> Result<(), String> {
+    let unknown = class
+        .fields
+        .iter()
+        .filter(|field| {
+            matches!(field.ty.name.as_slice(), [name] if class.type_parameters.contains(name))
+        })
+        .map(|field| field.name.clone())
+        .collect::<Vec<_>>();
+    generics::walk_class(class, &mut |node| match node {
+        generics::Node::Store(Expr::Member(receiver, field), value)
+            if matches!(receiver.as_ref(), Expr::Name(name) if name == "self")
+                && unknown.contains(field)
+                && names_a_place(value) =>
+        {
+            Err(field_transfer(field))
+        }
+        _ => Ok(()),
+    })
 }
 pub(super) fn locals(scope: &Scope) -> HashSet<usize> {
     scope.values().map(|binding| binding.index).collect()
@@ -210,7 +237,22 @@ impl Checker<'_> {
                 return Err(error("E_BORROW: `<-` takes a read-only loan, or take!"));
             }
         };
-        let value = self.hoist_numeric_continuations(value.value, code)?;
+        let mut value = self.hoist_numeric_continuations(value.value, code)?;
+        let old = &scope[name];
+        if matches!(ty, Ty::Array(_)) && old.access == Access::Own && !old.moved {
+            // The right side may still read the old array.
+            let new = self.bind(
+                &mut Scope::new(),
+                "$new".into(),
+                ty,
+                Access::Own,
+                BindingFlavor::Read,
+                None,
+            )?;
+            code.push(Instruction::Let(new, value));
+            code.push(Instruction::DropArray(Value::Local(index)));
+            value = Value::Local(new);
+        }
         code.push(Instruction::Set(index, value));
         let binding = scope.get_mut(name).expect("checked binding");
         binding.end_loans();
@@ -263,13 +305,8 @@ impl Checker<'_> {
         ty: Ty,
     ) -> Result<Value, String> {
         let owner = ty.owner() && !matches!(ty, Ty::Function(_));
-        let plain = || {
-            error(format!(
-                "E_FIELD_TRANSFER: a field never borrows; write take! to move the value into {field}, or copy! to copy it"
-            ))
-        };
         if owner && names_a_place(value) {
-            return Err(plain());
+            return Err(field_transfer(field));
         }
         let value = self.expression_expected(scope, value, Some(ty))?;
         let value = self.coerce(value, ty)?;
@@ -279,7 +316,7 @@ impl Checker<'_> {
             self.share_copy_sum(value)
         };
         if owner && value.access != Access::Own {
-            return Err(plain());
+            return Err(field_transfer(field));
         }
         value.expect(ty, ty.owner())
     }

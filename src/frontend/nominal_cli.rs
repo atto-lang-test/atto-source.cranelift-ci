@@ -698,9 +698,7 @@ pub(super) fn rebinds_outer_text(
                 && (matches!(ty, Ty::Text | Ty::Data(_)) || (ty.owner() && ty != Ty::Bytes))
         }
         // An exchange (`true`) stores an object that it already had.
-        Instruction::SetField(_, _, ty, _, _, false) => {
-            ty.owner() && !matches!(ty, Ty::Array(_))
-        }
+        Instruction::SetField(_, _, ty, _, _, false) => ty.owner() && !matches!(ty, Ty::Array(_)),
         Instruction::If(_, yes, no) | Instruction::Try(yes, _, no) => {
             rebinds_outer_text(yes, local_start, local_types)
                 || rebinds_outer_text(no, local_start, local_types)

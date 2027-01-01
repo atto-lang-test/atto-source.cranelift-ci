@@ -3127,6 +3127,8 @@ pub(crate) enum Instruction {
     /// Class, field, type, object, new value, and whether the old value has
     /// already been moved out (otherwise the store retires it).
     SetField(usize, usize, Ty, Value, Value, bool),
+    /// Frees the array of a local that is about to be set.
+    DropArray(Value),
     For(
         Vec<Instruction>,
         Value,
@@ -5986,9 +5988,7 @@ impl<'d> Checker<'d> {
                 .iter()
                 .any(|(root, _)| *root == binding.index)
             || self.temporary_exclusive.contains(&binding.index)
-            || scope
-                .values()
-                .any(|other| other.borrows(binding.index))
+            || scope.values().any(|other| other.borrows(binding.index))
         {
             return Err(error(
                 "E_BORROW: take requires an owner without any active loans",
@@ -7217,9 +7217,7 @@ impl<'d> Checker<'d> {
                             || self.temporary_loans.contains(&binding.index)
                             || self.temporary_exclusive.contains(&binding.index)
                             || self.temporary_field_loans.contains(&(binding.index, index))
-                            || scope
-                                .values()
-                                .any(|other| other.borrows(binding.index))
+                            || scope.values().any(|other| other.borrows(binding.index))
                         {
                             return Err(error(
                                 "field move requires exclusive disjoint owner projection",
@@ -9032,10 +9030,7 @@ impl<'d> Checker<'d> {
                             && binding.access == Access::Own
                             && let Some(schema) = self.declarations.byte_option_schema(binding.ty)
                         {
-                            if scope
-                                .values()
-                                .any(|other| other.borrows(binding.index))
-                            {
+                            if scope.values().any(|other| other.borrows(binding.index)) {
                                 return Err(error("byte option rebind conflicts with live loan"));
                             }
                             let rhs = self
@@ -9054,10 +9049,7 @@ impl<'d> Checker<'d> {
                             && binding.flavor.rebinds()
                             && binding.access == Access::Own
                         {
-                            if scope
-                                .values()
-                                .any(|other| other.borrows(binding.index))
-                            {
+                            if scope.values().any(|other| other.borrows(binding.index)) {
                                 return Err(error("byte owner rebind conflicts with live loan"));
                             }
                             let rhs = self
@@ -9111,7 +9103,10 @@ impl<'d> Checker<'d> {
                                 let rhs = self
                                     .expression_expected(scope, value, Some(ty))?
                                     .expect(ty, ty.owner())?;
-                                if scope.values().any(|binding| binding.borrows(MAX_LOCALS + index)) {
+                                if scope
+                                    .values()
+                                    .any(|binding| binding.borrows(MAX_LOCALS + index))
+                                {
                                     return Err(error(
                                         "E_BORROW: a borrowed state field cannot be replaced",
                                     ));
