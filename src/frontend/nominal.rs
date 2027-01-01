@@ -32,6 +32,8 @@ mod enums;
 mod generic_actor;
 #[path = "nominal_generics.rs"]
 mod generics;
+#[path = "nominal_held.rs"]
+mod held;
 #[path = "nominal_inverted.rs"]
 mod inverted;
 #[path = "nominal_mail.rs"]
@@ -2955,6 +2957,9 @@ pub(crate) enum Value {
     ChannelNew(ActorValueLayout, Box<Value>),
     CliMixedSelect(Vec<(i64, Value)>, Vec<(usize, Value)>, i64, i64),
     SuspCall(usize, Vec<Value>),
+    /// Starts a kept call: the future, a local for it, and for each function it
+    /// may hold the schema, the function and the arguments, read from that local.
+    HeldAwait(Box<Value>, usize, Vec<(i64, usize, Vec<Value>)>),
     TrapAwait(i64, Box<Value>),
     StreamSink(Box<Value>, Vec<StreamStage>, usize, i64, bool, i64, i64),
     PipeOpen(Box<Value>, Vec<Value>, Vec<i64>, i64),
@@ -8097,6 +8102,19 @@ impl<'d> Checker<'d> {
         )?);
         let ty = signature.result;
         if signature.suspends {
+            if !immediately_awaited {
+                Self::no_rows(&actuals)?;
+                if let Some(audit) = &mut self.audit {
+                    audit.unsupported("kept suspending call outside observed ownership profile");
+                }
+                self.temporary_loans = enclosing_reads;
+                self.temporary_field_loans = enclosing_fields;
+                self.temporary_exclusive = enclosing_writes;
+                return Ok(TypedValue::owned(
+                    self.declarations.future_type(ty),
+                    held::call(index, actuals)?,
+                ));
+            }
             if !self.can_suspend() {
                 return Err(error("suspending call requires suspendable owner"));
             }
@@ -9365,6 +9383,9 @@ impl<'d> Checker<'d> {
                         continue;
                     }
                     if matches!(value.ty, Ty::Future(_)) {
+                        if held::target(&value.value).is_some() {
+                            return Err(held::discarded());
+                        }
                         // Only the fresh synchronous response operation may
                         // discard its loan-bound result. A read loan of an
                         // already-owned Future grants no discard authority.
@@ -9792,6 +9813,9 @@ fn checked_root(
         .enumerate()
         .map(|(at, checked)| checked.unwrap_or_else(|| declarations.functions[at].never_called()))
         .collect();
+    let kept = held::resolve(&mut functions, &mut tasks)?;
+    uses_cli |= kept.awaits;
+    uses_dispatch |= kept.dispatch;
     purity::check(&declarations, &functions, &tasks)?;
     columns::load_once(
         &declarations,
