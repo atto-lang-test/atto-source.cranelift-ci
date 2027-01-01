@@ -593,6 +593,26 @@ enum Counters<'a, T> {
     Skipped,
     /// The counter block, and the counter of each site.
     At(T, &'a [u32]),
+    /// Three call counters for each row, and the row of each function. A
+    /// function only sees its own row.
+    Calls(T, &'a [Option<u32>]),
+}
+/// One past the largest count of a profiler row, so that it means "more".
+const CALLS_MAX: i64 = 1 << 32;
+#[derive(Clone, Copy)]
+enum CallEvent {
+    Entered,
+    Normal,
+    Exceptional,
+}
+impl Counters<'_, cranelift_codegen::ir::GlobalValue> {
+    fn call(&self, builder: &mut FunctionBuilder<'_>, event: CallEvent) {
+        if let Counters::Calls(block, [Some(row)]) = *self {
+            let base = builder.ins().symbol_value(I64, block);
+            let counter = row * 3 + event as u32;
+            crate::linked_native::count_to(builder, base, counter, CALLS_MAX);
+        }
+    }
 }
 
 struct Lower<'a, 'b> {
@@ -1676,7 +1696,7 @@ impl Lower<'_, '_> {
             match instr {
                 Instruction::Cover(site) => match self.counters {
                     Counters::Refused => return Err("E_COVERAGE_UNSUPPORTED".into()),
-                    Counters::Skipped => {}
+                    Counters::Skipped | Counters::Calls(..) => {}
                     Counters::At(block, order) => {
                         let base = self.builder.ins().symbol_value(I64, block);
                         let counter = order[*site as usize];
@@ -1905,6 +1925,7 @@ impl Lower<'_, '_> {
                         Some(value) => self.expression(value)?,
                         None => constant(self.builder, 0),
                     };
+                    self.counters.call(self.builder, CallEvent::Normal);
                     let success = self.builder.ins().iconst(I32, 0);
                     self.builder.ins().return_(&[value, success]);
                     return Ok(true);
@@ -2170,6 +2191,10 @@ fn emit_function(
         Counters::At(data, order) => {
             Counters::At(module.declare_data_in_func(data, &mut ctx.func), order)
         }
+        Counters::Calls(data, rows) => Counters::Calls(
+            module.declare_data_in_func(data, &mut ctx.func),
+            &rows[index..=index],
+        ),
     };
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -2194,7 +2219,13 @@ fn emit_function(
         builder
             .ins()
             .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, depth, MAX_NATIVE_CALL_DEPTH);
-    guard(&mut builder, bounded, fail);
+    // A call past the depth limit never enters the function.
+    let refused = match counters {
+        Counters::Calls(..) => builder.create_block(),
+        _ => fail,
+    };
+    guard(&mut builder, bounded, refused);
+    counters.call(&mut builder, CallEvent::Entered);
     for (position, value) in parameters.into_iter().enumerate() {
         builder.def_var(locals[position], value);
     }
@@ -2235,11 +2266,22 @@ fn emit_function(
     }
     builder.switch_to_block(fail);
     builder.seal_block(fail);
+    counters.call(&mut builder, CallEvent::Exceptional);
+    if refused != fail {
+        let done = builder.create_block();
+        builder.ins().jump(done, &[]);
+        builder.switch_to_block(refused);
+        builder.seal_block(refused);
+        builder.ins().jump(done, &[]);
+        builder.switch_to_block(done);
+        builder.seal_block(done);
+    }
     let zero = constant(&mut builder, 0);
     let failure = builder.ins().iconst(I32, 1);
     builder.ins().return_(&[zero, failure]);
     builder.switch_to_block(exception);
     builder.seal_block(exception);
+    counters.call(&mut builder, CallEvent::Exceptional);
     let zero = constant(&mut builder, 0);
     let thrown = builder.ins().iconst(I32, 2);
     builder.ins().return_(&[zero, thrown]);
@@ -2474,8 +2516,20 @@ pub(crate) fn emit(program: &Program) -> Result<Vec<u8>, String> {
 #[allow(dead_code)] // used by the CLI, not the library build
 pub(crate) fn emit_covered(program: &Program, order: &[u32]) -> Result<Vec<u8>, String> {
     emit_with(program, |module| {
-        let block = crate::linked_native::counter_block(module, order.len())?;
+        let name = crate::linked_native::COVERAGE_COUNTERS;
+        let block = crate::linked_native::counter_block(module, name, order.len())?;
         Ok(Counters::At(block, order))
+    })
+}
+
+/// The object of a program from `parse_covered` that counts calls instead of
+/// sites: `atto_prof_calls_v1[row * 3 + event]`, for the row of each function.
+#[allow(dead_code)] // used by the CLI, not the library build
+pub(crate) fn emit_profiled(program: &Program, rows: &[Option<u32>]) -> Result<Vec<u8>, String> {
+    emit_with(program, |module| {
+        let counters = rows.iter().flatten().count() * 3;
+        let block = crate::linked_native::counter_block(module, "atto_prof_calls_v1", counters)?;
+        Ok(Counters::Calls(block, rows))
     })
 }
 
