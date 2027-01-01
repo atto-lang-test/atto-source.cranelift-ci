@@ -322,3 +322,25 @@ fn a_function_that_returns_an_object_has_a_graph() {
     assert!(lent.contains("\"code\":\"E_BORROW\""), "{lent}");
     assert!(!lent.contains("\"mir\":"), "{lent}");
 }
+
+#[test]
+fn a_parameter_that_is_used_after_a_move_says_so() {
+    for (body, code) in [
+        ("eat(take! b); return show(b);", "E_MOVED"),
+        ("eat(take! b); return eat(take! b);", "E_MOVED"),
+        // A move that a loan forbids is about the loan.
+        (
+            "val lent = borrow! b; eat(take! b); return show(lent);",
+            "E_BORROW",
+        ),
+    ] {
+        let source = format!(
+            "return 0; }} fnc give(rebind Box b, rebind Box other): int {{ {body} }} \
+             fnc call(): int {{ let a = new Box(); return give(new Box(), a); }} \
+             fnc unused(): int {{ return 0;"
+        );
+        for record in records_of("give", &[&source]) {
+            assert!(record.contains(&format!("\"code\":\"{code}\"")), "{record}");
+        }
+    }
+}
