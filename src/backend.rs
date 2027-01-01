@@ -1496,7 +1496,7 @@ mod verification_tests {
 
     #[test]
     fn ir_render_does_not_require_native_finalization_and_matches_compiled_clif() {
-        let parsed = crate::frontend::parse("fnc main(a:int):int{return Integer.bitXor(a+40,2);}")
+        let parsed = crate::frontend::parse("fnc main(a:int):int{return Integer.bit_xor(a+40,2);}")
             .expect("valid typed scalar");
         let emitted_only = render_ir(&parsed).expect("verified non-executable CLIF");
         assert!(emitted_only.contains("function"));
@@ -1562,8 +1562,8 @@ mod native_named_signed64_differential {
         // The same guest compositions are expected by Java and .NET; the
         // LLVM reference and C-generated WASM ABI tests check equivalent math.
         for (expr, expected) in [
-            ("Integer.bitXor(Integer.mod(-9,4),Integer.pow(2,3))", 11_i64),
-            ("Integer.rem(Integer.bitXor(5,3),Integer.pow(2,2))", 2),
+            ("Integer.bit_xor(Integer.mod(-9,4),Integer.pow(2,3))", 11_i64),
+            ("Integer.rem(Integer.bit_xor(5,3),Integer.pow(2,2))", 2),
             ("Integer.pow(Integer.rem(-9,4)+3,3)", 8),
             ("Integer.mod(Integer.pow(-2,3),5)", 2),
             ("Integer.pow(-2,63)", i64::MIN),
@@ -1746,7 +1746,7 @@ mod native_named_signed64_differential {
             "seq! (1,2,42)",
             "(> 1,2,42)",
             "seq! (1, (> 2,42))",
-            "seq! (1,Integer.bitAnd(7,3),42)",
+            "seq! (1,Integer.bit_and(7,3),42)",
             "seq! (1,2)+40",
         ] {
             let source = format!("fnc main():int{{return {expression};}}");
