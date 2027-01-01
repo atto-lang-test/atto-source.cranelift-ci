@@ -18,3 +18,7 @@ path = "src/main.rs"
 [[bin]]
 name = "atto-suite"
 path = "src/atto_suite.rs"
+
+[[bin]]
+name = "files-suite"
+path = "src/files_suite.rs"
