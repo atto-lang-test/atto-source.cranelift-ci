@@ -63,8 +63,7 @@ impl Image {
     fn load(source: &str, actor: &'static str) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("atto-native-image-{}-{id}", std::process::id()));
+        let dir = temp_dir().join(format!("atto-native-image-{}-{id}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let (object, module) = (dir.join("actor.o"), dir.join("actor.module"));
         std::fs::write(&object, emit_native_image(source).unwrap()).unwrap();
@@ -390,6 +389,12 @@ end
     );
 }
 
+/// The compiler refuses a source path that runs through a symlink, and macOS's
+/// default temporary folder does.
+fn temp_dir() -> std::path::PathBuf {
+    std::env::temp_dir().canonicalize().unwrap()
+}
+
 #[test]
 fn an_image_is_deterministic() {
     assert_eq!(emit_native_image(LEDGER), emit_native_image(LEDGER));
@@ -397,7 +402,7 @@ fn an_image_is_deterministic() {
 
 #[test]
 fn the_command_writes_a_new_object_or_nothing() {
-    let dir = std::env::temp_dir().join(format!("atto-native-image-cli-{}", std::process::id()));
+    let dir = temp_dir().join(format!("atto-native-image-cli-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let run = |source: &Path, output: &Path| {
         Command::new(env!("CARGO_BIN_EXE_orescranelift"))
@@ -562,7 +567,7 @@ fn a_source_without_an_image_has_no_interface() {
 
 #[test]
 fn the_interface_command_writes_both_files_or_neither() {
-    let dir = std::env::temp_dir().join(format!("atto-actor-interface-{}", std::process::id()));
+    let dir = temp_dir().join(format!("atto-actor-interface-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let (source, abi, interface) = (
         dir.join("a.atto"),
