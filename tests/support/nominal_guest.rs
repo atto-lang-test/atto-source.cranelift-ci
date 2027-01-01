@@ -77,6 +77,7 @@ int32_t ores_string_region_view(int64_t text, const char **data, int64_t *size) 
 int64_t ores_string_contains_literal(int64_t text, int64_t part) { return find_text(text, part, 0) >= 0; }
 int64_t ores_string_from_i64(void) { abort(); }
 int64_t ores_string_from_bool(void) { abort(); }
+int64_t atto_string_from_double(void) { abort(); }
 int64_t ores_string_concat(void) { abort(); }
 int64_t ores_string_equal(int64_t left, int64_t right) {
     return texts[left - 1].size == texts[right - 1].size && find_text(left, right, 0) == 0;

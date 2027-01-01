@@ -19,6 +19,7 @@ EXPECTED = {
     "await-steps": (0, ("1: 99", "2: 99", "3: 99", "4: 99", "5: 99", "6: 100", "7: 100", "printing is not an await")),
     "commit-order": (0, ["400", "0"]),
     "restart-skips-init": (0, ["init", "1110", "1211"]),
+    "double-values": (0, ["at -0.8", "1.6", "Infinity", "NaN", "2.0", "1.0e17", "1.0e-5"]),
     "target-list-errors": (1, ["0", "1", "0", "3"]),
     "target-lists": (7, ("130", "5", "3", "3", "1005", "2005", "3005")),
     "unused-slot": (0, ["TERMINATED: actor Sink has ended"]),
@@ -82,7 +83,7 @@ REJECTED = {
     "targets-without-effect": "using state.read", "targets-wrong-actor": "does not receive",
     "targets-wrong-payload": "type mismatch",
     "init-sets-on-one-path": "on every path or on none",
-    "targets-taken-in-loop": "loop-carried", "targets-unmarked-slot": "copy! or take!",
+    "targets-taken-in-loop": "moved by a round of the loop", "targets-unmarked-slot": "copy! or take!",
     "targets-unmarked-spawn": "copy! or take!", "targets-used-after-take": "use after move",
 }
 

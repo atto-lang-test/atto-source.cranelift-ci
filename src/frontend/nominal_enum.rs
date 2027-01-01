@@ -391,6 +391,7 @@ impl Declarations {
                 }
                 let ty = self.resolve_member(unit, syntax)?;
                 let kinds = match ty {
+                    Ty::Double => vec![Ty::Double],
                     Ty::Int | Ty::Bool | Ty::Enum(_) => vec![Ty::Int],
                     Ty::Text => vec![Ty::Text],
                     Ty::Data(nested) if !self.enums[nested].cells.is_empty() => {
@@ -398,7 +399,7 @@ impl Declarations {
                     }
                     _ => {
                         return Err(error(
-                            "E_TYPE: enum fields are int, bool, String or another enum",
+                            "E_TYPE: enum fields are int, double, bool, String or another enum",
                         ));
                     }
                 };
@@ -691,10 +692,10 @@ impl Checker<'_> {
             let [left, right] =
                 sides.map(|side| Box::new(cell(id, cells.len(), Value::Local(side), at)));
             let test = Value::Binary(
-                if *kind == Ty::Text {
-                    Binary::TextEq
-                } else {
-                    Binary::Eq
+                match kind {
+                    Ty::Text => Binary::TextEq,
+                    Ty::Double => Binary::Double(DoubleOp::Eq),
+                    _ => Binary::Eq,
                 },
                 left,
                 right,
