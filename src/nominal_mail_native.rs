@@ -1,5 +1,6 @@
 //! General actor calls and the exported descriptor table read by the runtime
 //! (NativeSourceMailActorsV1.h).
+use super::actor_code::ActorCode;
 use super::actor_v2::{LayoutData, data, fill_layout, put32, put64, reloc_layout};
 use super::*;
 use crate::nominal_frontend::{CliOp, MailActorProgram, SEND_ERROR_SCHEMA, SupervisorSelection};
@@ -336,6 +337,26 @@ pub(super) fn export(
         .declare_data(name, Linkage::Export, false, false)
         .map_err(|e| e.to_string())?;
     module.define_data(id, desc).map_err(|e| e.to_string())
+}
+
+/// AttoSourceMailCodeV1: what the code of each actor type is. Written last,
+/// because it covers everything else.
+pub(super) fn emit_code(
+    module: &mut ObjectModule,
+    program: &Program,
+) -> Result<ActorCode, String> {
+    let actors = program.mail_actors.iter();
+    let names: Vec<_> = actors.map(|actor| actor.name.clone()).collect();
+    let code = module.recorded().finish(module.declarations(), &names)?;
+    let mut bytes = vec![0; 8];
+    put32(&mut bytes, 0, 1);
+    put32(&mut bytes, 4, names.len() as u32);
+    bytes.extend(code.main);
+    bytes.extend(code.actors.iter().flat_map(|(_, digest)| digest));
+    let mut table = DataDescription::new();
+    table.define(bytes.into_boxed_slice());
+    export(module, "atto_source_mail_code_v1", &mut table)?;
+    Ok(code)
 }
 
 /// AttoSourceMailArgumentsV1: one text.
