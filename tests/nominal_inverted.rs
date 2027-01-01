@@ -172,6 +172,60 @@ fn erase_swap_moves_the_last_row() {
 }
 
 #[test]
+fn columns_that_grow_are_read_where_they_are_now() {
+    check(
+        &format!(
+            "{PARTICLE}
+             fnc grow(borrow! mut InvertedArray<Particle> ps, int by): int {{
+               let int before = ps[0].x;
+               ps[0].x = before + 1;
+               for (let int i = 0; i < by; i++) {{
+                 val x = ps[0].x; val last = ps.size;
+                 ps.push(new Particle(x, 1, last));
+                 ps[last].step(x);
+                 ps[0].x = ps[0].x + 1;
+               }}
+               return before * 10000 + ps[0].x * 100 + ps.size;
+             }}
+             pub fnc main(): int {{
+               const mut ps = new InvertedArray<Particle>();
+               ps.push(new Particle(3, 2, 0));
+               ps[0].step(1);
+               val int seen = grow(borrow! mut ps, 9);
+               let int sum = 0;
+               for (const p of ps) {{ sum = sum + p.x; }}
+               return seen * 1000 + sum + ps[9].id;
+             }}"
+        ),
+        // x: 5, then 6 to 15 in row 0; the rows added are 2 * (6 + .. + 14).
+        (5 * 10_000 + 15 * 100 + 10) * 1000 + 15 + 180 + 9,
+    );
+}
+
+#[test]
+fn function_values_and_columns_go_together() {
+    // What a lambda captures is read like a field, but of no declared class.
+    check(
+        &format!(
+            "{PARTICLE}
+             fnc total(borrow! InvertedArray<Particle> ps, (fnc(int) => int) f): int {{
+               let int sum = 0;
+               for (let int i = 0; i < ps.size; i++) {{ sum = sum + f(ps[i].x); }}
+               return sum;
+             }}
+             pub fnc main(): int {{
+               const mut ps = new InvertedArray<Particle>();
+               for (let int i = 0; i < 4; i++) {{ ps.push(new Particle(i, 1, i)); }}
+               val int by = ps[3].x; val bool up = true;
+               return total(borrow! ps, |int n| -> up ? n * by : n) * 100
+                 + total(borrow! ps, |n| -> n + 1);
+             }}"
+        ),
+        18 * 100 + 10,
+    );
+}
+
+#[test]
 fn a_method_body_decides_whether_a_row_is_written() {
     let source = |main: &str| {
         format!(

@@ -1,6 +1,11 @@
 //! The shared hostile tenant suite, run from a Rust process through this repository's host library.
-use atto_tenancy::{End, Error, GuestTrust, Status, TenantActor, TenantGuest, TenantVmHost};
+use atto_tenancy::{
+    CallError, End, Error, GuestTrust, Status, TenantActor, TenantGuest, TenantLimits, TenantUsage,
+    TenantVmHost,
+};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Wake};
 use std::time::{Duration, Instant};
 
 const ROUNDS: usize = 5;
@@ -224,6 +229,159 @@ fn check_host(suite: &Suite, guest_path: &str, digest: &str) {
     }
 }
 
+/// That each limit and each number lands in the field with its name. What the limits do is tested in the core.
+fn check_limits(suite: &Suite) {
+    let defaults = TenantLimits::default();
+    let want = TenantLimits {
+        heap_bytes: 64 << 20,
+        max_queued_bytes: 16 << 20,
+        cpu_budget_ms: 0,
+        max_actors: 4096,
+        mailbox_capacity: 64,
+        max_inflight: 65536,
+        max_parallel_turns: 4,
+        max_payload_bytes: 65536,
+        max_reply_bytes: 65536,
+        turn_deadline_ms: 1000,
+        restart_budget: 3,
+        restart_window_ms: 10000,
+        restart_backoff_ms: 10,
+    };
+    if defaults != want {
+        suite.fail(format!("the default limits are {defaults:?}"));
+    }
+    let host = &suite.host;
+    suite.refused(
+        "no actors",
+        Error::Refused(Status::InvalidArgument),
+        host.open_limited(
+            "a",
+            &suite.guest,
+            &TenantLimits {
+                max_actors: 0,
+                ..defaults
+            },
+        ),
+    );
+    let limits = TenantLimits {
+        max_actors: 1,
+        max_payload_bytes: 24,
+        ..defaults
+    };
+    let vm = host
+        .open_limited("limited", &suite.guest, &limits)
+        .expect("open");
+    let actor = vm.spawn(0).expect("spawn");
+    suite.refused(
+        "one actor too many",
+        Error::Refused(Status::ActorQuota),
+        vm.spawn(0),
+    );
+    for _ in 0..3 {
+        turn(&actor, 0, 1, 0);
+    }
+    let large = actor.call(&[0; 25], &mut []).map_err(|error| error.status);
+    if large != Err(Status::PayloadTooLarge) {
+        suite.fail(format!("a message over the limit: {large:?}"));
+    }
+    let now = vm.usage().expect("usage");
+    if now.turns != 3
+        || now.turn_ns == 0
+        || now.live_actors != 1
+        || now.waiting_messages != 0
+        || now.used_bytes == 0
+        || now.used_bytes > now.committed_bytes
+    {
+        suite.fail(format!("the usage of a live tenant is {now:?}"));
+    }
+    vm.kill();
+    vm.wait_closed();
+    let after = vm.usage().expect("usage after the end");
+    let want = TenantUsage {
+        turns: 3,
+        turn_ns: now.turn_ns,
+        ..TenantUsage::default()
+    };
+    if after != want {
+        suite.fail(format!("after the end the usage is {after:?}"));
+    }
+}
+
+struct Unpark(std::thread::Thread);
+impl Wake for Unpark {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let waker = Arc::new(Unpark(std::thread::current())).into();
+    loop {
+        match future.as_mut().poll(&mut Context::from_waker(&waker)) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => std::thread::park(),
+        }
+    }
+}
+fn words(op: i64, a: i64, b: i64) -> Vec<u8> {
+    [op, a, b]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+/// Turns that do not hold a thread.
+fn check_async(suite: &Suite) {
+    const ACTORS: usize = 100;
+    const TURNS: usize = 20;
+    let status = |outcome: Result<Vec<u8>, CallError>| {
+        outcome.map_or_else(|error| error.status, |_| Status::Ok)
+    };
+    let host = TenantVmHost::new(4, 4).expect("a host of its own");
+    let vm = host
+        .open("async", &suite.guest, Duration::from_secs(30))
+        .expect("open");
+    let actors: Vec<_> = (0..ACTORS).map(|_| vm.spawn(0).expect("spawn")).collect();
+    let spinner = vm.spawn(0).expect("spawn");
+    let spinning = spinner.start(&words(6, 0, 0));
+    // All of them are under way at once. Each actor adds up its own turns.
+    let turns: Vec<_> = (0..ACTORS * TURNS)
+        .map(|i| actors[i / TURNS].start(&words(0, 1, 0)))
+        .collect();
+    for (i, turn) in turns.into_iter().enumerate() {
+        let outcome = if i % 2 == 0 {
+            turn.wait()
+        } else {
+            block_on(turn)
+        };
+        if outcome != Ok(((i % TURNS + 1) as i64).to_le_bytes().to_vec()) {
+            suite.fail(format!("async turn {i} ended with {outcome:?}"));
+        }
+    }
+    let large = actors[0].start(&vec![0; 1 << 20]);
+    if !large.is_ended() || status(large.wait()) != Status::PayloadTooLarge {
+        suite.fail("async large payload".into());
+    }
+    drop(actors[1].start(&words(0, 1, 0))); // nobody waits for this one, and it runs all the same
+    let after = block_on(actors[1].start(&words(0, 1, 0)));
+    if after != Ok((TURNS as i64 + 2).to_le_bytes().to_vec()) {
+        suite.fail(format!(
+            "a turn whose future was dropped did not run: {after:?}"
+        ));
+    }
+    if spinning.is_ended() {
+        suite.fail("the spinning turn ended by itself".into());
+    }
+    drop((vm, host));
+    let killed = status(block_on(spinning));
+    if killed != Status::TenantFailed {
+        suite.fail(format!("the killed async turn returned {killed}"));
+    }
+    if status(actors[0].start(&words(0, 1, 0)).wait()) == Status::Ok {
+        suite.fail("an async turn ran in a dropped tenant".into());
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     assert_eq!(args.len(), 4, "usage: GUEST_LIBRARY SHA256 CASES_TSV");
@@ -304,6 +462,8 @@ fn main() {
             .open("neighbour", &suite.guest, neighbour_deadline),
     );
     check_host(&suite, &args[1], &args[2]);
+    check_limits(&suite);
+    check_async(&suite);
     suite.neighbour_unharmed(neighbour, &mut state, "host checks");
 
     let failures = suite.failures.load(Ordering::Relaxed);

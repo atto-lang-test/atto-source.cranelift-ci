@@ -4,14 +4,17 @@
 //! Every type here may be used from any thread. A tenant keeps its host running, and an actor keeps its tenant's
 //! handle, so they can be dropped in any order.
 mod ffi;
+mod turn;
 
 use ffi::Raw;
 use std::ffi::CString;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use turn::Queue;
+pub use turn::TenantTurn;
 
-const REQUIRED_API_VERSION: u32 = 1;
+const REQUIRED_API_VERSION: u32 = 3;
 
 macro_rules! codes {
     ($(#[$doc:meta])* $name:ident { $($variant:ident = $code:literal),+ $(,)? }) => {
@@ -107,9 +110,90 @@ impl fmt::Display for CallError {
 }
 impl std::error::Error for CallError {}
 
+/// What one tenant may use. A tenant at a limit gets the status that is named with it. Zero is refused, except where
+/// it has a meaning below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)] // OresVmCLimits
+pub struct TenantLimits {
+    /// Memory of all its actors: [`Status::HeapBudget`].
+    pub heap_bytes: u64,
+    /// Memory of this process that its waiting messages may hold: [`Status::Busy`].
+    pub max_queued_bytes: u64,
+    /// Turn time over its whole life, 0 for no limit. Then it ends, with [`End::CpuBudget`].
+    pub cpu_budget_ms: u64,
+    /// Alive at once: [`Status::ActorQuota`].
+    pub max_actors: u32,
+    /// Messages that wait for one actor: [`Status::MailboxFull`].
+    pub mailbox_capacity: u32,
+    /// Messages that wait in the whole tenant: [`Status::Busy`].
+    pub max_inflight: u32,
+    /// Threads that it can hold at once. More turns wait.
+    pub max_parallel_turns: u32,
+    /// One message: [`Status::PayloadTooLarge`].
+    pub max_payload_bytes: u32,
+    /// One reply: [`Status::ReplyTooLarge`].
+    pub max_reply_bytes: u32,
+    /// CPU time of one turn.
+    pub turn_deadline_ms: u32,
+    /// Restarts of one actor within the window, 0 for none. Then it ends: [`Status::ActorTerminated`].
+    pub restart_budget: u32,
+    pub restart_window_ms: u32,
+    /// The wait before its next turn, which doubles with each failure in the window. 0 for none.
+    pub restart_backoff_ms: u32,
+}
+impl Default for TenantLimits {
+    /// The core's own defaults.
+    fn default() -> Self {
+        let mut limits = Self {
+            heap_bytes: 0,
+            max_queued_bytes: 0,
+            cpu_budget_ms: 0,
+            max_actors: 0,
+            mailbox_capacity: 0,
+            max_inflight: 0,
+            max_parallel_turns: 0,
+            max_payload_bytes: 0,
+            max_reply_bytes: 0,
+            turn_deadline_ms: 0,
+            restart_budget: 0,
+            restart_window_ms: 0,
+            restart_backoff_ms: 0,
+        };
+        unsafe { ffi::ores_vm_c_default_limits(&mut limits) };
+        limits
+    }
+}
+
+/// What one tenant has used. The first six only grow. After the tenant has ended they are final, and the others are 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C)] // OresVmCUsage
+pub struct TenantUsage {
+    pub turns: u64,
+    /// How long its turns held a thread. This is elapsed time, so it includes waiting for a busy CPU.
+    pub turn_ns: u64,
+    pub actor_restarts: u64,
+    /// Actors that spent their restart budget.
+    pub actors_terminated: u64,
+    /// Messages that a restart lost where no caller could be told.
+    pub mail_lost: u64,
+    /// Messages that waited for an actor that was terminated.
+    pub mail_abandoned: u64,
+    /// Memory taken from the system at this moment.
+    pub committed_bytes: u64,
+    /// The part of it that was given to actors.
+    pub used_bytes: u64,
+    pub live_actors: u64,
+    pub waiting_messages: u64,
+}
+const _: () = assert!(size_of::<TenantLimits>() == 64 && size_of::<TenantUsage>() == 80);
+
 // Each owner below holds a live pointer from the matching C function until its `drop`, and the `Arc`s keep a parent
 // alive for as long as its children. That is what the C API asks for, and it allows every handle on any thread.
-struct HostOwner(Raw);
+struct HostOwner {
+    raw: Raw,
+    /// Made when the first asynchronous turn starts.
+    queue: OnceLock<Option<Queue>>,
+}
 struct GuestOwner(Raw);
 struct VmOwner {
     raw: Raw,
@@ -130,7 +214,7 @@ unsafe impl Sync for ActorOwner {}
 
 impl Drop for HostOwner {
     fn drop(&mut self) {
-        unsafe { ffi::ores_vm_c_host_free(self.0) }
+        unsafe { ffi::ores_vm_c_host_free(self.raw) } // ends every turn, and only then may the queue close
     }
 }
 impl Drop for GuestOwner {
@@ -163,7 +247,10 @@ impl TenantVmHost {
         if host.is_null() {
             return Err(Error::HostNotStarted);
         }
-        Ok(Self(Arc::new(HostOwner(host))))
+        Ok(Self(Arc::new(HostOwner {
+            raw: host,
+            queue: OnceLock::new(),
+        })))
     }
 
     /// Admits a lowered guest library by its SHA-256. Loading a library already runs its code, so an untrusted one is
@@ -187,26 +274,39 @@ impl TenantVmHost {
         Ok(TenantGuest(GuestOwner(guest)))
     }
 
-    /// `tenant` is up to 128 ASCII letters, digits, `.`, `_` and `-`. A turn that uses more CPU time than
-    /// `turn_deadline` ends the tenant.
+    /// [`Self::open_limited`] with the default limits and this deadline for one turn.
     pub fn open(
         &self,
         tenant: &str,
         guest: &TenantGuest,
         turn_deadline: Duration,
     ) -> Result<TenantVm, Error> {
-        let refused = Error::Refused(Status::InvalidArgument);
         // The core refuses a deadline of zero.
-        let deadline_ms = u32::try_from(turn_deadline.as_millis()).map_err(|_| refused.clone())?;
+        let turn_deadline_ms = u32::try_from(turn_deadline.as_millis())
+            .map_err(|_| Error::Refused(Status::InvalidArgument))?;
+        let limits = TenantLimits {
+            turn_deadline_ms,
+            ..TenantLimits::default()
+        };
+        self.open_limited(tenant, guest, &limits)
+    }
+
+    /// `tenant` is up to 128 ASCII letters, digits, `.`, `_` and `-`.
+    pub fn open_limited(
+        &self,
+        tenant: &str,
+        guest: &TenantGuest,
+        limits: &TenantLimits,
+    ) -> Result<TenantVm, Error> {
         // C would cut the name at a NUL, and then two different tenants could end up with one name.
-        let tenant = CString::new(tenant).map_err(|_| refused)?;
+        let tenant = CString::new(tenant).map_err(|_| Error::Refused(Status::InvalidArgument))?;
         let mut status = 0;
         let raw = unsafe {
-            ffi::ores_vm_c_open_guest(
-                self.0.0,
+            ffi::ores_vm_c_open_guest_limited(
+                self.0.raw,
                 tenant.as_ptr(),
                 guest.0.0,
-                deadline_ms,
+                limits,
                 &mut status,
             )
         };
@@ -230,7 +330,7 @@ impl TenantVm {
     /// `kind` is the index of the actor kind in the guest library.
     pub fn spawn(&self, kind: u32) -> Result<TenantActor, Error> {
         let mut status = 0;
-        let raw = unsafe { ffi::ores_vm_c_spawn(self.0.host.0, self.0.raw, kind, &mut status) };
+        let raw = unsafe { ffi::ores_vm_c_spawn(self.0.host.raw, self.0.raw, kind, &mut status) };
         if raw.is_null() {
             return Err(Error::Refused(Status::from_code(status)));
         }
@@ -240,19 +340,29 @@ impl TenantVm {
         }))
     }
 
+    /// What it has used so far. Still answers after the tenant has ended, and can wait for a moment while it ends.
+    pub fn usage(&self) -> Result<TenantUsage, Error> {
+        let mut usage = TenantUsage::default();
+        let status = unsafe { ffi::ores_vm_c_usage(self.0.host.raw, self.0.raw, &mut usage) };
+        match Status::from_code(status) {
+            Status::Ok => Ok(usage),
+            status => Err(Error::Refused(status)),
+        }
+    }
+
     /// Ends the tenant now, also in the middle of a turn. Does not wait.
     pub fn kill(&self) -> Status {
-        Status::from_code(unsafe { ffi::ores_vm_c_kill(self.0.host.0, self.0.raw) })
+        Status::from_code(unsafe { ffi::ores_vm_c_kill(self.0.host.raw, self.0.raw) })
     }
 
     /// Lets the mail that is already queued run, then ends the tenant. Does not wait.
     pub fn begin_shutdown(&self) -> Status {
-        Status::from_code(unsafe { ffi::ores_vm_c_begin_shutdown(self.0.host.0, self.0.raw) })
+        Status::from_code(unsafe { ffi::ores_vm_c_begin_shutdown(self.0.host.raw, self.0.raw) })
     }
 
     /// Blocks until the tenant has ended, its memory is gone, and no thread can be inside it.
     pub fn wait_closed(&self) -> End {
-        End::from_code(unsafe { ffi::ores_vm_c_wait_closed(self.0.host.0, self.0.raw) })
+        End::from_code(unsafe { ffi::ores_vm_c_wait_closed(self.0.host.raw, self.0.raw) })
     }
 }
 impl Drop for TenantVm {
@@ -279,7 +389,7 @@ impl TenantActor {
         let mut length = 0;
         let status = Status::from_code(unsafe {
             ffi::ores_vm_c_call(
-                self.0.vm.host.0,
+                self.0.vm.host.raw,
                 self.0.raw,
                 input.as_ptr(),
                 input_length,
@@ -297,8 +407,33 @@ impl TenantActor {
         }
     }
 
+    /// Starts one turn without holding a thread. The input is copied before this returns. The turn runs whether or not
+    /// the future is polled or kept, and the future always completes, also if the tenant ends.
+    pub fn start(&self, input: &[u8]) -> TenantTurn {
+        let host = &self.0.vm.host;
+        let refused = |status| TenantTurn::refused(CallError { status, needed: 0 });
+        let Ok(input_length) = u32::try_from(input.len()) else {
+            return refused(Status::PayloadTooLarge);
+        };
+        let Some(queue) = host.queue.get_or_init(Queue::new) else {
+            return refused(Status::Busy);
+        };
+        queue.start(|raw, token| {
+            Status::from_code(unsafe {
+                ffi::ores_vm_c_start(
+                    host.raw,
+                    self.0.raw,
+                    input.as_ptr(),
+                    input_length,
+                    raw,
+                    token,
+                )
+            })
+        })
+    }
+
     /// Lets the mail that is already queued run, then ends the actor. Does not wait.
     pub fn stop(&self) -> Status {
-        Status::from_code(unsafe { ffi::ores_vm_c_stop_actor(self.0.vm.host.0, self.0.raw) })
+        Status::from_code(unsafe { ffi::ores_vm_c_stop_actor(self.0.vm.host.raw, self.0.raw) })
     }
 }
