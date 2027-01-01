@@ -160,6 +160,15 @@ fn malformed_module_headers_are_rejected() {
             "E_",
         );
     }
+    for name in ["class", "foo.class"] {
+        for body in ["as BODY end", "{ BODY }"] {
+            let module = body.replace("BODY", "pub fnc one(): int { return 1; }");
+            package.rejects(
+                &format!("define module {name} {module}\npub fnc main(): int {{ return 1; }}\n"),
+                "E_RESERVED",
+            );
+        }
+    }
 }
 
 #[test]

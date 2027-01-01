@@ -32,21 +32,24 @@ fail with `E_COVERAGE_UNSUPPORTED`, and nothing is written.
 ## Nominal programs
 
 `orescranelift emit-coverage-nominal-object-v1 SOURCE.atto UNIT MAP.json > OBJECT`
-does the same for `emit-hosted-nominal-object-v1`: one file with classes, enums,
-`Option`, `Result`, arrays, text, loops, `guard` and `match`. The entry point is
-`int32_t oreslang_nominal_entry_v1(int64_t *)`, and the counters, their limit and
-the map are as above. The map target ends in `-nominal-object`.
+does the same for `emit-hosted-nominal-object-v1`: one file with classes, actors,
+enums, `Option`, `Result`, arrays, text, loops, `guard` and `match`. The entry
+point is that of the ordinary object, and the counters, their limit and the map
+are as above. The map target ends in `-nominal-object`.
 
 - Methods are `<Class>.<name>/<arity>`; the arity leaves out `self`.
+- An actor's handler is `<Actor>.receive/1`. Its members and the hooks `init`,
+  `on_start` and `tear_down` are `<Actor>.<name>/<arity>`. All instances of an
+  actor share the counters, and the hits of a turn that failed or was restarted
+  stay.
 - Sites have the line and column that atto-source.rs reports.
 - The arms of a returned `match` are statements. Other `match` arms have no site
   of their own; the statements in them do.
 - Each build also compiles the program without its counters and requires the
   bytes of the ordinary object.
 
-These fail with `E_COVERAGE_UNSUPPORTED`: imports, modules and namespaces;
-actors, tasks, channels and hosted programs; `try`, `throw`, `raise`, `panic`,
-`trap`, `defer` and `recover` (`throw!` is counted); `match` inside a larger
+These fail with `E_COVERAGE_UNSUPPORTED`: imports, modules and namespaces; tasks
+and channels; `try`, `trap`, `defer` and `recover`; `match` inside a larger
 expression; generic declarations; and `mtd` methods outside a class. The last two
 have no agreed site key yet.
 
