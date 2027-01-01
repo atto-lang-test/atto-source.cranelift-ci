@@ -10109,12 +10109,19 @@ fn checked_root(
     uses_http |= awaits_future && kept.awaits_runtime;
     uses_dispatch |= kept.dispatch;
     purity::check(&declarations, &functions, &tasks)?;
+    // A thread starts its function with the one argument it was given.
+    let threads: Vec<usize> = declarations
+        .thread_entries
+        .borrow()
+        .iter()
+        .map(|thread| thread.function)
+        .collect();
     let uses_array_view = columns::load_once(
         &declarations,
         &mut functions,
         &mut tasks,
         &mail_tasks.values().copied().collect(),
-        serve_callbacks.iter().copied().chain(entry),
+        serve_callbacks.iter().copied().chain(entry).chain(threads),
     );
     let channels = declarations
         .channel_types
