@@ -9833,7 +9833,7 @@ impl<'d> Checker<'d> {
         let ty = signature.result;
         if signature.suspends {
             if !immediately_awaited {
-                self.require_awaited(&signature, ty)?;
+                self.require_awaited(signature, ty)?;
                 Self::no_rows(&actuals)?;
                 if let Some(audit) = &mut self.audit {
                     audit.unsupported("kept suspending call outside observed ownership profile");
