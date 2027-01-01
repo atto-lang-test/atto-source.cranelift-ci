@@ -17,6 +17,10 @@ fnc eat(rebind Box b): int { return b.value; }
 
 /// The record of `main` for each body.
 fn records(bodies: &[&str]) -> Vec<String> {
+    records_of("main", bodies)
+}
+/// The record of `function` in the program with each body of `main`.
+fn records_of(function: &str, bodies: &[&str]) -> Vec<String> {
     let dir = std::env::temp_dir().join(format!(
         "atto-borrow-graphs-{}-{:?}",
         std::process::id(),
@@ -48,11 +52,12 @@ fn records(bodies: &[&str]) -> Vec<String> {
     std::fs::remove_dir_all(&dir).unwrap();
     (0..bodies.len())
         .map(|index| {
-            let (file, main) = (format!("/{index}.atto\""), "\"function\":\"main\"");
+            let file = format!("/{index}.atto\"");
+            let wanted = format!("\"function\":\"{function}\"");
             report
                 .lines()
-                .find(|line| line.contains(&file) && line.contains(main))
-                .unwrap_or_else(|| panic!("no record of main: {}\n{report}", bodies[index]))
+                .find(|line| line.contains(&file) && line.contains(&wanted))
+                .unwrap_or_else(|| panic!("no record of {function}: {}\n{report}", bodies[index]))
                 .to_owned()
         })
         .collect()
@@ -184,4 +189,72 @@ fn a_sent_object_is_moved() {
     assert!(records[1].contains("\"code\":\"E_MOVED\""));
     // The compiler wants `take!` here, which a graph cannot say.
     assert!(!records[2].contains("\"mir\":"), "{}", records[2]);
+}
+
+/// The records of a receive of `Box` with each body.
+fn receives(bodies: &[&str]) -> Vec<String> {
+    let sources: Vec<_> = bodies
+        .iter()
+        .map(|body| {
+            format!(
+                "return 0; }} define actor Sink as receive(ActorMail<Box> mail): void {{ return; }} end \
+                 define actor Worker as let int total = 0; let ActorRef<Sink> sink; \
+                 init(ActorRef<Sink> to): void using state.write {{ \
+                 self.handle_state(critical-write |s| -> {{ s.sink = to; }}); }} \
+                 receive(ActorMail<Box> mail): void using state.read, state.write {{ \
+                 val sink = self.handle_state(critical-read |s| -> s.sink); {body} }} end \
+                 fnc unused(): int {{ return 0;"
+            )
+        })
+        .collect();
+    let sources: Vec<_> = sources.iter().map(String::as_str).collect();
+    records_of("$actor_1", &sources)
+}
+
+#[test]
+fn a_receive_owns_its_message() {
+    let records = receives(&[
+        "show(mail.value);",
+        "sink.send(take! mail.value);",
+        "val lent = borrow! mail.value; show(lent); sink.send(take! mail.value);",
+        "if mail.value.value > 3 { sink.send(take! mail.value); } else { eat(take! mail.value); }",
+        "self.handle_state(critical-write |s| -> { s.total = mail.value.value; }); eat(take! mail.value);",
+    ]);
+    for (record, moves) in records.iter().zip([0, 1, 1, 2, 1]) {
+        assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+        let operations = operations(record).concat();
+        let found = operations.iter().filter(|op| **op == "Move").count();
+        assert_eq!(found, moves, "{record}");
+        // The message is there when the receive starts.
+        assert_eq!(operations.first(), Some(&"Init"), "{record}");
+    }
+}
+
+#[test]
+fn a_refused_use_of_a_message_is_in_the_graph() {
+    let records = receives(&[
+        "sink.send(take! mail.value); show(mail.value);",
+        "sink.send(take! mail.value); sink.send(take! mail.value);",
+        "if mail.value.value > 3 { sink.send(take! mail.value); } show(mail.value);",
+        "let int n = 0; while n < 2 do n = n + 1; sink.send(take! mail.value); done",
+        "val lent = borrow! mail.value; sink.send(take! mail.value); show(lent);",
+    ]);
+    let codes = ["E_MOVED", "E_MOVED", "E_MOVED", "E_MOVED", "E_BORROW"];
+    for (record, code) in records.iter().zip(codes) {
+        assert!(record.contains(&format!("\"code\":\"{code}\"")), "{record}");
+        assert!(
+            operations(record).concat().contains(&"Move"),
+            "the graph lacks the move: {record}"
+        );
+    }
+}
+
+#[test]
+fn state_that_owns_objects_has_no_graph() {
+    let source = "return 0; } define actor Keeper as let Array<int> kept = [1, 2]; \
+                  receive(ActorMail<Box> mail): void { show(mail.value); } end \
+                  fnc unused(): int { return 0;";
+    for record in records_of("$actor_0", &[source]) {
+        assert!(!record.contains("\"mir\":"), "{record}");
+    }
 }

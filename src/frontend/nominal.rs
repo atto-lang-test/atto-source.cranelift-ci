@@ -7798,6 +7798,7 @@ impl<'d> Checker<'d> {
                     | Expr::Binary(..)
                     | Expr::Task(..)
                     | Expr::Spawn(..)
+                    | Expr::StateGuard(..)
             ) {
                 audit.unsupported("expression outside bounded ownership observation");
             }
@@ -11414,7 +11415,9 @@ fn checked_units(
                     .iter()
                     .any(|class| class.fields.iter().any(|field| field.ty.owner()))
                 || !declarations.interfaces.is_empty()
-                || signature.actor.is_some()
+                || signature
+                    .actor
+                    .is_some_and(|actor| !declarations.records_actor(actor))
                 || signature.suspends
                     && signature
                         .params
