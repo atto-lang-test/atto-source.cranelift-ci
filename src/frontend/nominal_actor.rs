@@ -477,6 +477,7 @@ impl Checker<'_> {
             }
         }
         let id = self.declarations.actor_index(self.signature.unit, actor)?;
+        self.only_started(id)?;
         if self.declarations.is_mail_actor(id) {
             return self.mail_spawn(scope, id, args, capacity, selection);
         }

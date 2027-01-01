@@ -73,6 +73,8 @@ mod migration;
 #[path = "nominal_namespace.rs"]
 mod namespace;
 pub(crate) use namespace::{published_names, shared_names};
+#[path = "nominal_protocol.rs"]
+mod protocol;
 #[path = "nominal_stream.rs"]
 mod stream;
 #[path = "nominal_targets.rs"]
@@ -653,6 +655,9 @@ struct Parser {
     /// Token of the last expression's outermost operator, or its first token.
     root: usize,
     cover: Option<coverage::Plan>,
+    protocols: protocol::Protocols,
+    /// Reads declarations of the compiler, whose names may contain `$`.
+    generated: bool,
 }
 /// Whether a token is 2^63, which is an int only after a minus sign.
 fn is_minimum_magnitude(token: &str) -> bool {
@@ -712,9 +717,18 @@ impl Parser {
         } else {
             HashSet::new()
         };
-        Ok(Self {
+        let mut parser = Self {
             words,
             tokens: crate::module_names::normalize(tokens, modules).map_err(error)?,
+            ..Self::empty()
+        };
+        parser.find_protocols()?;
+        Ok(parser)
+    }
+    fn empty() -> Self {
+        Self {
+            words: HashSet::new(),
+            tokens: Vec::new(),
             at: 0,
             guard_binding: None,
             targets: Vec::new(),
@@ -725,7 +739,9 @@ impl Parser {
             in_constructor: false,
             root: 0,
             cover: None,
-        })
+            protocols: protocol::Protocols::default(),
+            generated: false,
+        }
     }
     fn peek(&self) -> &str {
         &self.tokens[self.at]
@@ -755,46 +771,42 @@ impl Parser {
     }
     fn name(&mut self) -> Result<String, String> {
         let value = self.peek();
-        if !value
-            .as_bytes()
-            .first()
-            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-            || !value
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
-            || matches!(
-                value,
-                "define"
-                    | "module"
-                    | "class"
-                    | "actor"
-                    | "as"
-                    | "end"
-                    | "pub"
-                    | "fnc"
-                    | "routine"
-                    | "return"
-                    | "if"
-                    | "ifnot"
-                    | "unless"
-                    | "do"
-                    | "guard"
-                    | "else"
-                    | "elif"
-                    | "fi"
-                    | "let"
-                    | "val"
-                    | "final"
-                    | "new"
-                    | "mut"
-                    | "true"
-                    | "false"
-                    | "is"
-                    | "eq"
-                    | "neq"
-                    | "constructor"
-            )
-        {
+        if !value.as_bytes().first().is_some_and(|c| {
+            c.is_ascii_alphabetic() || *c == b'_' || (self.generated && *c == b'$')
+        }) || !value.bytes().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.') || (self.generated && c == b'$')
+        }) || matches!(
+            value,
+            "define"
+                | "module"
+                | "class"
+                | "actor"
+                | "as"
+                | "end"
+                | "pub"
+                | "fnc"
+                | "routine"
+                | "return"
+                | "if"
+                | "ifnot"
+                | "unless"
+                | "do"
+                | "guard"
+                | "else"
+                | "elif"
+                | "fi"
+                | "let"
+                | "val"
+                | "final"
+                | "new"
+                | "mut"
+                | "true"
+                | "false"
+                | "is"
+                | "eq"
+                | "neq"
+                | "constructor"
+        ) {
             return Err(error(format!("expected identifier, found {value}")));
         }
         let result = value.to_owned();
@@ -906,7 +918,8 @@ impl Parser {
             }
             self.need(">")?;
         }
-        Ok(TypeSyntax {
+        protocol::kept(name.last().map_or("", String::as_str), &args)?;
+        self.protocol_handle(TypeSyntax {
             name,
             args,
             lifetime: None,
@@ -1311,7 +1324,20 @@ impl Parser {
                     ));
                 }
             }
-            Expr::Spawn(actor, args, mailbox_capacity, selection)
+            match self.protocol_start(&actor) {
+                Some(start)
+                    if mailbox_capacity.is_none()
+                        && selection == SupervisorSelection::InheritedLegacy =>
+                {
+                    Expr::Call(Box::new(start), args)
+                }
+                Some(_) => {
+                    return Err(error(
+                        "E_PROTOCOL_SPAWN: an actor with a protocol is spawned without options",
+                    ));
+                }
+                None => Expr::Spawn(actor, args, mailbox_capacity, selection),
+            }
         } else if self.peek() == "Stream"
             && self.tokens.get(self.at + 1).is_some_and(|v| v == ".")
             && self
@@ -2490,6 +2516,19 @@ impl Parser {
         self.need("actor")?;
         let name = self.name()?;
         self.cover_type(Some(("actor", &name)));
+        let implemented = if self.eat("implements") {
+            if isolated || unary {
+                return Err(error(
+                    "E_TYPE: an actor with a protocol is `define actor` or `define serial actor`",
+                ));
+            }
+            self.name()?;
+            Some(self.protocol_contract(&name)?)
+        } else {
+            None
+        };
+        // One client takes one step at a time, so its turns are serial anyway.
+        let serial = serial || implemented.is_some();
         let mut one_way = None;
         let mut received = if self.eat("receives") {
             Some(self.ty(0)?)
@@ -2556,6 +2595,15 @@ impl Parser {
             Some((request, reply))
         } else {
             None
+        };
+        let contract = match implemented {
+            Some(_) if contract.is_some() || one_way.is_some() || pipe_contract.is_some() => {
+                return Err(error(
+                    "E_TYPE: the protocol already says what the actor receives and sends",
+                ));
+            }
+            Some(implemented) => Some(implemented),
+            None => contract,
         };
         self.need("as")?;
         let mut fields = Vec::new();
@@ -2858,7 +2906,9 @@ impl Parser {
                 methods.extend(block);
             } else if self.eat("define") {
                 public = public.max(self.visibility()?);
-                if self.eat("state") {
+                if self.eat("protocol") {
+                    self.skip_protocol()?;
+                } else if self.eat("state") {
                     self.need("on")?;
                     self.need("actor")?;
                     let actor = self.name()?;
@@ -2978,6 +3028,15 @@ impl Parser {
                 )));
             }
         }
+        for field in classes.iter().flat_map(|class| &class.fields) {
+            protocol::kept("a field", std::slice::from_ref(&field.ty))?;
+        }
+        for field in actors.iter().flat_map(|actor| &actor.fields) {
+            protocol::kept("actor state", std::slice::from_ref(&field.ty))?;
+        }
+        let (handles, steps) = self.protocol_declarations(&actors, &classes)?;
+        classes.extend(handles);
+        functions.extend(steps);
         let uses_http = self
             .tokens
             .iter()
@@ -8744,6 +8803,9 @@ impl<'d> Checker<'d> {
         let enclosing_reads = self.temporary_loans.clone();
         let enclosing_fields = self.temporary_field_loans.clone();
         let enclosing_writes = self.temporary_exclusive.clone();
+        if let Some((step, args)) = self.protocol_call(scope, callee, args)? {
+            return self.call(scope, &step, &args, immediately_awaited);
+        }
         let function_value = match callee {
             Expr::Name(name) => scope
                 .get(name)
@@ -9663,7 +9725,7 @@ impl<'d> Checker<'d> {
         right: &Scope,
     ) -> Result<(), String> {
         for (name, binding) in before {
-            if let Some(unused) = self.declarations.must_use(binding.ty)
+            if let Some(unused) = self.unfinished(binding.ty)
                 && let (Some(left), Some(right)) = (left.get(name), right.get(name))
                 && left.moved != right.moved
             {
@@ -9678,7 +9740,7 @@ impl<'d> Checker<'d> {
             if binding.index >= minimum
                 && binding.access == Access::Own
                 && !binding.moved
-                && let Some(unused) = self.declarations.must_use(binding.ty)
+                && let Some(unused) = self.unfinished(binding.ty)
             {
                 return Err(error(format!("{unused} or transferred")));
             }
@@ -10690,6 +10752,13 @@ impl<'d> Checker<'d> {
                         _ => errors::Capability::Panicable,
                     };
                     let failure = self.failure_value(scope, expression, capability)?;
+                    if !matches!(statement, Stmt::Panic(_)) {
+                        // What the catch block can still see may be finished there.
+                        let kept = self.exceptional_ownership.last();
+                        let mut left = scope.clone();
+                        left.retain(|name, _| kept.is_none_or(|kept| !kept.contains_key(name)));
+                        self.require_consumed_try_writes(&left, 0)?;
+                    }
                     if matches!(statement, Stmt::Throw(_))
                         && let Some(audit) = &mut self.audit
                     {
