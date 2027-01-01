@@ -44,8 +44,12 @@ finish() {
     return "$status"
 }
 
+emit() { # emit KIND NAME
+    "$compiler" emit-hosted-nominal-object-v1 "$fixtures/$1/$2.atto" > "$output/$2.o" 2> "$output/$2.log"
+}
+
 build() { # build KIND NAME
-    "$compiler" emit-hosted-nominal-object-v1 "$fixtures/$1/$2.atto" > "$output/$2.o" 2> "$output/$2.log" ||
+    emit "$1" "$2" ||
         { fail "$2" 'the compiler refused it' "$output/$2.log"; return 1; }
     bash "$llvm/scripts/build-native-source-cli.sh" "$output/$2.o" "$output/$2" > "$output/$2.log" 2>&1 ||
         { fail "$2" 'it did not link' "$output/$2.log"; return 1; }
@@ -107,14 +111,28 @@ run_denied() {
     printf 'ok   denied\n'
 }
 
+# Each of these loses a thread or its handle, and names the error it must give.
+run_reject() { # run_reject NAME
+    local name="$1" expected
+    expected="$(sed -n '1s#^// expect: ##p' "$fixtures/reject/$name.atto")"
+    if emit reject "$name"; then
+        fail "$name" 'the compiler accepted it'
+    elif [[ -z "$expected" ]] || ! grep -qF "$expected" "$output/$name.log"; then
+        fail "$name" "it was refused without: $expected" "$output/$name.log"
+    else
+        printf 'ok   %s\n' "$name"
+    fi
+}
+
 one() { # one KIND NAME
+    if [[ "$1" == reject ]]; then run_reject "$2"; return; fi
     build "$1" "$2" || return 0
     "run_$1" "$2"
     if [[ "$2" == join-int ]]; then run_denied; fi
 }
 
 programs=()
-for file in "$fixtures"/pass/*.atto "$fixtures"/stopped/*.atto; do
+for file in "$fixtures"/pass/*.atto "$fixtures"/stopped/*.atto "$fixtures"/reject/*.atto; do
     name="$(basename "$file" .atto)"
     kind="$(basename "$(dirname "$file")")"
     if [[ $# -gt 0 && " $* " != *" $name "* ]]; then continue; fi

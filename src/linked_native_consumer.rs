@@ -82,6 +82,8 @@ fn emit_consumer_impl(
             compiler_owned: false,
             imports: Vec::new(),
             source_identity: None,
+            scope: None,
+            importer_scope: None,
             source: format!("pub fnc {alias}(): int {{ return 0; }}"),
         })
         .collect();
