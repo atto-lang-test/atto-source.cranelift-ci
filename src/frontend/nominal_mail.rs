@@ -823,11 +823,7 @@ impl Checker<'_> {
                     &mut arm_scope,
                     name.to_owned(),
                     ty,
-                    if ty.owner() {
-                        Access::Read
-                    } else {
-                        Access::Copy
-                    },
+                    self.payload_access(ty, lender),
                     BindingFlavor::Read,
                     lender.filter(|_| ty.owner()),
                 )?;

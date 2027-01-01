@@ -380,7 +380,7 @@ impl Declarations {
                         .expect("registered enum");
                     self.define_enum(unit, nested, &raw, depth + 1)?;
                 }
-                let ty = self.resolve_type(unit, syntax)?;
+                let ty = self.resolve_member(unit, syntax)?;
                 let kinds = match ty {
                     Ty::Int | Ty::Bool | Ty::Enum(_) => vec![Ty::Int],
                     Ty::Text => vec![Ty::Text],
@@ -897,6 +897,18 @@ impl Checker<'_> {
         .then_some(subject.root)
         .flatten()
     }
+    /// How an arm holds its payload. An owned payload is read through its lender.
+    /// A nested `Option` or `Result` of plain values has none and never changes,
+    /// so the arm owns it and may pass it on with `take!`.
+    pub(super) fn payload_access(&self, ty: Ty, lender: Option<usize>) -> Access {
+        if !ty.owner() {
+            Access::Copy
+        } else if lender.is_none() && self.declarations.copy_sum(ty) {
+            Access::Own
+        } else {
+            Access::Read
+        }
+    }
     /// Lets a borrowed `Option` or `Result` of plain values be returned.
     pub(super) fn share_copy_sum(&self, value: TypedValue) -> TypedValue {
         if value.access == Access::Read && self.declarations.copy_sum(value.ty) {
@@ -987,12 +999,7 @@ impl Checker<'_> {
                     arm,
                     (*name).to_owned(),
                     *ty,
-                    // A nested Option or Result is read through the value matched.
-                    if ty.owner() {
-                        Access::Read
-                    } else {
-                        Access::Copy
-                    },
+                    self.payload_access(*ty, lender),
                     BindingFlavor::Read,
                     lender.filter(|_| ty.owner()),
                 )?;

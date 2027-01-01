@@ -114,9 +114,9 @@ impl<'a> Effects<'a> {
                 self.values(args);
             }
             Value::InterfaceCall(targets, receiver, args) => {
-                for (_, function) in targets {
-                    self.calls.insert(*function);
-                }
+                let targets = targets.list();
+                self.calls
+                    .extend(targets.iter().map(|(_, function)| function));
                 if targets.is_empty() {
                     self.mark("unresolved interface dispatch");
                 }
@@ -320,7 +320,7 @@ fn verify_choice(
                 declarations
                     .functions
                     .get(*index)
-                    .map_or("unresolved callable", |function| function.name.as_str())
+                    .map_or("a function value", |function| function.name.as_str())
             })
             .collect::<Vec<_>>();
         if names.is_empty() {
@@ -381,7 +381,10 @@ pub(super) fn check(
         for choice in &summary.conditionals {
             verify_choice(
                 choice,
-                &declarations.functions[index].name,
+                declarations
+                    .functions
+                    .get(index)
+                    .map_or("a function value", |function| function.name.as_str()),
                 &summaries,
                 declarations,
             )?;
