@@ -6026,8 +6026,10 @@ impl Declarations {
     /// Find the `mut` and `rebind` parameters whose body keeps the value: it
     /// checks when the value is owned, but not when it is lent. A body that
     /// fails both ways keeps the loan as written, and the ordinary check
-    /// reports the error. The answer never depends on another function, because
-    /// passing `take!` on needs an owned value however the callee uses it.
+    /// reports the error. If it uses an owned value after a move, the value
+    /// counts as kept, so that the report names the move and not the loan. The
+    /// answer never depends on another function, because passing `take!` on
+    /// needs an owned value however the callee uses it.
     fn infer_kept_parameters(&mut self) {
         let marks = self.structural_marks();
         let mut kept = Vec::new();
@@ -6049,14 +6051,21 @@ impl Declarations {
                 if signature.implicit_receiver {
                     checker.receiver_effects = Some(ReceiverEffects::default());
                 }
-                checker.callable(&mut None).is_ok()
+                checker.callable(&mut None).map(drop)
             };
-            if checks(HashSet::new()) || !checks(open.iter().copied().collect()) {
+            if checks(HashSet::new()).is_ok() {
+                continue;
+            }
+            let owned = checks(open.iter().copied().collect());
+            if owned
+                .as_ref()
+                .is_err_and(|failure| !failure.contains("E_MOVED:"))
+            {
                 continue;
             }
             for &lent in &open {
                 let others = open.iter().copied().filter(|other| *other != lent);
-                if open.len() == 1 || !checks(others.collect()) {
+                if open.len() == 1 || checks(others.collect()) != owned {
                     kept.push((index, lent));
                 }
             }
@@ -7921,6 +7930,8 @@ impl<'d> Checker<'d> {
                     | Expr::Task(..)
                     | Expr::Spawn(..)
                     | Expr::StateGuard(..)
+                    | Expr::IsError(..)
+                    | Expr::Caught(..)
             ) {
                 audit.unsupported("expression outside bounded ownership observation");
             }
@@ -9744,6 +9755,9 @@ impl<'d> Checker<'d> {
         for handler in &mut self.exceptional_ownership {
             Self::merge_moves(handler, scope);
         }
+        if let Some(audit) = &mut self.audit {
+            audit.may_throw(scope);
+        }
     }
     fn enter_loop_edges(&mut self) {
         self.loop_edges.push(LoopOwnershipEdges {
@@ -11539,7 +11553,9 @@ fn checked_units(
         if let Some(audit) = &mut checker.audit
             && (signature.routine
                 || signature.name.contains('<')
-                || signature.result.owner() && signature.named_lifetime.is_none()
+                || signature.result.owner()
+                    && signature.named_lifetime.is_none()
+                    && !matches!(signature.result, Ty::Class(_))
                 || declarations
                     .classes
                     .iter()
