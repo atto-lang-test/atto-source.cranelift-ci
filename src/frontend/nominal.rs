@@ -4422,6 +4422,7 @@ impl Declarations {
                         // the value, so a call has to transfer it.
                         if formal.rebind && formal.transfer {
                             formal.loan = Loan::Take;
+                            formal.declared = Loan::Take;
                         }
                         params.push(formal);
                     }
@@ -5390,9 +5391,15 @@ impl<'d> Checker<'d> {
             _ => false,
         };
         if formal.transfer && formal.loan == Loan::Take && lent {
+            // Only an interface method declares a transfer without `take!`.
+            let reason = if formal.declared == Loan::Take {
+                "through an interface, rebind parameter {} always receives the value"
+            } else {
+                "the body keeps parameter {}, so a loan is not enough"
+            };
             return Err(error(format!(
-                "E_OWNERSHIP: the body keeps parameter {}, so a loan is not enough; pass it with take!",
-                formal.name
+                "E_OWNERSHIP: {}; pass it with take!",
+                reason.replace("{}", &formal.name)
             )));
         }
         let mut value = self.argument_value(scope, arg, formal.ty, exclusive)?;
