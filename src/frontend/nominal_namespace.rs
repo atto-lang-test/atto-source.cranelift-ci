@@ -104,6 +104,10 @@ impl RawUnit {
             })
             .or_else(|| alias.map(|(_, _, public)| ("type", *public)))
     }
+    /// Whether this is the module `name`.
+    pub(super) fn is_module(&self, name: &str) -> bool {
+        self.module.as_ref().is_some_and(|(own, _)| own == name)
+    }
     /// Whether the file declares a class, interface, enum, actor or error `name`.
     pub(super) fn declares_type(&self, name: &str) -> bool {
         self.classes.iter().any(|class| class.name == name)
@@ -145,13 +149,19 @@ pub(super) fn type_home(units: &[RawUnit], user: usize, name: &str) -> (usize, S
     (user, name.to_owned())
 }
 
-/// The names a file offers to its namespace, or none for a file with modules.
+/// The names a file offers to its namespace, for a dotted module its first part.
 pub(crate) fn shared_names(source: &str) -> Result<Vec<String>, String> {
     let unit = Parser::new(source, &[])?.unit(false, true)?;
-    if unit.module.is_some() || !unit.file_modules.is_empty() {
-        return Ok(Vec::new());
+    let module = |unit: &RawUnit| {
+        let (name, _) = unit.module.as_ref().filter(|_| !unit.internal_module)?;
+        name.split('.').next().map(str::to_owned)
+    };
+    // A file that holds only one module is that module.
+    if unit.module.is_some() {
+        return Ok(module(&unit).into_iter().collect());
     }
-    let mut names: Vec<String> = unit.functions.into_iter().map(|f| f.name).collect();
+    let mut names: Vec<String> = unit.file_modules.iter().filter_map(module).collect();
+    names.extend(unit.functions.into_iter().map(|f| f.name));
     names.extend(unit.classes.into_iter().map(|class| class.name));
     names.extend(unit.interfaces.into_iter().map(|interface| interface.name));
     names.extend(unit.actors.into_iter().map(|actor| actor.name));
@@ -160,6 +170,64 @@ pub(crate) fn shared_names(source: &str) -> Result<Vec<String>, String> {
     names.extend(unit.aliases.into_iter().map(|(name, _, _)| name));
     names.retain(|name| name != "main" && !unit.reach.internal.contains(name));
     Ok(names)
+}
+
+/// The dotted modules each namespace shares, of every linked file. The parser
+/// reads such a name as one word, so it has to know them first.
+#[derive(Default)]
+pub(super) struct DottedModules(Vec<(String, String)>);
+
+impl DottedModules {
+    pub(super) fn of(units: &[LinkedUnit]) -> Result<Self, String> {
+        let mut found = Self::default();
+        let mut files = HashSet::new();
+        found.add(units, &mut files)?;
+        Ok(found)
+    }
+    fn add<'a>(
+        &mut self,
+        units: &'a [LinkedUnit],
+        files: &mut HashSet<&'a PathBuf>,
+    ) -> Result<(), String> {
+        for unit in units {
+            if let (Some(path), Some(scope)) = (&unit.source_identity, &unit.scope)
+                && files.insert(path)
+            {
+                let names = crate::module_names::shared_dotted(&lex(&unit.source)?);
+                self.0
+                    .extend(names.into_iter().map(|name| (scope.clone(), name)));
+            }
+            self.add(&unit.imports, files)?;
+        }
+        Ok(())
+    }
+    pub(super) fn seen_from(&self, scope: Option<&str>) -> impl Iterator<Item = &str> {
+        let seen = self.0.iter().filter(move |(own, _)| scope == Some(own));
+        seen.map(|(_, name)| name.as_str())
+    }
+}
+
+impl ModuleGraph {
+    /// Binds the modules of each namespace in all its files, like an import.
+    pub(super) fn share_modules(&mut self) {
+        let shared = |unit: &RawUnit| {
+            let (name, _) = unit.module.as_ref()?;
+            (!unit.internal_module).then(|| (unit.reach.scope.clone(), name.clone()))
+        };
+        let modules: Vec<_> = self.units.iter().map(shared).collect();
+        for (at, user) in self.units.iter_mut().enumerate() {
+            for (index, module) in modules.iter().enumerate() {
+                if let Some((scope, name)) = module
+                    && index != at
+                    && scope.is_some()
+                    && *scope == user.reach.scope
+                    && !user.declares_type(name)
+                {
+                    user.imports.entry(name.clone()).or_insert(index);
+                }
+            }
+        }
+    }
 }
 
 impl Declarations {
