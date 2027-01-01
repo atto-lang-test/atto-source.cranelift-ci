@@ -24,6 +24,8 @@ pub(crate) use coverage::{
 mod nio;
 pub(crate) use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
 pub(crate) use nio::{BytesOp, NIO_PAIR_SCHEMA, NioOp};
+#[path = "nominal_alias.rs"]
+mod alias;
 #[path = "nominal_columns.rs"]
 mod columns;
 #[path = "nominal_enum.rs"]
@@ -465,6 +467,8 @@ struct RawUnit {
     targets: Vec<TypeSyntax>,
     /// `T` of every written `InvertedArray<T>`.
     stores: Vec<TypeSyntax>,
+    /// Type aliases, until `alias::expand`.
+    aliases: Vec<(String, TypeSyntax)>,
     imports: HashMap<String, usize>,
     provider: Option<cli::Provider>,
     uses_http: bool,
@@ -1014,9 +1018,19 @@ impl Parser {
             }
             Expr::List(values)
         } else if self.eat("(") {
-            let result = self.expr(0, depth + 1)?;
-            self.need(")")?;
-            result
+            let first = self.expr(0, depth + 1)?;
+            if self.peek() == "," {
+                // `(a, b)` is `tuple(a, b)`.
+                let mut values = vec![first];
+                while self.eat(",") {
+                    values.push(self.expr(0, depth + 1)?);
+                }
+                self.need(")")?;
+                Expr::Call(Box::new(Expr::Name("tuple".into())), values)
+            } else {
+                self.need(")")?;
+                first
+            }
         } else if self.peek() == "Channel"
             && self
                 .tokens
@@ -1453,6 +1467,24 @@ impl Parser {
             self.cover_missing_else(head),
         ))
     }
+    /// Whether `(` starts the names of `val (a, b) = value;` and not the type of
+    /// `val (int, int) pair = value;`. Only names have `=` after the `)`.
+    fn at_names(&self) -> bool {
+        let mut open = 0usize;
+        for (at, token) in self.tokens.iter().enumerate().skip(self.at) {
+            match token.as_str() {
+                "(" => open += 1,
+                ")" if open == 1 => {
+                    let next = |offset: usize| self.tokens.get(at + offset).map(String::as_str);
+                    return next(1) == Some("=") && next(2) != Some(">");
+                }
+                ")" => open -= 1,
+                _ if open == 0 => return false,
+                _ => {}
+            }
+        }
+        false
+    }
     fn binding_decl(&mut self) -> Result<Stmt, String> {
         let flavor = if self.eat("let") {
             if self.eat("mut") {
@@ -1473,7 +1505,8 @@ impl Parser {
                 BindingFlavor::Read
             }
         };
-        if self.eat("(") {
+        if self.at_names() {
+            self.need("(")?;
             let mut names = vec![self.name()?];
             while self.eat(",") {
                 names.push(self.name()?);
@@ -2390,6 +2423,7 @@ impl Parser {
         let mut enums = Vec::new();
         let mut actors: Vec<RawActor> = Vec::new();
         let mut functions = Vec::new();
+        let mut aliases = Vec::new();
         // Parts declared outside their owner bind to it once the unit is read.
         let mut declared = Vec::new();
         let mut attached = Vec::new();
@@ -2434,6 +2468,8 @@ impl Parser {
                         mail::add_actor_field(&mut fields, field)?;
                     }
                     attached.push((actor, fields));
+                } else if self.eat("type") {
+                    aliases.push(self.type_alias("as")?);
                 } else if self.eat("enum") {
                     enums.push(self.enumeration(public)?);
                 } else if self.eat("interface") {
@@ -2456,6 +2492,8 @@ impl Parser {
                 }
             } else if self.eat("class") {
                 classes.push(self.class(public)?);
+            } else if self.eat("type") {
+                aliases.push(self.type_alias("=")?);
             } else {
                 let suspends = self.eat("susp");
                 let routine = !self.eat("fnc");
@@ -2478,6 +2516,7 @@ impl Parser {
                 + declared.len()
                 + attached.len()
                 + methods.len()
+                + aliases.len()
                 > MAX_FUNCTIONS
             {
                 return Err(error("declaration limit"));
@@ -2550,6 +2589,7 @@ impl Parser {
             enums,
             targets: std::mem::take(&mut self.targets),
             stores: std::mem::take(&mut self.stores),
+            aliases,
             imports: HashMap::new(),
             provider: None,
         })
@@ -4402,6 +4442,7 @@ impl Declarations {
     }
 
     fn build(mut units: Vec<RawUnit>) -> Result<Self, String> {
+        alias::expand(&mut units)?;
         generics::expand(&mut units)?;
         targets::add_builder_classes(&mut units);
         inverted::add_store_classes(&mut units);
@@ -8674,7 +8715,7 @@ impl<'d> Checker<'d> {
             match statement {
                 Stmt::Cover(site) => result.push(Instruction::Cover(*site)),
                 Stmt::TupleLet(names, value, flavor) => {
-                    result.extend(self.nio_destructure(scope, names, value, *flavor)?)
+                    result.extend(self.destructure(scope, names, value, *flavor)?)
                 }
                 Stmt::Let(name, annotation, expression, flavor) => {
                     let projected = matches!(expression, Expr::Member(..) | Expr::Index(..))

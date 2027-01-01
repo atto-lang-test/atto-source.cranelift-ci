@@ -119,6 +119,14 @@ dynamic indexing checks the actual index against product extent before
 publishing the copied element. The deliberate hot-deploy broken fixture
 therefore emits a native object and fails on its real guest bounds operation.
 
+`(a, b)` makes such a tuple, like `tuple(a, b)`, and `val (a, b) = value;`
+binds its elements to names. All elements have one type: `int`, `bool` or
+`String`.
+
+`type Name = T;` and `define type Name as T;` give a type a second name. The
+two names mean the same type. An alias has no type parameters and can be used
+only in the file that declares it.
+
 The standalone hosted HTTP actor verifier also admits canonical sealed
 scalar state with declared state.write and a synchronous scoped
 critical-write block, alongside its retained historical fixture profile.
