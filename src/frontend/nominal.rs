@@ -77,6 +77,8 @@ mod namespace;
 pub(crate) use namespace::{published_names, shared_names};
 #[path = "nominal_pair.rs"]
 mod pair;
+#[path = "nominal_protocol.rs"]
+mod protocol;
 #[path = "nominal_stream.rs"]
 mod stream;
 #[path = "nominal_targets.rs"]
@@ -665,6 +667,9 @@ struct Parser {
     /// Token of the last expression's outermost operator, or its first token.
     root: usize,
     cover: Option<coverage::Plan>,
+    protocols: protocol::Protocols,
+    /// Reads declarations of the compiler, whose names may contain `$`.
+    generated: bool,
 }
 /// Whether a token is 2^63, which is an int only after a minus sign.
 fn is_minimum_magnitude(token: &str) -> bool {
@@ -724,9 +729,18 @@ impl Parser {
         } else {
             HashSet::new()
         };
-        Ok(Self {
+        let mut parser = Self {
             words,
             tokens: crate::module_names::normalize(tokens, modules).map_err(error)?,
+            ..Self::empty()
+        };
+        parser.find_protocols()?;
+        Ok(parser)
+    }
+    fn empty() -> Self {
+        Self {
+            words: HashSet::new(),
+            tokens: Vec::new(),
             at: 0,
             guard_binding: None,
             targets: Vec::new(),
@@ -737,7 +751,9 @@ impl Parser {
             in_constructor: false,
             root: 0,
             cover: None,
-        })
+            protocols: protocol::Protocols::default(),
+            generated: false,
+        }
     }
     fn peek(&self) -> &str {
         &self.tokens[self.at]
@@ -767,46 +783,42 @@ impl Parser {
     }
     fn name(&mut self) -> Result<String, String> {
         let value = self.peek();
-        if !value
-            .as_bytes()
-            .first()
-            .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
-            || !value
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
-            || matches!(
-                value,
-                "define"
-                    | "module"
-                    | "class"
-                    | "actor"
-                    | "as"
-                    | "end"
-                    | "pub"
-                    | "fnc"
-                    | "routine"
-                    | "return"
-                    | "if"
-                    | "ifnot"
-                    | "unless"
-                    | "do"
-                    | "guard"
-                    | "else"
-                    | "elif"
-                    | "fi"
-                    | "let"
-                    | "val"
-                    | "final"
-                    | "new"
-                    | "mut"
-                    | "true"
-                    | "false"
-                    | "is"
-                    | "eq"
-                    | "neq"
-                    | "constructor"
-            )
-        {
+        if !value.as_bytes().first().is_some_and(|c| {
+            c.is_ascii_alphabetic() || *c == b'_' || (self.generated && *c == b'$')
+        }) || !value.bytes().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.') || (self.generated && c == b'$')
+        }) || matches!(
+            value,
+            "define"
+                | "module"
+                | "class"
+                | "actor"
+                | "as"
+                | "end"
+                | "pub"
+                | "fnc"
+                | "routine"
+                | "return"
+                | "if"
+                | "ifnot"
+                | "unless"
+                | "do"
+                | "guard"
+                | "else"
+                | "elif"
+                | "fi"
+                | "let"
+                | "val"
+                | "final"
+                | "new"
+                | "mut"
+                | "true"
+                | "false"
+                | "is"
+                | "eq"
+                | "neq"
+                | "constructor"
+        ) {
             return Err(error(format!("expected identifier, found {value}")));
         }
         let result = value.to_owned();
@@ -918,7 +930,8 @@ impl Parser {
             }
             self.need(">")?;
         }
-        Ok(TypeSyntax {
+        protocol::kept(name.last().map_or("", String::as_str), &args)?;
+        self.protocol_handle(TypeSyntax {
             name,
             args,
             lifetime: None,
@@ -1326,7 +1339,20 @@ impl Parser {
                     ));
                 }
             }
-            Expr::Spawn(actor, args, mailbox_capacity, selection)
+            match self.protocol_start(&actor) {
+                Some(start)
+                    if mailbox_capacity.is_none()
+                        && selection == SupervisorSelection::InheritedLegacy =>
+                {
+                    Expr::Call(Box::new(start), args)
+                }
+                Some(_) => {
+                    return Err(error(
+                        "E_PROTOCOL_SPAWN: an actor with a protocol is spawned without options",
+                    ));
+                }
+                None => Expr::Spawn(actor, args, mailbox_capacity, selection),
+            }
         } else if self.peek() == "Stream"
             && self.tokens.get(self.at + 1).is_some_and(|v| v == ".")
             && self
@@ -2548,6 +2574,19 @@ impl Parser {
         self.need("actor")?;
         let name = self.name()?;
         self.cover_type(Some(("actor", &name)));
+        let implemented = if self.eat("implements") {
+            if isolated || unary {
+                return Err(error(
+                    "E_TYPE: an actor with a protocol is `define actor` or `define serial actor`",
+                ));
+            }
+            self.name()?;
+            Some(self.protocol_contract(&name)?)
+        } else {
+            None
+        };
+        // One client takes one step at a time, so its turns are serial anyway.
+        let serial = serial || implemented.is_some();
         let mut one_way = None;
         let mut received = if self.eat("receives") {
             Some(self.ty(0)?)
@@ -2614,6 +2653,15 @@ impl Parser {
             Some((request, reply))
         } else {
             None
+        };
+        let contract = match implemented {
+            Some(_) if contract.is_some() || one_way.is_some() || pipe_contract.is_some() => {
+                return Err(error(
+                    "E_TYPE: the protocol already says what the actor receives and sends",
+                ));
+            }
+            Some(implemented) => Some(implemented),
+            None => contract,
         };
         self.need("as")?;
         let mut fields = Vec::new();
@@ -2926,7 +2974,9 @@ impl Parser {
                 methods.extend(block);
             } else if self.eat("define") {
                 public = public.max(self.visibility()?);
-                if self.eat("state") {
+                if self.eat("protocol") {
+                    self.skip_protocol()?;
+                } else if self.eat("state") {
                     self.need("on")?;
                     self.need("actor")?;
                     let actor = self.name()?;
@@ -3047,6 +3097,15 @@ impl Parser {
                 )));
             }
         }
+        for field in classes.iter().flat_map(|class| &class.fields) {
+            protocol::kept("a field", std::slice::from_ref(&field.ty))?;
+        }
+        for field in actors.iter().flat_map(|actor| &actor.fields) {
+            protocol::kept("actor state", std::slice::from_ref(&field.ty))?;
+        }
+        let (handles, steps) = self.protocol_declarations(&actors, &classes)?;
+        classes.extend(handles);
+        functions.extend(steps);
         let uses_http = self
             .tokens
             .iter()
@@ -5914,6 +5973,7 @@ impl Declarations {
                 }
             }
         }
+        result.refuse_kept_handles()?;
         result.infer_kept_parameters();
         result.infer_receivers();
         result.check_implementations()?;
@@ -5994,8 +6054,10 @@ impl Declarations {
     /// Find the `mut` and `rebind` parameters whose body keeps the value: it
     /// checks when the value is owned, but not when it is lent. A body that
     /// fails both ways keeps the loan as written, and the ordinary check
-    /// reports the error. The answer never depends on another function, because
-    /// passing `take!` on needs an owned value however the callee uses it.
+    /// reports the error. If it uses an owned value after a move, the value
+    /// counts as kept, so that the report names the move and not the loan. The
+    /// answer never depends on another function, because passing `take!` on
+    /// needs an owned value however the callee uses it.
     fn infer_kept_parameters(&mut self) {
         let marks = self.structural_marks();
         let mut kept = Vec::new();
@@ -6013,17 +6075,25 @@ impl Declarations {
             let checks = |owned: HashSet<usize>| {
                 let mut checker = Checker::new(self, signature);
                 checker.owned_parameters = owned;
+                checker.inferring = true;
                 if signature.implicit_receiver {
                     checker.receiver_effects = Some(ReceiverEffects::default());
                 }
-                checker.callable(&mut None).is_ok()
+                checker.callable(&mut None).map(drop)
             };
-            if checks(HashSet::new()) || !checks(open.iter().copied().collect()) {
+            if checks(HashSet::new()).is_ok() {
+                continue;
+            }
+            let owned = checks(open.iter().copied().collect());
+            if owned
+                .as_ref()
+                .is_err_and(|failure| !failure.contains("E_MOVED:"))
+            {
                 continue;
             }
             for &lent in &open {
                 let others = open.iter().copied().filter(|other| *other != lent);
-                if open.len() == 1 || !checks(others.collect()) {
+                if open.len() == 1 || checks(others.collect()) != owned {
                     kept.push((index, lent));
                 }
             }
@@ -6199,6 +6269,8 @@ struct Checker<'a> {
     /// Parameters to read as owned, only while `infer_kept_parameters` reads
     /// the body.
     owned_parameters: HashSet<usize>,
+    /// Which parameters a callee keeps is not known yet.
+    inferring: bool,
     /// The statement being checked, if the source has a plan.
     site: Option<u32>,
 }
@@ -6263,6 +6335,7 @@ impl<'d> Checker<'d> {
             checked_rows: HashSet::new(),
             receiver_effects: None,
             owned_parameters: HashSet::new(),
+            inferring: false,
             site: None,
         }
     }
@@ -6437,6 +6510,9 @@ impl<'d> Checker<'d> {
             return Err(error(
                 "E_BORROW: take! requires a consuming formal, not a read or write loan; declare the parameter mut or rebind",
             ));
+        }
+        if loan == Loan::Take && formal.loan != Loan::Take {
+            self.require_kept(formal)?;
         }
         let lent = match arg {
             // `None` is a fresh value that only looks like a name.
@@ -7927,6 +8003,8 @@ impl<'d> Checker<'d> {
                     | Expr::Task(..)
                     | Expr::Spawn(..)
                     | Expr::StateGuard(..)
+                    | Expr::IsError(..)
+                    | Expr::Caught(..)
             ) {
                 audit.unsupported("expression outside bounded ownership observation");
             }
@@ -8924,6 +9002,9 @@ impl<'d> Checker<'d> {
         let enclosing_reads = self.temporary_loans.clone();
         let enclosing_fields = self.temporary_field_loans.clone();
         let enclosing_writes = self.temporary_exclusive.clone();
+        if let Some((step, args)) = self.protocol_call(scope, callee, args)? {
+            return self.call(scope, &step, &args, immediately_awaited);
+        }
         let function_value = match callee {
             Expr::Name(name) => scope
                 .get(name)
@@ -9710,6 +9791,7 @@ impl<'d> Checker<'d> {
         let ty = signature.result;
         if signature.suspends {
             if !immediately_awaited {
+                self.require_awaited(&signature, ty)?;
                 Self::no_rows(&actuals)?;
                 if let Some(audit) = &mut self.audit {
                     audit.unsupported("kept suspending call outside observed ownership profile");
@@ -9770,6 +9852,9 @@ impl<'d> Checker<'d> {
     fn record_exceptional_ownership(&mut self, scope: &Scope) {
         for handler in &mut self.exceptional_ownership {
             Self::merge_moves(handler, scope);
+        }
+        if let Some(audit) = &mut self.audit {
+            audit.may_throw(scope);
         }
     }
     fn enter_loop_edges(&mut self) {
@@ -9904,7 +9989,7 @@ impl<'d> Checker<'d> {
         right: &Scope,
     ) -> Result<(), String> {
         for (name, binding) in before {
-            if let Some(unused) = self.declarations.must_use(binding.ty)
+            if let Some(unused) = self.unfinished(binding.ty)
                 && let (Some(left), Some(right)) = (left.get(name), right.get(name))
                 && left.moved != right.moved
             {
@@ -9919,7 +10004,7 @@ impl<'d> Checker<'d> {
             if binding.index >= minimum
                 && binding.access == Access::Own
                 && !binding.moved
-                && let Some(unused) = self.declarations.must_use(binding.ty)
+                && let Some(unused) = self.unfinished(binding.ty)
             {
                 return Err(error(format!("{unused} or transferred")));
             }
@@ -10942,6 +11027,9 @@ impl<'d> Checker<'d> {
                         _ => errors::Capability::Panicable,
                     };
                     let failure = self.failure_value(scope, expression, capability)?;
+                    if !matches!(statement, Stmt::Panic(_)) {
+                        self.require_finished(scope)?;
+                    }
                     if matches!(statement, Stmt::Throw(_))
                         && let Some(audit) = &mut self.audit
                     {
@@ -11557,7 +11645,9 @@ fn checked_units(
         if let Some(audit) = &mut checker.audit
             && (signature.routine
                 || signature.name.contains('<')
-                || signature.result.owner() && signature.named_lifetime.is_none()
+                || signature.result.owner()
+                    && signature.named_lifetime.is_none()
+                    && !matches!(signature.result, Ty::Class(_))
                 || declarations
                     .classes
                     .iter()

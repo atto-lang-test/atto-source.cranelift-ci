@@ -342,9 +342,13 @@ impl Declarations {
         Ok(self.function_type(types, result))
     }
     /// Whether a lambda can keep a value of this type. Handles with an end of
-    /// their own, such as sockets, threads and futures, stay outside.
+    /// their own, such as sockets, threads, futures and protocol handles, stay
+    /// outside.
     fn captured(&self, ty: Ty) -> bool {
         let part = |ty: Ty| ty == Ty::Void || self.captured(ty);
+        if self.must_use(ty).is_some() {
+            return false;
+        }
         match ty {
             Ty::Int
             | Ty::Double
