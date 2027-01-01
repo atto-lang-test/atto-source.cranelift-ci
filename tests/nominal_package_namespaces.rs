@@ -500,3 +500,62 @@ fn files_of_the_library_still_see_each_other() {
         assert_eq!(run_object(object), Some(expected), "{main}");
     }
 }
+
+/// An enum that owns an object stays an owner when it is named through a
+/// namespace, also as a field of another enum.
+#[test]
+fn an_enum_that_owns_something_cannot_be_copied_through_a_namespace() {
+    let shapes = "
+        define pub class Crate as pub val int n; end
+        define pub enum Shape as Empty, One { item: Crate } end";
+    let namespaces = [("default", "src/lib.atto")];
+    for files in [
+        vec![("src/lib.atto", shapes)],
+        vec![
+            (
+                "src/lib.atto",
+                "export pub class Crate from './deep/s.atto'; export pub enum Shape from './deep/s.atto';",
+            ),
+            ("src/deep/s.atto", shapes),
+        ],
+    ] {
+        let program = |main: &str| {
+            format!(
+                "import default as x from pkg '@acme.bar.baz';
+                define enum Holder as None, Held {{ shape: x.Shape }} end
+                fnc size(x.Shape s): int {{
+                  return match s over on Empty -> 0, on One {{ item }} -> item.n end;
+                }}
+                fnc held(Holder h): int {{
+                  return match h over on None -> 0, on Held {{ shape }} -> size(shape) end;
+                }}
+                fnc keep(mut Holder h): int {{ return held(h); }}
+                fnc eat(mut x.Shape s): int {{ return size(s); }}
+                pub fnc main(): int {{
+                  val s = x.Shape.One {{ item: new x.Crate(4) }};
+                  {main}
+                }}"
+            )
+        };
+        for (main, expected) in [
+            ("return size(s) + size(s);", 8),
+            ("return eat(take! s);", 4),
+            (
+                "val h = Holder.Held { shape: take! s }; return held(h) + held(h);",
+                8,
+            ),
+        ] {
+            let object = compile(&program(main), &namespaces, &files);
+            let object = object.unwrap_or_else(|error| panic!("{main}: {error}"));
+            assert_eq!(run_object(object), Some(expected), "{main}");
+        }
+        for main in [
+            "val a = eat(take! s); return a + size(s);",
+            "val h = Holder.Held { shape: take! s }; return held(h) + size(s);",
+            "val h = Holder.Held { shape: take! s }; val a = keep(take! h); return a + held(h);",
+        ] {
+            let error = compile(&program(main), &namespaces, &files).expect_err(main);
+            assert!(error.contains("E_MOVED"), "{main}: {error}");
+        }
+    }
+}
