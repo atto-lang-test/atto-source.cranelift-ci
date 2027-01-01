@@ -412,3 +412,80 @@ fn a_thread_starts_a_function_of_another_file() {
         assert!(error.contains("E_THREAD: a thread starts"), "{error}");
     }
 }
+
+#[test]
+fn error_classes_follow_the_same_rules() {
+    let shared = "define class Missing extends Error as pub val int id; end
+        fnc find(int id): int { throw! new Missing(\"no\", id); }";
+    let caught = "try { return s.find(7); } catch (s.Missing e) { return e.id; }";
+    let source = program(IMPORT, caught);
+    assert_eq!(run_package(&source, &[("s.atto", shared)]), Some(7));
+    let hidden = shared.replacen("define", "internal define", 1);
+    assert!(refused(&source, &[("s.atto", &hidden)]).contains("private class Missing"));
+    let twice = program(
+        &format!("{IMPORT}\ndefine class Missing extends Error as end"),
+        "return 1;",
+    );
+    assert!(refused(&twice, &[("s.atto", shared)]).contains("E_DUPLICATE_NAME: Missing"));
+}
+
+#[test]
+fn error_classes_need_no_import() {
+    let shared = "define class Missing extends Error as pub val int id; end
+        type Absent = Missing;
+        fnc find(int id): int { throw! new Missing(\"no\", id); }";
+    let source = "define class Gone extends Missing as end
+        fnc lost(): int { throw! new Gone(\"gone\", 5); }
+        fnc made(): int { throw! new Absent(\"made\", 3); }
+        fnc id_of(int at): int {
+          try {
+            if at == 0 do return find(7); fi
+            if at == 1 do return lost(); fi
+            return made();
+          } catch (Missing e) { return e.id; }
+        }
+        pub fnc main(): int { return id_of(0) * 100 + id_of(1) * 10 + id_of(2); }";
+    assert_eq!(beside(shared, source), Some(753));
+    let hidden = shared.replacen("define", "internal define", 1);
+    let source = program(
+        "",
+        "try { return find(7); } catch (Missing e) { return 1; }",
+    );
+    let error = refused(&source, &[("s.atto", &hidden)]);
+    assert!(error.contains("unknown class"), "{error}");
+}
+
+#[test]
+fn type_arguments_are_found_across_files() {
+    let shared = "define class Box<T> as pub val T item; end
+        define interface Holds<T> as held(): T; end
+        define class Cup implements Holds<int> as pub held(): int { return 6; } end
+        fnc same<T>(T value): T { return value; }
+        fnc boxed<T>(T value): Box<T> { return new Box<T>(value); }
+        fnc item_of<T>(Box<T> box): T { return box.item; }
+        fnc held_by<T>(Holds<T> from): T { return from.held(); }
+        fnc twice_boxed<T>(T value): Box<T> { return boxed(same(value)); }";
+    for (main, expected) in [
+        ("return same(7);", 7),
+        ("return item_of(boxed(5));", 5),
+        ("return item_of(twice_boxed(4));", 4),
+        ("return item_of(new Box<int>(3));", 3),
+        ("return held_by(new Cup());", 6),
+        (
+            "val b = boxed(same(true)); if b.item do return 2; fi return 1;",
+            2,
+        ),
+    ] {
+        assert_eq!(beside(shared, &program("", main)), Some(expected), "{main}");
+    }
+    // The generic function and the type it names are in different files.
+    let files = [
+        (
+            "s.atto",
+            "fnc item_of<T>(Box<T> box): T { return box.item; }",
+        ),
+        ("t.atto", "define class Box<T> as pub val T item; end"),
+    ];
+    let source = program("", "return item_of(new Box<int>(8));");
+    assert_eq!(run_package(&source, &files), Some(8));
+}

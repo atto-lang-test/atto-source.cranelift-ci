@@ -5,18 +5,21 @@
 use super::*;
 
 impl RawUnit {
-    /// Whether the file declares a class, interface, enum or actor `name`.
+    /// Whether the file declares a class, interface, enum, actor or error `name`.
     pub(super) fn declares_type(&self, name: &str) -> bool {
         self.classes.iter().any(|class| class.name == name)
             || self.interfaces.iter().any(|other| other.name == name)
             || self.enums.iter().any(|other| other.export().0 == name)
             || self.actors.iter().any(|actor| actor.name == name)
+            || self.errors.iter().any(|other| other.name() == name)
     }
     pub(super) fn publishes_type(&self, name: &str) -> bool {
         let class = self.classes.iter().any(|c| c.name == name && c.public);
         let interface = self.interfaces.iter().any(|i| i.name == name && i.public);
         let actor = self.actors.iter().any(|a| a.name == name && a.public);
-        class || interface || actor || self.enums.iter().any(|e| e.export() == (name, true))
+        let failure = self.errors.iter().any(|e| e.name() == name && e.public());
+        let item = self.enums.iter().any(|e| e.export() == (name, true));
+        class || interface || actor || failure || item
     }
 }
 
@@ -51,6 +54,7 @@ pub(crate) fn shared_names(source: &str) -> Result<Vec<String>, String> {
     names.extend(unit.classes.into_iter().map(|class| class.name));
     names.extend(unit.interfaces.into_iter().map(|interface| interface.name));
     names.extend(unit.actors.into_iter().map(|actor| actor.name));
+    names.extend(unit.errors.iter().map(|class| class.name().to_owned()));
     names.extend(unit.enums.iter().map(|item| item.export().0.to_owned()));
     names.extend(unit.aliases.into_iter().map(|(name, _)| name));
     names.retain(|name| name != "main" && !unit.reach.internal.contains(name));
@@ -70,18 +74,12 @@ impl Declarations {
             ..
         } = self;
         for names in [class_names, interface_names, actor_names, enum_names] {
-            let declared: Vec<_> = names.iter().map(|(key, id)| (key.clone(), *id)).collect();
-            for ((owner, name), id) in declared {
-                for user in 0..units.len() {
-                    if sees(units, user, owner, &name) && !units[user].declares_type(&name) {
-                        names.insert((user, name.clone()), id);
-                        if units[user].reach.module {
-                            lent.insert((user, name.clone(), None));
-                        }
-                    }
-                }
-            }
+            share(units, lent, names);
         }
+    }
+    /// Call once every error class has its number.
+    pub(super) fn share_errors(&mut self) {
+        share(&self.units, &mut self.lent, &mut self.error_names);
     }
     /// Call once every function has its number.
     pub(super) fn share_functions(&mut self) {
@@ -122,5 +120,24 @@ impl Declarations {
                     || self.units[owner]
                         .reach
                         .shares(name, &self.units[unit].reach))
+    }
+}
+
+/// Gives every file that sees a type of `names` its own entry for it.
+fn share(
+    units: &[RawUnit],
+    lent: &mut HashSet<(usize, String, Option<usize>)>,
+    names: &mut HashMap<(usize, String), usize>,
+) {
+    let declared: Vec<_> = names.iter().map(|(key, id)| (key.clone(), *id)).collect();
+    for ((owner, name), id) in declared {
+        for user in 0..units.len() {
+            if sees(units, user, owner, &name) && !units[user].declares_type(&name) {
+                names.insert((user, name.clone()), id);
+                if units[user].reach.module {
+                    lent.insert((user, name.clone(), None));
+                }
+            }
+        }
     }
 }
