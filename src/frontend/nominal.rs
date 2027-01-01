@@ -2854,6 +2854,8 @@ impl Parser {
         if allow_library
             && file_modules.len() == 1
             && classes.is_empty()
+            && errors.is_empty()
+            && aliases.is_empty()
             && enums.is_empty()
             && interfaces.is_empty()
             && actors.is_empty()
