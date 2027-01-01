@@ -7755,12 +7755,24 @@ impl<'d> Checker<'d> {
         self.expression_context(scope, expr, false)
     }
 
-    /// `name.method()` on a local object. The receiver is the only loan.
-    fn calls_own_method(scope: &Scope, callee: &Expr, args: &[Expr]) -> bool {
-        args.is_empty()
-            && matches!(callee, Expr::Member(receiver, _)
-                if matches!(receiver.as_ref(), Expr::Name(name)
-                    if scope.get(name).is_some_and(|local| matches!(local.ty, Ty::Class(_)))))
+    /// Does the ownership graph show this method call in full? `name.method()`
+    /// on a local object lends only the receiver. `name.send(value)` lends
+    /// nothing, and the value is a move, a new object or plain data.
+    fn records_method(scope: &Scope, callee: &Expr, args: &[Expr]) -> bool {
+        let Expr::Member(receiver, method) = callee else {
+            return false;
+        };
+        let Expr::Name(name) = receiver.as_ref() else {
+            return false;
+        };
+        match (scope.get(name).map(|local| local.ty), args) {
+            (Some(Ty::Class(_)), []) => true,
+            (Some(Ty::ActorRef(_)), [Expr::Name(value)]) => {
+                method == "send" && scope.get(value).is_some_and(|value| !value.ty.owner())
+            }
+            (Some(Ty::ActorRef(_)), [_]) => method == "send",
+            _ => false,
+        }
     }
     // Only the syntactically direct operand of await may retain a shared
     // loan during a suspending helper call. Recursive expression evaluation
@@ -7785,6 +7797,7 @@ impl<'d> Checker<'d> {
                     | Expr::Prefix(..)
                     | Expr::Binary(..)
                     | Expr::Task(..)
+                    | Expr::Spawn(..)
             ) {
                 audit.unsupported("expression outside bounded ownership observation");
             }
@@ -7799,7 +7812,7 @@ impl<'d> Checker<'d> {
             if let Expr::Call(callee, args) = expr
                 && !matches!(callee.as_ref(), Expr::Name(_))
                 && !matches!(callee.as_ref(), Expr::Member(receiver, method) if matches!(receiver.as_ref(), Expr::Name(name) if name == "process") && method == "sleep_async")
-                && !Self::calls_own_method(scope, callee, args)
+                && !Self::records_method(scope, callee, args)
             {
                 audit.unsupported("call outside bounded ownership observation");
             }
@@ -10910,7 +10923,9 @@ impl<'d> Checker<'d> {
                 }
                 Stmt::Eval(value) => {
                     let value = self.expression(scope, value)?;
+                    // The answer to a send has no name and holds no loan.
                     if value.ty.owner()
+                        && value.ty != self.declarations.result_type(Ty::SendAck, Ty::SendError)
                         && let Some(audit) = &mut self.audit
                     {
                         audit.unsupported(
