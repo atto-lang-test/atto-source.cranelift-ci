@@ -22,7 +22,7 @@ const E_BANG_KEYWORD_WHITESPACE: &str = "E_BANG_KEYWORD_WHITESPACE";
 const E_REMOVED_RT_FAIL: &str = "E_REMOVED_RT_FAIL";
 /// atto-spec decisions/2026-12-31-int-division.md: a backend gives a `double` or
 /// refuses. It must not truncate.
-pub(crate) const INT_DIVISION: &str = "E_INT_DIVISION: int / int gives a double, which this compiler does not support yet; use Integer.div_trunc(a, b) for whole-number division";
+pub(crate) const INT_DIVISION: &str = "E_INT_DIVISION: '/' on two integers gives a double, which this compiler does not support yet; use Integer.div_trunc(a, b) for whole-number division";
 
 // Use the same line boundaries as the Java/Rust source lexer and the
 // quoted-template scanner. Keep byte offsets stable for all diagnostics.
