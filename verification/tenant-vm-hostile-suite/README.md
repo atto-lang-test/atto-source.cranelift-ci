@@ -1,7 +1,8 @@
 # Hostile tenant suite, from Rust
 
 Runs the shared attack table from `atto-source.llvm` (`tests/tenant-vm/hostile-suite`) against the shared
-tenant-VM core, embedded in a Rust process as this backend will embed it. The rules are in that folder's README.
+tenant-VM core, through this repository's host library (`native/tenancy`), and then checks what that library
+promises. The rules of the attacks are in that folder's README.
 
 ```sh
 cmake -S LLVM/tools/tenant-vm -B core && cmake --build core            # libtenantvm

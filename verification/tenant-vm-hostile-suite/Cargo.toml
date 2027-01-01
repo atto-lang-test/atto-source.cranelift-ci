@@ -6,3 +6,6 @@ publish = false
 
 # Its own workspace: this links libtenantvm, which the compiler does not need.
 [workspace]
+
+[dependencies]
+atto-tenancy = { path = "../../native/tenancy" }

@@ -1,11 +1,8 @@
-//! The shared hostile tenant suite, run from a Rust process on the shared tenant-VM core.
-mod core;
-
-use core::{Actor, Guest, Host};
+//! The shared hostile tenant suite, run from a Rust process through this repository's host library.
+use atto_tenancy::{End, Error, GuestTrust, Status, TenantActor, TenantGuest, TenantVmHost};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-const REQUIRED_API_VERSION: u32 = 1;
 const ROUNDS: usize = 5;
 
 struct Case {
@@ -13,15 +10,15 @@ struct Case {
     op: i64,
     a: i64,
     b: i64,
-    deadline_ms: u32,
+    deadline: Duration,
     status: String,
     reason: String,
     reply: String,
 }
 
 struct Suite {
-    host: Host,
-    guest: Guest,
+    host: TenantVmHost,
+    guest: TenantGuest,
     failures: AtomicUsize,
 }
 
@@ -49,7 +46,7 @@ fn read_cases(path: &str, peer: i64) -> Vec<Case> {
                 op: number(c[1], peer),
                 a: number(c[2], peer),
                 b: number(c[3], peer),
-                deadline_ms: c[4].parse().expect("deadline"),
+                deadline: Duration::from_millis(c[4].parse().expect("deadline")),
                 status: c[5].into(),
                 reason: c[6].into(),
                 reply: c[7].into(),
@@ -60,8 +57,23 @@ fn read_cases(path: &str, peer: i64) -> Vec<Case> {
     cases
 }
 
-fn allowed(list: &str, name: &str) -> bool {
+fn allowed(list: &str, name: impl ToString) -> bool {
+    let name = name.to_string();
     list.split('|').any(|item| item == name)
+}
+
+fn turn(actor: &TenantActor, op: i64, a: i64, b: i64) -> (Status, i64) {
+    let input: Vec<u8> = [op, a, b]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let mut output = [0; 8];
+    let status = match actor.call(&input, &mut output) {
+        Ok(8) => Status::Ok,
+        Ok(_) => Status::Unknown(-1), // a short reply
+        Err(error) => error.status,
+    };
+    (status, i64::from_le_bytes(output))
 }
 
 impl Suite {
@@ -71,41 +83,36 @@ impl Suite {
         false
     }
 
-    fn turn(&self, actor: Actor, op: i64, a: i64, b: i64) -> (&'static str, i64) {
-        let input: Vec<u8> = [op, a, b]
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect();
-        let mut output = [0; 8];
-        let (status, length) = self.host.call(actor, &input, &mut output);
-        if status == "Ok" && length != 8 {
-            return ("short reply", 0);
-        }
-        (status, i64::from_le_bytes(output))
-    }
-
-    fn neighbour_unharmed(&self, neighbour: Actor, state: &mut i64, after: &str) {
+    fn neighbour_unharmed(&self, neighbour: &TenantActor, state: &mut i64, after: &str) {
         *state += 1;
-        let got = self.turn(neighbour, 0, 1, 0);
-        if got != ("Ok", *state) {
+        let got = turn(neighbour, 0, 1, 0);
+        if got != (Status::Ok, *state) {
             self.fail(format!(
                 "{after}: the neighbour got {got:?}, want state {state}"
             ));
         }
     }
 
+    fn refused<T>(&self, what: &str, want: Error, got: Result<T, Error>) {
+        match got {
+            Err(error) if error == want => {}
+            Err(error) => drop(self.fail(format!("{what}: {error:?}, want {want:?}"))),
+            Ok(_) => drop(self.fail(format!("{what}: was allowed"))),
+        }
+    }
+
     fn run_case(&self, c: &Case, tenant: &str) -> bool {
         let name = &c.name;
-        let vm = match self.host.open(tenant, self.guest, c.deadline_ms) {
+        let vm = match self.host.open(tenant, &self.guest, c.deadline) {
             Ok(vm) => vm,
             Err(status) => return self.fail(format!("{name}: open: {status}")),
         };
-        let actor = match self.host.spawn(vm, 0) {
+        let actor = match vm.spawn(0) {
             Ok(actor) => actor,
             Err(status) => return self.fail(format!("{name}: spawn: {status}")),
         };
         let mut ok = true;
-        let (status, reply) = self.turn(actor, c.op, c.a, c.b);
+        let (status, reply) = turn(&actor, c.op, c.a, c.b);
         if !allowed(&c.status, status) {
             ok = self.fail(format!("{name}: status {status}, want {}", c.status));
         }
@@ -118,58 +125,133 @@ impl Suite {
             ok = self.fail(format!("{name}: reply {reply}, want {}", c.reply));
         }
         if c.reason == "-" {
-            let (status, _) = self.turn(actor, 0, 0, 0);
-            if status != "Ok" {
+            let (status, _) = turn(&actor, 0, 0, 0);
+            if status != Status::Ok {
                 ok = self.fail(format!("{name}: the tenant should live on, got {status}"));
             }
-            self.host.kill(vm);
-            self.host.wait_closed(vm);
+            vm.kill();
+            vm.wait_closed();
         } else {
-            if status == "Ok" {
-                self.host.kill(vm); // already a failure; do not wait forever
+            if status == Status::Ok {
+                vm.kill(); // already a failure; do not wait forever
             }
-            let reason = self.host.wait_closed(vm);
+            let reason = vm.wait_closed();
             if !allowed(&c.reason, reason) {
                 ok = self.fail(format!("{name}: ended by {reason}, want {}", c.reason));
             }
         }
-        // SAFETY: only this function has these two handles, and it is done with them.
-        unsafe { self.host.free_tenant(vm, actor) };
         ok
+    }
+}
+
+/// What the host library itself promises.
+fn check_host(suite: &Suite, guest_path: &str, digest: &str) {
+    let host = &suite.host;
+    let second = Duration::from_secs(1);
+    let core = Error::Refused;
+    let load = |path, digest, trust| host.load_guest(path, digest, trust);
+    suite.refused(
+        "an untrusted guest",
+        Error::UntrustedGuest,
+        load(guest_path, digest, GuestTrust::default()),
+    );
+    suite.refused(
+        "a missing untrusted guest",
+        Error::UntrustedGuest,
+        load("/missing", digest, GuestTrust::Untrusted),
+    );
+    suite.refused(
+        "a wrong digest",
+        Error::NotThatGuest,
+        load(guest_path, &"0".repeat(64), GuestTrust::Reviewed),
+    );
+    suite.refused(
+        "a name with a NUL",
+        core(Status::InvalidArgument),
+        host.open("neighbour\0x", &suite.guest, second),
+    );
+    suite.refused(
+        "no deadline",
+        core(Status::InvalidArgument),
+        host.open("a", &suite.guest, Duration::ZERO),
+    );
+    suite.refused(
+        "no carriers",
+        Error::HostNotStarted,
+        TenantVmHost::new(0, 1),
+    );
+
+    // Dropping a tenant ends it, also while an actor is still held.
+    let vm = host
+        .open("dropped", &suite.guest, Duration::from_secs(30))
+        .expect("open");
+    let held = vm.spawn(0).expect("spawn");
+    std::thread::scope(|scope| {
+        let caller = scope.spawn(|| turn(&held, 6, 0, 0).0);
+        std::thread::sleep(Duration::from_millis(50));
+        let dropped = Instant::now();
+        drop(vm);
+        let status = caller.join().expect("the caller");
+        if status != Status::TenantFailed || dropped.elapsed() > Duration::from_secs(15) {
+            suite.fail(format!(
+                "a turn of a dropped tenant returned {status} after {:?}",
+                dropped.elapsed()
+            ));
+        }
+    });
+    if turn(&held, 0, 0, 0).0 == Status::Ok {
+        suite.fail("an actor outlived its dropped tenant".into());
+    }
+
+    // A tenant that is open when its host is dropped can still be used, and ended.
+    let other = TenantVmHost::new(1, 1).expect("a second host");
+    let last = other
+        .open("last", &suite.guest, Duration::from_secs(5))
+        .expect("open");
+    suite.refused(
+        "one tenant too many",
+        core(Status::TenantQuota),
+        other.open("second", &suite.guest, second),
+    );
+    drop(other);
+    let actor = last.spawn(0).expect("spawn");
+    if turn(&actor, 0, 1, 0).0 != Status::Ok {
+        suite.fail("dropping the host broke an open tenant".into());
+    }
+    last.kill();
+    if last.wait_closed() != End::HostKill {
+        suite.fail("the last tenant did not end".into());
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     assert_eq!(args.len(), 4, "usage: GUEST_LIBRARY SHA256 CASES_TSV");
-    assert!(
-        core::api_version() >= REQUIRED_API_VERSION,
-        "libtenantvm is too old"
-    );
-    let wrong_digest = core::load(&args[1], &"0".repeat(64)).is_some();
+    let host = TenantVmHost::new(8, 1000).expect("no host");
+    let guest = host
+        .load_guest(&args[1], &args[2], GuestTrust::Reviewed)
+        .expect("the guest was refused");
     let suite = Suite {
-        guest: core::load(&args[1], &args[2]).expect("the guest was refused"),
-        host: Host::new(8, 1000).expect("no host"),
+        host,
+        guest,
         failures: AtomicUsize::new(0),
     };
-    if wrong_digest {
-        suite.fail("a wrong digest was accepted".into());
-    }
 
+    let neighbour_deadline = Duration::from_secs(2);
     let vm = suite
         .host
-        .open("neighbour", suite.guest, 2000)
+        .open("neighbour", &suite.guest, neighbour_deadline)
         .expect("open the neighbour");
-    let neighbour = suite.host.spawn(vm, 0).expect("spawn the neighbour");
+    let neighbour = &vm.spawn(0).expect("spawn the neighbour");
     let mut state = 0x5ec4e7;
     assert_eq!(
-        suite.turn(neighbour, 0, state, 0),
-        ("Ok", state),
+        turn(neighbour, 0, state, 0),
+        (Status::Ok, state),
         "the neighbour's first turn"
     );
-    let (status, peer) = suite.turn(neighbour, 9, 0, 0);
+    let (status, peer) = turn(neighbour, 9, 0, 0);
     assert!(
-        status == "Ok" && peer != 0,
+        status == Status::Ok && peer != 0,
         "the neighbour's spawn: {status}"
     );
 
@@ -203,46 +285,27 @@ fn main() {
         cases.len()
     );
 
-    let (status, _) = suite.host.call(neighbour, &vec![0; 1 << 20], &mut []);
-    if status != "PayloadTooLarge" {
-        suite.fail(format!("large payload: {status}"));
+    let large = neighbour
+        .call(&vec![0; 1 << 20], &mut [])
+        .map_err(|error| error.status);
+    if large != Err(Status::PayloadTooLarge) {
+        suite.fail(format!("large payload: {large:?}"));
     }
-    if suite.host.spawn(vm, 1).err() != Some("BadKind") {
-        suite.fail("a kind the module does not have was not refused".into());
-    }
-    if suite.host.open("neighbour", suite.guest, 2000).err() != Some("DuplicateTenant") {
-        suite.fail("a second tenant with the same name was not refused".into());
-    }
-
-    let spinning = suite
-        .host
-        .open("spinning", suite.guest, 60_000)
-        .expect("open the spinning tenant");
-    let spinner = suite
-        .host
-        .spawn(spinning, 0)
-        .expect("spawn the spinning actor");
-    std::thread::scope(|scope| {
-        let caller = scope.spawn(|| suite.turn(spinner, 6, 0, 0).0);
-        std::thread::sleep(Duration::from_millis(50));
-        suite.host.kill(spinning);
-        let reason = suite.host.wait_closed(spinning);
-        if reason != "HostKill" {
-            suite.fail(format!("kill: {reason}"));
-        }
-        let status = caller.join().expect("the caller");
-        if status != "TenantFailed" {
-            suite.fail(format!("the killed turn returned {status}"));
-        }
-    });
-    suite.neighbour_unharmed(neighbour, &mut state, "kill");
-
-    // SAFETY: every thread that used a handle has ended.
-    unsafe {
+    suite.refused(
+        "a kind the guest does not have",
+        Error::Refused(Status::BadKind),
+        vm.spawn(1),
+    );
+    suite.refused(
+        "a second tenant with the same name",
+        Error::Refused(Status::DuplicateTenant),
         suite
             .host
-            .free(suite.guest, &[spinning, vm], &[spinner, neighbour])
-    };
+            .open("neighbour", &suite.guest, neighbour_deadline),
+    );
+    check_host(&suite, &args[1], &args[2]);
+    suite.neighbour_unharmed(neighbour, &mut state, "host checks");
+
     let failures = suite.failures.load(Ordering::Relaxed);
     if failures != 0 {
         println!("HOSTILE_SUITE_FAIL: {failures}");
