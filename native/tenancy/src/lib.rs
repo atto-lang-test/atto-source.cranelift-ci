@@ -435,7 +435,12 @@ impl TenantVm {
     /// their last turn, and a later call with the earlier guest goes back.
     ///
     /// No turn of this tenant starts from now on, and this blocks up to `patience` for those that run. If that is not
-    /// enough, the status is [`Status::Busy`]. Other tenants do not wait. Its [`ActorTypes`] still fit its old kinds.
+    /// enough, the status is [`Status::Busy`]. Other tenants do not wait.
+    ///
+    /// If an actor's messages changed, its old code first handles what waits for it, up to the last message that `next`
+    /// does not take. That is part of `patience` too. Meanwhile a call gets [`Status::InterfaceChanged`] for a message
+    /// that `next` does not take, and [`Status::MailboxFull`] for one that only `next` takes. Afterwards those actors need
+    /// the [`ActorTypes`] of `next`.
     pub fn upgrade(
         &self,
         next: &TenantGuest,

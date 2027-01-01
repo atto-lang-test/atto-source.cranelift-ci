@@ -34,7 +34,7 @@ fn main() {
     let (shop, types) = load(&host, &guests, "atto_typed_shop");
     let (next, _) = load(&host, &guests, "atto_typed_shop_next");
     let (other_state, _) = load(&host, &guests, "atto_typed_shop_state");
-    let (other_message, _) = load(&host, &guests, "atto_typed_shop_message");
+    let (other_message, other_types) = load(&host, &guests, "atto_typed_shop_message");
 
     let add = |item: &str, count: i32| {
         let json = format!("{{\"item\": \"{item}\", \"count\": {count}}}");
@@ -72,10 +72,6 @@ fn main() {
         vm.upgrade(&other_state, PATIENCE),
         refused(Status::StateChanged)
     );
-    assert_eq!(
-        vm.upgrade(&other_message, PATIENCE),
-        refused(Status::InterfaceChanged)
-    );
     assert_eq!(ask(&cart, "", 0), r#"{"kinds":3,"count":102,"last":"tea"}"#);
 
     let upgraded = |code_generation| {
@@ -105,6 +101,18 @@ fn main() {
     }
     let end = ask(&cart, "", 0);
     assert!(end.starts_with(r#"{"kinds":56,"#), "{end}");
+
+    // A version with another Add. The old code finishes the old ones, and then only new ones are taken.
+    let sent: Vec<_> = (0..50).map(|_| cart.start(&add("", 1))).collect();
+    assert_eq!(vm.upgrade(&other_message, PATIENCE), upgraded(4));
+    for turn in sent {
+        turn.wait().expect("an old message was lost");
+    }
+    assert_eq!(ask(&cart, "", 0), "InterfaceChanged");
+    let gift = r#"{"gift": true, "item": "", "count": 0}"#;
+    let gift = other_types.message(CART, gift).expect("a message");
+    let end = text(cart.start(&gift).wait());
+    assert!(end.starts_with(r#"{"kinds":107,"#), "{end}");
 
     // Another tenant still has the code it was opened with.
     assert_eq!(
