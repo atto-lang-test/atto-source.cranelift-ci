@@ -3,12 +3,14 @@
 //!
 //! Every type here may be used from any thread. A tenant keeps its host running, and an actor keeps its tenant's
 //! handle, so they can be dropped in any order.
+mod deploy;
 mod ffi;
 mod files;
 mod http;
 mod turn;
 mod types;
 
+pub use deploy::{DeployEndpoint, DeployStore, TenantDeploy};
 use ffi::Raw;
 pub use files::{FileGrant, FileScopes, TenantFiles};
 pub use http::{HttpGrant, HttpScopes, TenantHttp};
@@ -20,7 +22,7 @@ use turn::Queue;
 pub use turn::TenantTurn;
 pub use types::{ActorTypes, ValueRefused};
 
-const REQUIRED_API_VERSION: u32 = 8;
+const REQUIRED_API_VERSION: u32 = 9;
 
 macro_rules! codes {
     ($(#[$doc:meta])* $name:ident { $($variant:ident = $code:literal),+ $(,)? }) => {
@@ -84,6 +86,8 @@ pub enum Error {
     NotThatGuest,
     /// A grant that is not valid, or for an actor that takes no such requests. Says why.
     GrantRefused(String),
+    /// The endpoint for `atto-deploy`, its store or the name of a program cannot be used. Says why.
+    DeployRefused(String),
     /// The core refused.
     Refused(Status),
 }
@@ -99,7 +103,7 @@ impl fmt::Display for Error {
                 "untrusted guests are refused until the tenant-VM core has passed its security review",
             ),
             Self::NotThatGuest => f.write_str("not a guest library with that SHA-256"),
-            Self::GrantRefused(why) => f.write_str(why),
+            Self::GrantRefused(why) | Self::DeployRefused(why) => f.write_str(why),
             Self::Refused(status) => write!(f, "the tenant-VM core refused: {status}"),
         }
     }
