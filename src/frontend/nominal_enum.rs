@@ -393,7 +393,7 @@ impl Declarations {
         Ok(match key {
             Some(key) => self.enum_names.get(&key).copied(),
             // `module.Color`
-            None => match self.resolve_member(unit, syntax)? {
+            None => match self.resolve_type(unit, syntax)? {
                 Ty::Enum(id) | Ty::Data(id) | Ty::Owning(id) => Some(id),
                 _ => None,
             },
@@ -429,7 +429,7 @@ impl Declarations {
                 } else if let Some(nested) = self.enum_named(*unit, syntax)? {
                     inside[id].insert(nested);
                 } else {
-                    self.enums[id].owning |= self.resolve_member(*unit, syntax)?.owner();
+                    self.enums[id].owning |= self.resolve_type(*unit, syntax)?.owner();
                 }
             }
         }
@@ -557,7 +557,7 @@ impl Declarations {
             let mut used = HashSet::from([0]);
             for (field, syntax) in raw_fields {
                 self.define_enums_in(unit, syntax, depth)?;
-                let ty = self.resolve_member(unit, syntax)?;
+                let ty = self.resolve_type(unit, syntax)?;
                 let kinds = match ty {
                     Ty::Double => vec![Ty::Double],
                     Ty::Int | Ty::Bool | Ty::Enum(_) => vec![Ty::Int],
@@ -1147,12 +1147,10 @@ impl Checker<'_> {
             Access::Read
         }
     }
-    /// Lets a borrowed function, or a borrowed `Option` or `Result` of plain values, be
-    /// returned. None of them ever changes, so the lender and the caller may share it.
+    /// Lets a borrowed `Option` or `Result` of plain values be returned. It never
+    /// changes, so the lender and the caller may share it.
     pub(super) fn share_copy_sum(&self, value: TypedValue) -> TypedValue {
-        if value.access == Access::Read
-            && (matches!(value.ty, Ty::Function(_)) || self.declarations.copy_sum(value.ty))
-        {
+        if value.access == Access::Read && self.declarations.copy_sum(value.ty) {
             return TypedValue::owned(value.ty, value.value);
         }
         value

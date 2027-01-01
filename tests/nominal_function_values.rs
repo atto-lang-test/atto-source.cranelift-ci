@@ -16,6 +16,7 @@ fn whole_programs_give_their_answer() {
         include_str!("fixtures/nominal-functions/values.atto"),
         include_str!("fixtures/nominal-functions/errors.atto"),
         include_str!("fixtures/nominal-functions/arrays.atto"),
+        include_str!("fixtures/nominal-functions/stored.atto"),
     ] {
         assert_eq!(run(source), Some(42), "{source}");
     }
@@ -154,24 +155,6 @@ fn programs_outside_the_profile_are_refused() {
     let id = "|x| -> x;";
     for (name, before, body, expected) in [
         (
-            "a let capture",
-            "",
-            format!("let int n = 1; {f} |x| -> x + n; return f(1);"),
-            "E_CAPTURE",
-        ),
-        (
-            "a text capture",
-            "",
-            format!("val s = \"a\"; {f} |x| -> x + s.length; return f(1);"),
-            "E_CAPTURE",
-        ),
-        (
-            "a function capture",
-            "",
-            format!("{f} {id} val fnc(int) => int g = |x| -> f(x); return g(1);"),
-            "E_CAPTURE",
-        ),
-        (
             "another result",
             "fnc yes(int x): bool { return true; }",
             format!("{f} yes; return f(1);"),
@@ -220,33 +203,9 @@ fn programs_outside_the_profile_are_refused() {
             "E_MOVED",
         ),
         (
-            "an array of functions",
-            "",
-            "val a = new Array<fnc(int) => int>(); return 1;".into(),
-            "E_FUNCTION_TYPE",
-        ),
-        (
-            "a class field",
-            "define class H as val (fnc(int) => int) f; pub constructor() { self.f = |x| -> x; } end",
-            "return 1;".into(),
-            "E_FUNCTION_TYPE",
-        ),
-        (
-            "an enum field",
-            "define enum E { A { f: fnc(int) => int }, B }",
-            "return 1;".into(),
-            "E_FUNCTION_TYPE",
-        ),
-        (
             "a channel",
             "",
             "val c = Channel<fnc(int) => int>.bounded(1); return 1;".into(),
-            "E_FUNCTION_TYPE",
-        ),
-        (
-            "an Option",
-            "",
-            format!("{f} {id} val o = Some(f); return 1;"),
             "E_FUNCTION_TYPE",
         ),
         ("a number", "", format!("{f} 7; return f(1);"), "mismatch"),
@@ -275,18 +234,6 @@ fn programs_outside_the_profile_are_refused() {
             "expected ;",
         ),
         (
-            "a list",
-            "",
-            format!("{f} {id} val a = Array.of(take! f); return 1;"),
-            "E_FUNCTION_TYPE",
-        ),
-        (
-            "a generic field",
-            "define class Box<T> as pub val T v; pub constructor(rebind T v) { self.v = take! v; } end",
-            format!("{f} {id} val b = new Box<(int) => int>(take! f); return 1;"),
-            "E_FUNCTION_TYPE",
-        ),
-        (
             "a Future",
             "susp fnc make(): (fnc(int) => int) { return |x| -> x; } susp fnc use_it(): int { val f = await make(); return f(1); }",
             "return 1;".into(),
@@ -300,6 +247,143 @@ fn programs_outside_the_profile_are_refused() {
         ),
     ] {
         let source = format!("{before}\npub fnc main(): int {{ {body} }}");
+        let error = compile(&source).expect_err(name);
+        assert!(error.contains(expected), "{name}: {error}");
+        assert!(!error.contains("panicked"), "{name}: {error}");
+    }
+}
+
+/// The refusals in atto-spec decisions 2027-01-01-stored-function-values and
+/// 2027-01-01-objects-in-lambdas.
+#[test]
+fn a_function_value_has_one_owner() {
+    let button = "define class Button as
+      pub let (fnc(int) => int) on_press;
+      pub constructor(rebind (fnc(int) => int) on_press) { self.on_press = take! on_press; }
+      pub fnc swap(rebind (fnc(int) => int) other): int { self.on_press = take! other; return 1; }
+    end
+    define class Shelf as pub let int n; pub constructor(int n) { self.n = n; } pub fnc grow(): void { self.n = self.n + 1; } end
+    fnc keep(rebind Shelf shelf): int { return shelf.n; }";
+    let f = "val fnc(int) => int f = |x| -> x;";
+    let shelf = "val shelf = new Shelf(1);";
+    for (name, before, body, expected) in [
+        (
+            "a name after it moved into a field",
+            "",
+            format!("{f} val b = new Button(take! f); return f(1);"),
+            "E_MOVED",
+        ),
+        (
+            "a name given without take!",
+            "",
+            format!("{f} val b = new Button(f); return b.on_press(1);"),
+            "pass it with take!",
+        ),
+        (
+            "a lent function that is stored",
+            "fnc store((fnc(int) => int) f): Button { return new Button(f); }",
+            "return 1;".into(),
+            "pass it with take!",
+        ),
+        (
+            "a lent function that is returned",
+            "fnc same((fnc(int) => int) f): (fnc(int) => int) { return f; }",
+            "return 1;".into(),
+            "E_BORROW",
+        ),
+        (
+            "a lent function in a lambda that is returned",
+            "fnc more((fnc(int) => int) f): (fnc(int) => int) { return |x| -> f(x); }",
+            "return 1;".into(),
+            "E_CAPTURE: f is only lent here",
+        ),
+        (
+            "a second name that is stored",
+            "",
+            format!("{f} val g = f; val b = new Button(take! g); return f(1);"),
+            "E_BORROW",
+        ),
+        (
+            "a method and a field with one name",
+            "define class Two as val (fnc() => int) f; pub constructor() { self.f = || -> 1; } pub fnc f(): int { return 2; } end",
+            "return 1;".into(),
+            "both a method and a function field named f",
+        ),
+        (
+            "an object after it moved into a lambda",
+            "",
+            format!("{shelf} val g = |int x| -> x + shelf.n; return shelf.n + g(1);"),
+            "E_MOVED",
+        ),
+        (
+            "an object that is only lent",
+            "fnc wrong(Shelf shelf): fnc(int) => int { return |int x| -> x + shelf.n; }",
+            "return 1;".into(),
+            "E_CAPTURE: shelf is only lent here",
+        ),
+        (
+            "giving away a captured object",
+            "",
+            format!("{shelf} val g = |int x| -> x + keep(take! shelf); return g(1);"),
+            "E_BORROW",
+        ),
+        (
+            "returning a captured object",
+            "",
+            format!("{shelf} val g = || : Shelf -> shelf; return 1;"),
+            "E_BORROW",
+        ),
+        (
+            "changing a captured object",
+            "",
+            "let mut shelf = new Shelf(1); val g = |int x| : int -> { shelf.grow(); return x; }; return g(1);".into(),
+            "E_BORROW",
+        ),
+        (
+            "setting an outer variable",
+            "",
+            "let int n = 1; val g = |int x| : int -> { n = x; return n; }; return g(1);".into(),
+            "E_CAPTURE: a function value cannot set n",
+        ),
+        (
+            "replacing a function while it is called",
+            "",
+            "let mut b = new Button(|x| -> x); return b.on_press(b.swap(|x| -> x + 1));".into(),
+            "E_BORROW",
+        ),
+        (
+            "moving the owner while its function is called",
+            "fnc end_it(rebind Button b): int { val c = take! b; return 1; }",
+            "val b = new Button(|x| -> x); return b.on_press(end_it(take! b));".into(),
+            "E_BORROW",
+        ),
+        (
+            "equality",
+            "",
+            format!("{f} val g = f == f; return 1;"),
+            "binary operand",
+        ),
+        (
+            "a union",
+            "fnc u((int | fnc(int) => int) v): int { return 1; }",
+            "return 1;".into(),
+            "E_FUNCTION_TYPE",
+        ),
+        (
+            "a frozen object",
+            "fnc s(Shared<Button> b): int { return 1; }",
+            "return 1;".into(),
+            "Shared",
+        ),
+        (
+            "a message with a function inside",
+            "define class Job as pub val (fnc(int) => int) f; pub constructor() { self.f = |x| -> x; } end
+             define actor Worker as receive(ActorMail<Job> mail): void { } end",
+            "return 1;".into(),
+            "Sendable",
+        ),
+    ] {
+        let source = format!("{button}\n{before}\npub fnc main(): int {{ {body} }}");
         let error = compile(&source).expect_err(name);
         assert!(error.contains(expected), "{name}: {error}");
         assert!(!error.contains("panicked"), "{name}: {error}");
