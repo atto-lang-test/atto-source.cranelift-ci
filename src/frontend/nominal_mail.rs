@@ -43,6 +43,8 @@ pub(crate) struct MailActorContract {
 pub(crate) struct MailActorProgram {
     pub(crate) name: String,
     pub(crate) serial: bool,
+    /// Runs on a carrier of its own.
+    pub(crate) isolated: bool,
     pub(crate) messages: Vec<ActorValueLayout>,
     pub(crate) init: Vec<ActorValueLayout>,
     /// "customer:String,number:int" for an operator who chooses a rollout's
@@ -1482,6 +1484,7 @@ impl Declarations {
                 Some(MailActorProgram {
                     name: actor.name.clone(),
                     serial: actor.serial,
+                    isolated: actor.isolated,
                     messages: mail.message_layouts.clone(),
                     init: mail.init_layouts.clone(),
                     arguments: mail.arguments(),

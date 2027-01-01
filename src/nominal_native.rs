@@ -2951,9 +2951,18 @@ pub(crate) fn emit_actor_sites(
 
 /// The same program with the hooks of a fuzzer (docs/FUZZ_OBJECT_V1.md).
 #[allow(dead_code)] // used by the CLI, not the library build
-pub(crate) fn emit_fuzzed(program: &Program) -> Result<Vec<u8>, String> {
+pub(crate) fn emit_hooked(
+    program: &Program,
+    coverage: bool,
+    arrays: bool,
+) -> Result<Vec<u8>, String> {
     emit_with(program, |module| {
-        module.cover()?;
+        if coverage {
+            module.cover()?;
+        }
+        if arrays {
+            module.watch_arrays()?;
+        }
         Ok(Counters::Refused)
     })
 }
