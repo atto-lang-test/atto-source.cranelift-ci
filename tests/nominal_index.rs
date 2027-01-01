@@ -60,6 +60,18 @@ const ONLY_HERE: &[&str] = &[
     r#""kind":"flow","fn":"h/1","dst":"h/1#v@0","src":"h/1#o@0","rel":"DERIVED_FROM","line":13,"col":5,"guard":"h/1/g0""#,
     r#""kind":"flow","fn":"h/1","dst":"h/1#v@1","src":"h/1#o@0","rel":"DERIVED_FROM","line":14,"col":5,"guard":"h/1/g0""#,
 ];
+/// A result or a field that is a part of a value, or that is passed on directly.
+/// atto-source.rs lists only the names in a value.
+fn only_part(row: &str) -> bool {
+    let Some((_, flow)) = row.split_once("\"dst\":\"") else {
+        return false;
+    };
+    let (to, rest) = flow.split_once("\",\"src\":\"").unwrap();
+    let (from, rest) = rest.split_once("\",\"rel\":\"").unwrap();
+    let result = from.ends_with("#return");
+    let passed = to.contains("#param") && (result || from.starts_with("field:"));
+    passed || (result && rest.starts_with("DERIVED_FROM"))
+}
 /// The subject of a match is read before the match. atto-source.rs puts it under
 /// the guard of the match.
 fn before_match(row: &str, facts: &[String]) -> Option<String> {
@@ -115,6 +127,7 @@ fn compare(entries: fs::ReadDir) -> usize {
                 None => missing.push(expected.to_owned()),
             }
         }
+        rows.retain(|row| !only_part(row));
         rows.retain(|row| !ONLY_HERE.iter().any(|known| *row == format!("{{{known}}}")));
         rows.sort_unstable();
         assert!(
@@ -593,6 +606,53 @@ pub fnc main(): int { return f(1, [1, 2]); }
 
 /// Names of objects lend or move. A field of another object is listed when its
 /// class is in the file, and named arguments go to the parameter of that name.
+/// An argument or a larger value comes from the results and fields in it too.
+#[test]
+fn results_and_fields_that_are_passed_on() {
+    let facts = facts(
+        "passed",
+        "define class Cup as
+  pub let int v = 1;
+  fnc twice(): int { return add(self.v, one(self.v + 1)); }
+end
+fnc one(int x): int { return x; }
+fnc add(int a, int b): int { return a + b; }
+pub fnc main(): int {
+  val n = one(2) + 1;
+  return add(one(one(n)) * 2, b: one(n));
+}
+",
+    );
+    let flows = |function: &str| -> Vec<String> {
+        let all = named(&facts, function).into_iter();
+        all.filter(|row| row.contains(" <- ")).collect()
+    };
+    assert_eq!(
+        flows("Cup.twice/0"),
+        [
+            "return <- add/2#return RETURNED_FROM 3:22 null",
+            "one/1#param0 <- field:Cup.v PASSED_DERIVED 3:41 null",
+            "add/2#param0 <- field:Cup.v PASSED_DERIVED 3:29 null",
+            "add/2#param1 <- one/1#return RETURNED_FROM 3:29 null",
+        ]
+    );
+    assert_eq!(
+        flows("main/0"),
+        [
+            "n@0 <- one/1#return DERIVED_FROM 8:3 null",
+            "return <- add/2#return RETURNED_FROM 9:3 null",
+            "one/1#param0 <- n@0 PASSED_AS 9:18 null",
+            "one/1#param0 <- n@0 PASSED_DERIVED 9:14 null",
+            "one/1#param0 <- one/1#return RETURNED_FROM 9:14 null",
+            "one/1#param0 <- n@0 PASSED_AS 9:34 null",
+            "add/2#param0 <- n@0 PASSED_DERIVED 9:10 null",
+            "add/2#param0 <- one/1#return PASSED_DERIVED 9:10 null",
+            "add/2#param1 <- n@0 PASSED_DERIVED 9:10 null",
+            "add/2#param1 <- one/1#return RETURNED_FROM 9:10 null",
+        ]
+    );
+}
+
 #[test]
 fn objects_fields_and_named_arguments() {
     let facts = facts(
@@ -686,6 +746,7 @@ pub fnc main(): int {
             "c@0 <- b@0 BORROWED_FROM 16:3 null",
             "n@0 <- c@0 DERIVED_FROM 17:3 null",
             "n@0 <- b@0 DERIVED_FROM 17:3 null",
+            "n@0 <- look/1#return DERIVED_FROM 17:3 null",
             "t@0 <- Tray.constructor/1#return RETURNED_FROM 18:3 null",
             "deep@0 <- t@0 DERIVED_FROM 19:3 null",
             "xs@0 <- n@0 DERIVED_FROM 20:3 null",
@@ -695,8 +756,10 @@ pub fnc main(): int {
             "k@0 <- keep/1#return RETURNED_FROM 23:3 null",
             "return <- area/2#return RETURNED_FROM 24:3 null",
             "look/1#param0 <- c@0 PASSED_AS 17:11 null",
+            "Tray.constructor/1#param0 <- Cup.constructor/1#return RETURNED_FROM 18:11 null",
             "Cup.constructor/1#param0 <- s@0 PASSED_AS 23:16 null",
             "keep/1#param0 <- s@0 PASSED_DERIVED 23:11 null",
+            "keep/1#param0 <- Cup.constructor/1#return RETURNED_FROM 23:11 null",
             "area/2#param1 <- k@0 PASSED_DERIVED 24:10 null",
             "area/2#param0 <- xs@0 PASSED_DERIVED 24:10 null",
         ]

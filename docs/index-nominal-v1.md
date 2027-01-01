@@ -35,7 +35,11 @@ The names of an argument and of a condition are in their `reads`. A local that
 shadows another has its own record: `f/1#x@1` is the second `x` of `f`.
 
 A flow says `COPIED_FROM`, `MOVED_FROM` or `BORROWED_FROM` when the value is only
-a name, `RETURNED_FROM` when it is only a call, and `DERIVED_FROM` otherwise. The
+a name, `RETURNED_FROM` when it is only a call, and `DERIVED_FROM` otherwise. A
+value that is computed comes from every name, field of `self` and call result in
+it. The same goes for an argument: in `f(g(x))` the parameter of `f` is
+`RETURNED_FROM` `g`, and in `f(g(x) + self.v)` it is `PASSED_DERIVED` from both.
+atto-source.rs records only the names in such a value. The
 variable of a `for ... of` loop and the names in a `match` arm are derived from the
 array and the subject; atto-source.rs has no record for that. It also puts the
 subject of a `match` under the guard of that match, although it is read before.
@@ -48,7 +52,7 @@ A function is `full` when nothing is missing. Otherwise its `gaps` say what is:
 | `named-arguments-of-other-files-not-exported` | flows of `name: value` into a function of another file |
 | `locals-of-unnamed-types-not-exported` | a local whose type cannot be written, and everything about it |
 | `fields-of-other-objects-not-exported` | fields of an object that is not `self`, if its class is not in this file or it is not in a local |
-| `writes-into-objects-not-exported` | the flow into an element, as in `xs[i] = v`, or a deeper field |
+| `writes-into-objects-not-exported` | the flow into a deeper field, as in `a.b.c = v`, or into a part of an element |
 | `constants-and-function-names-not-exported` | reads of a constant, or of a function that is used as a value |
 | `ternary arms are not guard-indexed` | that only one arm of a value `if` or `? :` runs |
 | `match arms are guarded by the subject only` | which arm a record is in |

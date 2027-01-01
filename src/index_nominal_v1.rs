@@ -222,6 +222,17 @@ struct Lists<'a> {
 }
 
 /// The key of a function, after the unit of the file that declares it.
+/// What an argument says about one of its sources.
+#[derive(Clone, Copy)]
+enum Passed {
+    /// The argument is the name of it.
+    Name,
+    /// The argument is a call that returns it.
+    Result,
+    /// The argument is computed from it.
+    Part,
+}
+
 fn callee(header: &Header<'_>, (file, key): &(Option<PathBuf>, String)) -> String {
     match file {
         Some(file) => format!("{}::{key}", header.files[file]),
@@ -305,6 +316,23 @@ fn facts(
             .or_default()
             .push((call, reached));
     }
+    // The results that a larger value is computed from.
+    let results = |value: nominal::Range| -> Vec<String> {
+        let inside = whole.range((value.0, 0)..(value.1, 0));
+        let inside = inside.filter(|(call, _)| **call != value && names.counts(value, **call));
+        let mut found: Vec<_> = inside
+            .flat_map(|(_, targets)| targets.iter().map(|target| format!("{target}#return")))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    };
+    // The fields and results that a value is computed from.
+    let parts = |value: nominal::Range| {
+        let fields = names.own_fields(value).into_iter();
+        let fields = fields.map(|field| format!("field:{field}"));
+        fields.chain(results(value)).collect::<Vec<_>>()
+    };
     let mut out = String::new();
     macro_rules! record {
         ($($part:tt)*) => {{
@@ -471,9 +499,9 @@ fn facts(
                 None => {
                     let relation = names.relation(flow);
                     let locals = read_keys(flow.from).into_iter();
-                    let fields = names.own_fields(flow.from).into_iter();
-                    let fields = fields.map(|field| (format!("field:{field}"), "DERIVED_FROM"));
-                    locals.map(|from| (from, relation)).chain(fields).collect()
+                    let parts = parts(flow.from).into_iter();
+                    let parts = parts.map(|from| (from, "DERIVED_FROM"));
+                    locals.map(|from| (from, relation)).chain(parts).collect()
                 }
             };
             for (from, relation) in sources {
@@ -494,10 +522,21 @@ fn facts(
             };
             let arguments = call.args.iter().map(|(tokens, label)| {
                 let direct = names.only(*tokens).and_then(local_key).is_some();
-                (read_keys(*tokens), direct, label.as_deref())
+                let reads = read_keys(*tokens);
+                let how = if direct { Passed::Name } else { Passed::Part };
+                let mut sources: Vec<_> = reads.iter().map(|from| (from.clone(), how)).collect();
+                match whole.get(tokens) {
+                    Some(targets) => sources.extend(
+                        (targets.iter()).map(|one| (format!("{one}#return"), Passed::Result)),
+                    ),
+                    None => {
+                        sources.extend(parts(*tokens).into_iter().map(|one| (one, Passed::Part)))
+                    }
+                }
+                (sources, reads, direct, label.as_deref())
             });
             let arguments: Vec<_> = arguments.collect();
-            let args = arguments.iter().map(|(reads, direct, _)| {
+            let args = arguments.iter().map(|(_, reads, direct, _)| {
                 let reads = list(reads.iter().cloned());
                 format!(r#"{{"reads":{reads},"direct":{direct}}}"#)
             });
@@ -514,7 +553,7 @@ fn facts(
                     "send" => ["SENT_AS"; 2],
                     _ => [""; 2],
                 };
-                for (position, (reads, direct, label)) in arguments.iter().enumerate() {
+                for (position, (sources, _, _, label)) in arguments.iter().enumerate() {
                     let position = match label {
                         Some(label) => parameter(inventory, reached, label),
                         None => Some(position),
@@ -522,13 +561,18 @@ fn facts(
                     let Some(position) = position.filter(|_| targets.kind != "spawn") else {
                         continue;
                     };
-                    for from in reads {
+                    for (from, how) in sources {
+                        let relation = match how {
+                            Passed::Result if targets.kind == "call" => "RETURNED_FROM",
+                            Passed::Name => passed[1],
+                            _ => passed[0],
+                        };
                         record!(
                             r#"{{"kind":"flow","fn":{},"dst":{},"src":{},"rel":"{}","line":{},"col":{},"guard":{}}}"#,
                             quoted(id),
                             quoted(&format!("{target}#param{position}")),
                             quoted(from),
-                            passed[usize::from(*direct)],
+                            relation,
                             call.line,
                             call.column,
                             guard_key(id, call.guard),

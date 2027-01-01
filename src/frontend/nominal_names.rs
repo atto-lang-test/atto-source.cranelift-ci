@@ -183,6 +183,15 @@ impl Names {
             })
             .map(|one| &one.place)
     }
+    /// Whether a part of a value takes part in it. A state block in it does not:
+    /// only what it returns does.
+    pub(crate) fn counts(&self, (from, to): Range, part: Range) -> bool {
+        let mut inside = self.inside.iter();
+        part.1 <= to
+            && !inside.any(|(first, last)| {
+                from <= *first && *last <= to && *first <= part.0 && part.1 <= *last
+            })
+    }
     /// The local that these tokens name and do nothing else with.
     pub(crate) fn only(&self, (from, to): Range) -> Option<usize> {
         match self.read_in((from, to)).next()? {
