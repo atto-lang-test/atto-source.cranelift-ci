@@ -47,7 +47,7 @@ jobs:
         env:
           # Commits of atto-common-source and atto-source.llvm. Move COMMON_COMMIT when
           # contracts/stdlib-guests-v1/results/cranelift.tsv is recorded again.
-          COMMON_COMMIT: 60b0b163f4fcf3e950bee3526b5dec3dc937e8b9
+          COMMON_COMMIT: 08944878aae73494c9464f62ad14d3efd80bd914
           RUNTIME_COMMIT: a5677b7a673789c0cab16a8a9fc0c14884fa1b98
         run: |
           set -euo pipefail

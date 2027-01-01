@@ -51,6 +51,8 @@ pub(crate) use function::Targets;
 pub(crate) use interface::{ActorInterface, ActorKind, ActorType};
 #[path = "nominal_export.rs"]
 mod export;
+#[path = "nominal_extension.rs"]
+mod extension;
 #[path = "nominal_actor.rs"]
 mod generic_actor;
 #[path = "nominal_generics.rs"]
@@ -365,6 +367,9 @@ struct RawFunction {
     result: TypeSyntax,
     body: Vec<Stmt>,
 }
+
+/// Loans of an expression around a call: of objects, of fields, and exclusive.
+type EnclosingLoans = (HashSet<usize>, HashSet<(usize, usize)>, HashSet<usize>);
 
 #[derive(Clone)]
 struct RawActor {
@@ -2446,8 +2451,8 @@ impl Parser {
                 let static_method = self.eat("static");
                 if static_method {
                     self.need("fnc")?;
-                } else {
-                    self.eat("fnc");
+                } else if !self.eat("fnc") {
+                    self.method_keyword();
                 }
                 let method = self.name()?;
                 let mut function = self.function(method, member_public, !static_method, false)?;
@@ -2478,6 +2483,11 @@ impl Parser {
             extends,
         })
     }
+    /// The optional `mtd` of a method in the body of its owner.
+    fn method_keyword(&mut self) {
+        let named = self.tokens.get(self.at + 1).is_some_and(|next| next != "(");
+        self.at += usize::from(named && self.peek() == "mtd");
+    }
     fn interface(&mut self, public: Visibility) -> Result<RawInterface, String> {
         let name = self.name()?;
         errors::reserved(&name)?;
@@ -2498,6 +2508,7 @@ impl Parser {
         let mut methods = Vec::new();
         while !self.eat("end") {
             self.eat("pub");
+            self.method_keyword();
             let name = self.name()?;
             if self.peek() == "<" {
                 return Err(error(generics::INTERFACE_METHOD));
@@ -2754,6 +2765,10 @@ impl Parser {
         let named = match words.next() {
             Some("fnc" | "routine" | "class" | "type") => true,
             Some("susp") => words.next() == Some("fnc"),
+            Some("extension") => {
+                let name = self.extension_name().map(extension::symbol);
+                return name.ok_or_else(|| error("an extension needs a name"));
+            }
             Some("define") => words
                 .find(|word| {
                     !matches!(
@@ -2897,7 +2912,9 @@ impl Parser {
                     self.peek()
                 )));
             }
-            if self.eat("declare") {
+            if self.at_extension() {
+                functions.push(self.extension(public)?);
+            } else if self.eat("declare") {
                 self.need("actor")?;
                 declared.push(self.name()?);
                 self.need(";")?;
@@ -3066,6 +3083,7 @@ impl Parser {
             provider: None,
         };
         unit.apply(&exports)?;
+        extension::check_names(&unit.functions)?;
         // A file holding one module and nothing else is that module's library.
         if allow_library
             && unit.file_modules.len() == 1
@@ -3270,7 +3288,10 @@ impl ModuleGraph {
                 .chain(errors)
                 .chain(aliases)
                 .chain(consts);
-            let functions = unit.functions.iter().map(|function| {
+            // An extension belongs to its file, so another file may use its name.
+            let functions = unit.functions.iter();
+            let functions = functions.filter(|f| extension::written(&f.name) == f.name);
+            let functions = functions.map(|function| {
                 let types: Vec<_> = function.params.iter().map(|formal| &formal.ty).collect();
                 (
                     function.name.as_str(),
@@ -4132,6 +4153,8 @@ struct Declarations {
     implements: HashSet<(usize, usize)>,
     functions: Vec<Signature>,
     function_names: HashMap<(usize, String, usize), usize>,
+    /// The extensions that each file declares or imports by name.
+    extensions: extension::Active,
     generic_borrows: HashMap<(usize, String, usize), GenericBorrowDispatch>,
     method_names: HashMap<(usize, String, usize), usize>,
     /// Methods of copied classes that checked code calls.
@@ -4926,6 +4949,7 @@ impl Declarations {
         {
             return Err(error("duplicate callable"));
         }
+        self.check_receiver(unit, &function)?;
         let named_lifetime = self.named_lifetime_contract(unit, owner, &function)?;
         let mut params = Vec::new();
         let implicit_receiver = owner.is_some()
@@ -4968,10 +4992,11 @@ impl Declarations {
             if !names.insert(param.name.clone()) {
                 return Err(error("duplicate parameter"));
             }
-            params.push(
-                Self::formal(param, ty, function.copy)
-                    .ok_or_else(|| error("unsupported parameter ownership"))?,
-            );
+            let mut formal = Self::formal(param, ty, function.copy)
+                .ok_or_else(|| error("unsupported parameter ownership"))?;
+            // Like the receiver of a method, it is lent and never handed over.
+            formal.transfer &= index > 0 || extension::written(&function.name) == function.name;
+            params.push(formal);
         }
         let result = if let Some(contract) = &named_lifetime {
             contract.result.ty
@@ -4980,7 +5005,7 @@ impl Declarations {
         };
         self.validate_frozen_type(result)?;
         let index = self.functions.len();
-        let callable_name = function.name.clone();
+        let callable_name = extension::written(&function.name).to_owned();
         let inserted = if let Some(class) = owner {
             if function.static_method {
                 self.static_names
@@ -5244,6 +5269,7 @@ impl Declarations {
             implements: HashSet::new(),
             functions: Vec::new(),
             function_names: HashMap::new(),
+            extensions: HashMap::new(),
             generic_borrows: HashMap::new(),
             method_names: HashMap::new(),
             called_copies: RefCell::new(BTreeSet::new()),
@@ -5528,6 +5554,7 @@ impl Declarations {
             }
         }
         result.share_functions();
+        result.activate_extensions()?;
         let mut actor_names = HashSet::new();
         for unit in 0..result.units.len() {
             for actor in result.units[unit].actors.clone() {
@@ -8139,6 +8166,11 @@ impl<'d> Checker<'d> {
                 } else {
                     self.expression(scope, receiver)?
                 };
+                if self.extension(receiver.ty, name).is_some() {
+                    return Err(error(format!(
+                        "E_UNSUPPORTED: an extension is not a value; call {name}(...) or write a lambda"
+                    )));
+                }
                 if receiver.ty.http_receiver() {
                     return self.http_member(receiver, name);
                 }
@@ -8997,7 +9029,10 @@ impl<'d> Checker<'d> {
         let index = match callee {
             Expr::Name(name) => self
                 .resolve_source_callable(scope, unit, name, args)?
-                .ok_or_else(|| error(format!("unknown function or arity {name}")))?,
+                .ok_or_else(|| {
+                    let extension = self.declarations.unbound_extension(unit, name);
+                    extension.unwrap_or_else(|| error(format!("unknown function or arity {name}")))
+                })?,
             Expr::Member(receiver, name) => {
                 if matches!(receiver.as_ref(), Expr::Name(module) if module == "process")
                     && !scope.contains_key("process")
@@ -9132,15 +9167,20 @@ impl<'d> Checker<'d> {
                 } else if let Expr::Name(alias) = receiver.as_ref()
                     && let Some(imported) = self.declarations.units[unit].imports.get(alias)
                 {
-                    let index = *self
+                    let index = self
                         .declarations
                         .function_names
                         .get(&(*imported, name.clone(), args.len()))
+                        .copied()
+                        .or_else(|| {
+                            self.declarations
+                                .qualified_extension(*imported, name, args.len())
+                        })
                         .ok_or_else(|| self.declarations.units[*imported].no_member(alias, name))?;
                     let public = self.declarations.functions[index].public;
                     let target = (*imported, name.as_str(), Some(args.len()));
                     if !self.declarations.admits(target, unit, public) {
-                        return Err(error("private imported function"));
+                        return Err(error("E_PRIVATE: private imported function"));
                     }
                     index
                 } else {
@@ -9158,6 +9198,21 @@ impl<'d> Checker<'d> {
                     } else {
                         self.expression(scope, receiver)?
                     };
+                    if let Some(index) = self.extension(receiver.ty, name) {
+                        if self.declarations.functions[index].params[0].loan == Loan::BorrowMut {
+                            if let Expr::Member(source, _) = callee {
+                                self.audit_write(scope, source);
+                            }
+                            receiver = self.acquire_write(scope, receiver, &previous_reads)?;
+                        }
+                        return self.direct_call(
+                            scope,
+                            index,
+                            (vec![receiver.value], args),
+                            (enclosing_reads, enclosing_fields, enclosing_writes),
+                            immediately_awaited,
+                        );
+                    }
                     if receiver.ty.thread_receiver() {
                         return self.thread_method(receiver, name, args);
                     }
@@ -9561,6 +9616,25 @@ impl<'d> Checker<'d> {
             }
             _ => return Err(error("unsupported callable expression")),
         };
+        self.direct_call(
+            scope,
+            index,
+            (actuals, args),
+            (enclosing_reads, enclosing_fields, enclosing_writes),
+            immediately_awaited,
+        )
+    }
+    /// Calls a known function. `actuals` holds the receiver if there is one; the
+    /// other arguments are still unread. The loans are those from before the
+    /// call, which a finished call leaves as they were.
+    fn direct_call(
+        &mut self,
+        scope: &mut Scope,
+        index: usize,
+        (mut actuals, args): (Vec<Value>, &[Expr]),
+        (enclosing_reads, enclosing_fields, enclosing_writes): EnclosingLoans,
+        immediately_awaited: bool,
+    ) -> Result<TypedValue, String> {
         let signature = &self.declarations.functions[index];
         if let Some(contract) = &signature.named_lifetime {
             return self.returned_loan_call(scope, index, args, signature, contract);

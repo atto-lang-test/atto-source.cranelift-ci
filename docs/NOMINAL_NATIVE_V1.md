@@ -198,3 +198,20 @@ These limits are checked and give `E_CAPTURE`, `E_BORROW` or `E_FUNCTION_TYPE`:
 Coverage and `--index-nominal-facts-v1` refuse a program with a lambda. `--check
 --index` gives its functions and calls, without statements. Passing a named
 function is fine.
+
+## Extension methods
+
+`pub extension mtd (int self) is_even(): bool { ... }` is a function that is called
+like a method: `n.is_even()`. The receiver is `int`, `double`, `bool`, `String`, or a
+struct, class or enum of another namespace that has no type parameters. A struct or
+class can also be `(mut self: T)`.
+
+A file calls the extensions that it declares and those that it names:
+`import extension is_even, clamped as limited from "atto.core/int_methods";`. Another
+file of the same folder needs that import as well. `ints.is_even(n)` calls one
+through its namespace without an import.
+
+The call finds an extension by the exact type of the receiver and compiles to the
+same direct call as `ints.is_even(n)`. A member always wins, so an extension that has
+the name of a member the file can use is refused with `E_EXTENSION_SHADOWS_MEMBER`.
+An error class cannot be a receiver yet.
