@@ -1309,8 +1309,16 @@ fn mentions_declaration(source: &str, used: &HashSet<String>) -> bool {
         words.windows(2).any(|pair| {
             matches!(
                 pair[0],
-                "fnc" | "routine" | "class" | "struct" | "interface" | "enum" | "actor" | "type"
-            ) && used.contains(pair[1])
+                "fnc"
+                    | "routine"
+                    | "class"
+                    | "struct"
+                    | "interface"
+                    | "enum"
+                    | "actor"
+                    | "type"
+                    | "module"
+            ) && used.contains(pair[1].split('.').next().unwrap_or(pair[1]))
         })
     })
 }
