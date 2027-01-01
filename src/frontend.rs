@@ -8,6 +8,8 @@ mod closed_option;
 pub(crate) mod http_actor;
 #[path = "ordered_scalar_helpers.rs"]
 mod ordered_scalar_helpers;
+#[path = "primitive_spelling.rs"]
+pub(crate) mod primitive_spelling;
 #[path = "quantity_scalar.rs"]
 mod quantity_scalar;
 #[path = "quoted_source.rs"]
@@ -22,7 +24,7 @@ const E_BANG_KEYWORD_WHITESPACE: &str = "E_BANG_KEYWORD_WHITESPACE";
 const E_REMOVED_RT_FAIL: &str = "E_REMOVED_RT_FAIL";
 /// atto-spec decisions/2026-12-31-int-division.md: a backend gives a `double` or
 /// refuses. It must not truncate.
-pub(crate) const INT_DIVISION: &str = "E_INT_DIVISION: int / int gives a double, which this compiler does not support yet; use Integer.div_trunc(a, b) for whole-number division";
+pub(crate) const INT_DIVISION: &str = "E_INT_DIVISION: '/' on two integers gives a double, which this compiler does not support yet; use Integer.div_trunc(a, b) for whole-number division";
 
 // Use the same line boundaries as the Java/Rust source lexer and the
 // quoted-template scanner. Keep byte offsets stable for all diagnostics.
@@ -156,6 +158,7 @@ fn is_java_v1_reserved_parameter_name(name: &str) -> bool {
     JAVA_V1_RESERVED_PARAMETER_NAMES
         .binary_search(&name)
         .is_ok()
+        || primitive_spelling::is_type_name(name)
 }
 
 pub(crate) fn integer_digits(token: &str) -> Result<String, String> {
@@ -596,8 +599,19 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let word = expected.as_bytes();
-            return b.get(at..at.saturating_add(word.len())) == Some(word)
-                && identifier_part_width(self.input, at + word.len()) == 0;
+            if b.get(at..at.saturating_add(word.len())) == Some(word)
+                && identifier_part_width(self.input, at + word.len()) == 0
+            {
+                return true;
+            }
+            let mut end = at;
+            while identifier_part_width(self.input, end) != 0 {
+                end += identifier_part_width(self.input, end);
+            }
+            return self
+                .input
+                .get(at..end)
+                .is_some_and(|found| primitive_spelling::canonical(found) == expected);
         }
     }
 
@@ -620,6 +634,7 @@ impl<'a> Parser<'a> {
         let b = self.input.as_bytes();
         let preceded_by_sync = self.current == Token::Word("sync");
         let preceded_by_as = self.current == Token::Word("as");
+        let preceded_by_dot = self.current == Token::Punct(b'.');
         let allow_aggregate_wrapper = std::mem::take(&mut self.allow_aggregate_wrapper_once);
         loop {
             while self.pos < b.len() {
@@ -772,7 +787,7 @@ impl<'a> Parser<'a> {
             self.current = Token::Word(if spelling == "susp" {
                 "suspends"
             } else {
-                spelling
+                primitive_spelling::canonical_after(preceded_by_dot.then_some("."), spelling)
             });
             // Look ahead with the existing trivia-aware cursor before the parser
             // can consume or reject the reserved rt token on its own.
@@ -2386,7 +2401,7 @@ impl<'a> Parser<'a> {
                 let operation = self.name()?;
                 if !matches!(
                     operation.as_str(),
-                    "bitXor" | "bitAnd" | "bitOr" | "rem" | "mod" | "div_trunc" | "pow"
+                    "bit_xor" | "bit_and" | "bit_or" | "rem" | "mod" | "div_trunc" | "pow"
                 ) {
                     return Err(format!("unsupported Integer operation: {operation}"));
                 }
@@ -2398,9 +2413,9 @@ impl<'a> Parser<'a> {
                 let lhs = Box::new(lhs);
                 let rhs = Box::new(rhs);
                 self.node(match operation.as_str() {
-                    "bitXor" => Expr::BitXor(lhs, rhs),
-                    "bitAnd" => Expr::BitAnd(lhs, rhs),
-                    "bitOr" => Expr::BitOr(lhs, rhs),
+                    "bit_xor" => Expr::BitXor(lhs, rhs),
+                    "bit_and" => Expr::BitAnd(lhs, rhs),
+                    "bit_or" => Expr::BitOr(lhs, rhs),
                     "rem" => Expr::NamedRem(lhs, rhs),
                     "mod" => Expr::NamedMod(lhs, rhs),
                     "div_trunc" => Expr::Div(lhs, rhs),
@@ -6598,7 +6613,7 @@ end"#;
 
     #[test]
     fn native_bitand_bitor_depth_is_checked_like_all_other_expr_variants() {
-        for (op, expected) in [("bitAnd", 2_i64), ("bitOr", 47_i64)] {
+        for (op, expected) in [("bit_and", 2_i64), ("bit_or", 47_i64)] {
             let valid = format!("fnc main(a:int):int{{return Integer.{op}(a,42);}}");
             let parsed = parse(&valid).expect("named bitwise scalar must remain admitted");
             assert_eq!(eval(&parsed.result, &[7]), Ok(expected));
@@ -7082,10 +7097,10 @@ end"#;
     #[test]
     fn native_bitwise_and_or_parser_and_reference_edges() {
         for (operation, left, right, expected) in [
-            ("bitAnd", "7", "3", 3),
-            ("bitOr", "4", "3", 7),
-            ("bitAnd", "-1", "-9223372036854775808", i64::MIN),
-            ("bitOr", "-9223372036854775808", "1", i64::MIN + 1),
+            ("bit_and", "7", "3", 3),
+            ("bit_or", "4", "3", 7),
+            ("bit_and", "-1", "-9223372036854775808", i64::MIN),
+            ("bit_or", "-9223372036854775808", "1", i64::MIN + 1),
         ] {
             let source = format!("fnc main():int{{return Integer.{operation}({left},{right});}}");
             let program = parse(&source).unwrap();
@@ -7093,9 +7108,9 @@ end"#;
         }
         for invalid in [
             "Integer.bitand(1,2)",
-            "Integer.bitOr(1)",
-            "Integer.bitAnd(1,2,3)",
-            "Integer.bitOr(1 || 2,3)",
+            "Integer.bit_or(1)",
+            "Integer.bit_and(1,2,3)",
+            "Integer.bit_or(1 || 2,3)",
         ] {
             let source = format!("fnc main():int{{return {invalid};}}");
             assert!(parse(&source).is_err(), "{source}");
@@ -7110,7 +7125,7 @@ end"#;
             ("1 | 2+4", 7),
             ("6 & 1+2", 2),
             ("8 ^^ 256 ashr 8", 9),
-            ("Integer.bitOr(1 | 2, 4)", 7),
+            ("Integer.bit_or(1 | 2, 4)", 7),
             ("-9223372036854775808 | 1", i64::MIN + 1),
             ("-1 & -9223372036854775808", i64::MIN),
         ] {
@@ -7128,10 +7143,10 @@ end"#;
 
     #[test]
     fn guest_bitxor_parsing_and_eager_eval() {
-        let program = parse("fnc main(x:int,y:int):int{return Integer.bitXor(x+1,y*2);}").unwrap();
+        let program = parse("fnc main(x:int,y:int):int{return Integer.bit_xor(x+1,y*2);}").unwrap();
         assert_eq!(eval(&program.result, &[4, 3]), Ok(3));
         let edge = parse(
-            "fnc main():int{return Integer.bitXor(-9223372036854775808,9223372036854775807);}",
+            "fnc main():int{return Integer.bit_xor(-9223372036854775808,9223372036854775807);}",
         )
         .unwrap();
         assert_eq!(eval(&edge.result, &[]), Ok(-1));
@@ -7411,8 +7426,8 @@ end"#;
         for source in [
             "fnc main():int{return 5 ^ 3;}",
             "fnc main():int{return Integer.div(5,3);}",
-            "fnc main():int{return Integer.bitXor(5);}",
-            "fnc main():int{return Integer.bitXor(5,3,1);}",
+            "fnc main():int{return Integer.bit_xor(5);}",
+            "fnc main():int{return Integer.bit_xor(5,3,1);}",
             "fnc main(Integer:int):int{return Integer;}",
             "fnc main():float{return 1;}",
             "fnc main():int{return x;}",
@@ -7771,7 +7786,7 @@ end"#;
             "seq! (1,seq! (2,42))",
             "seq! (1,(> 2,42))",
             "seq! (1,2)+40",
-            "seq! (1,Integer.bitAnd(3,1),42)",
+            "seq! (1,Integer.bit_and(3,1),42)",
         ] {
             let source = format!("fnc main():int{{return {expression};}}");
             let parsed = parse(&source).expect("scoped scalar seq must parse");
@@ -8012,22 +8027,69 @@ pub fn durable_counter_descriptor(source: &str) -> Result<Vec<u8>, String> {
     }
     expect(
         &mut p,
+        &[Punct(b'-'), Punct(b'>'), Word("void"), Punct(b'{')],
+    )?;
+    // Every actor, durable ones included, reaches its state through handle_state.
+    let mut scan = Parser::new(source)?;
+    let mut seen = [End; 3];
+    while scan.current != End {
+        seen = [seen[1], seen[2], scan.current];
+        if seen == [Word("self"), Punct(b'.'), Word(field)] {
+            return Err(format!(
+                "E_SEALED: actor state '{field}' is reachable only through self.handle_state"
+            ));
+        }
+        scan.next()?;
+    }
+    // One guarded update: self.handle_state(critical-write |s| -> { s.f = s.f + mail.value; });
+    if p.current == Word("self") {
+        expect(&mut p, &[Word("self"), Punct(b'.')])?;
+    }
+    expect(
+        &mut p,
+        &[
+            Word("handle_state"),
+            Punct(b'('),
+            Word("critical"),
+            Punct(b'-'),
+            Word("write"),
+            Punct(b'|'),
+        ],
+    )?;
+    let guard = match p.current {
+        Word(v)
+            if v != field
+                && v != mail
+                && !["self", "handle_state", "critical", "read", "write", "value"].contains(&v) =>
+        {
+            v
+        }
+        _ => return Err(deny()),
+    };
+    expect(&mut p, &[Word(guard), Punct(b'|')])?;
+    if p.current != Punct(b'-') || source.as_bytes().get(p.pos) != Some(&b'>') {
+        return Err(deny());
+    }
+    expect(
+        &mut p,
         &[
             Punct(b'-'),
             Punct(b'>'),
-            Word("void"),
             Punct(b'{'),
-            Word("self"),
+            Word(guard),
             Punct(b'.'),
             Word(field),
             Punct(b'='),
-            Word("self"),
+            Word(guard),
             Punct(b'.'),
             Word(field),
             Punct(b'+'),
             Word(mail),
             Punct(b'.'),
             Word("value"),
+            Punct(b';'),
+            Punct(b'}'),
+            Punct(b')'),
             Punct(b';'),
             Punct(b'}'),
             Word("end"),

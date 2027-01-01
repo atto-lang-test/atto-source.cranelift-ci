@@ -158,6 +158,10 @@ mod tests {
             compiler_owned: false,
             imports: Vec::new(),
             source_identity: None,
+            scope: None,
+            importer_scope: None,
+            package: None,
+            importer_package: None,
             source: helper.into(),
         }])
             .expect("parse declared helper graph")
@@ -289,6 +293,10 @@ mod tests {
                 compiler_owned: false,
                 imports: Vec::new(),
                 source_identity: None,
+                scope: None,
+                importer_scope: None,
+                package: None,
+                importer_package: None,
                 source: module.into(),
             }],
         )

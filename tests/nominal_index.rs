@@ -53,9 +53,17 @@ fn shared(row: &str) -> String {
 
 #[test]
 fn functions_guards_and_sites_are_those_of_the_reference_compiler() {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/coverage-nominal");
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let mut compared = 0;
-    for entry in fs::read_dir(&base).unwrap() {
+    let folders = ["coverage-nominal", "index-actors"];
+    for entry in folders.map(|name| fs::read_dir(base.join(name)).unwrap()) {
+        compared += compare(entry);
+    }
+    assert_eq!(compared, 15);
+}
+fn compare(entries: fs::ReadDir) -> usize {
+    let mut compared = 0;
+    for entry in entries {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|extension| extension != "atto") {
             continue;
@@ -74,7 +82,88 @@ fn functions_guards_and_sites_are_those_of_the_reference_compiler() {
         assert_eq!(rows.join("\n") + "\n", expected, "{name}");
         compared += 1;
     }
-    assert_eq!(compared, 12);
+    compared
+}
+
+/// `caller kind callee certainty` for every call.
+fn call_kinds(facts: &[String]) -> Vec<String> {
+    let field = |row: &str, name: &str| {
+        let (_, rest) = row.split_once(&format!("\"{name}\":\"")).unwrap();
+        rest.split_once('"').unwrap().0.to_owned()
+    };
+    let rows = of_kind(facts, "call").into_iter();
+    rows.map(|row| {
+        let [from, kind, to] = ["fn", "call_kind", "callee"].map(|name| field(row, name));
+        format!("{from} {kind} {to} {}", field(row, "certainty"))
+    })
+    .collect()
+}
+
+/// A member is compiled into each of its callers, so the checked program has
+/// its body several times. The facts have it once.
+#[test]
+fn a_member_called_twice_keeps_its_calls() {
+    let source = "define actor Worker as
+  fnc one(int x): int { return x + 1; }
+  fnc two(int x): int { val y = self.one(x); return self.one(y) + helper(y); }
+  receive(ActorMail<int> mail): void {
+    stdio.println(self.two(mail.value));
+    stdio.println(self.two(3) + self.two(4));
+  }
+end
+fnc helper(int x): int { return x * 2; }
+pub fnc main(): int { val w = spawn Worker(); w.send(1); return 0; }
+";
+    let facts = facts("inlined", source);
+    assert_eq!(
+        call_kinds(&facts),
+        [
+            "Worker.two/1 call Worker.one/1 EXACT",
+            "Worker.two/1 call Worker.one/1 EXACT",
+            "Worker.two/1 call helper/1 EXACT",
+            "Worker.receive/1 call Worker.two/1 EXACT",
+            "Worker.receive/1 call Worker.two/1 EXACT",
+            "Worker.receive/1 call Worker.two/1 EXACT",
+            "main/0 spawn actor:Worker EXACT",
+            "main/0 send Worker.receive/1 EXACT",
+        ]
+    );
+}
+
+/// Call counters do not reach into actors yet, and say so.
+#[test]
+fn suspending_and_failing_actors_have_facts() {
+    let source = "define actor Worker as
+  let int total = 0;
+  on_start(): void using state.write { self.handle_state(critical-write |s| -> { s.total = 1; }); }
+  susp receive(ActorMail<bool> mail): void {
+    if mail.value { panic! new Error(\"stop\"); }
+    stdio.println(1);
+  }
+end
+pub fnc main(): int { val w = spawn Worker(); w.send(false); return 0; }
+";
+    let facts = facts("failing", source);
+    let functions = of_kind(&facts, "function");
+    assert_eq!(functions.len(), 3, "{functions:?}");
+    for (id, line, column) in [("on_start/0", 3, 3), ("receive/1", 4, 8)] {
+        let id = format!("\"Worker.{id}\"");
+        let place = format!("\"line\":{line},\"col\":{column},");
+        let found = functions.iter().find(|row| row.contains(&id)).unwrap();
+        assert!(found.contains(&place), "{found}");
+        assert!(found.contains("\"owner\":\"actor:Worker\""), "{found}");
+    }
+    let mail = of_kind(&facts, "binding");
+    assert_eq!(mail.len(), 1);
+    assert!(mail[0].contains(r#""type":"bool","mutable":false,"role":"mail""#));
+
+    let dir = dir("failing-map", source);
+    let args = ["emit-profile-nominal-object-v1", "p.atto", "p.atto", "m"];
+    let out = compiler(&dir, &args);
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(error.contains("E_PROFILE_UNSUPPORTED"), "{error}");
+    assert!(!dir.0.join("m").exists());
 }
 
 /// A `for ... of` loop takes a guard number (atto.tool-hooks.v1), and coverage
@@ -287,4 +376,81 @@ pub fnc main(): int { return 0; }",
         assert!(error.contains(expected), "{name}: {error}");
         assert!(!error.contains("E_COVERAGE"), "{name}: {error}");
     }
+}
+
+/// The interface that `atto-index update --attoc orescranelift` uses.
+#[test]
+fn the_index_tool_gets_facts_or_the_reason_why_not() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let ask = |dir: &Dir, more: &[&str]| {
+        let args = ["--check", "p.atto", "--index", "out", "--index-unit"];
+        let out = compiler(dir, &[&args[..], more].concat());
+        let text = fs::read_to_string(dir.0.join("out")).ok();
+        let _ = fs::remove_file(dir.0.join("out"));
+        (out.status.code(), out.stderr.len(), text)
+    };
+    let source = "pub fnc main(): int {\n  return 0;\n}\n"; // the probe of atto-index
+    let good = dir("check", source);
+    let plain = facts("check-plain", source).join("\n") + "\n";
+    assert_eq!(ask(&good, &["p.atto"]), (Some(0), 0, Some(plain.clone())));
+    let revised = plain.replace(
+        "\"compiler_git_sha\":null",
+        &format!("\"compiler_git_sha\":\"{sha}\""),
+    );
+    assert!(revised != plain);
+    let named = ["p.atto", "--compiler-git-sha", sha];
+    assert_eq!(ask(&good, &named), (Some(0), 0, Some(revised)));
+
+    // No facts, but the unit and the reason.
+    for (name, source, code) in [
+        ("type", "pub fnc main(): int { return true; }", None),
+        (
+            "generic",
+            "fnc same<T>(T x): T { return x; }\npub fnc main(): int { return same<int>(0); }",
+            Some("E_INDEX_UNSUPPORTED"),
+        ),
+        (
+            "import",
+            "import { fnc f } from \"./f.atto\";\npub fnc main(): int { return f(); }",
+            None,
+        ),
+        (
+            "zero",
+            "pub fnc main(): int { return 0; }\0",
+            Some("E_INDEX_SOURCE"),
+        ),
+    ] {
+        let (status, stderr, text) = ask(&dir(&format!("check-{name}"), source), &["p.atto"]);
+        let text = text.unwrap();
+        assert!(
+            status == Some(1) && stderr > 0 && text.lines().count() == 1,
+            "{name}: {text}"
+        );
+        assert!(
+            text.contains("\"outcome\":\"rejected\",\"diagnostic\":{\"code\":\"E_"),
+            "{text}"
+        );
+        assert!(
+            code.is_none_or(|code| text.contains(&format!("\"code\":\"{code}\""))),
+            "{text}"
+        );
+    }
+
+    // Wrong use writes nothing, and a file that is there stays as it is.
+    for more in [
+        &[][..],
+        &["../p.atto"],
+        &["p.atto", "--compiler-git-sha"],
+        &["p.atto", "--compiler-git-sha", "HEAD"],
+        &["p.atto", "x"],
+    ] {
+        let (status, stderr, text) = ask(&good, more);
+        assert!(
+            status == Some(2) && stderr > 0 && text.is_none(),
+            "{more:?}"
+        );
+    }
+    fs::write(good.0.join("out"), "mine").unwrap();
+    let (status, _, text) = ask(&good, &["p.atto"]);
+    assert_eq!((status, text.as_deref()), (Some(2), Some("mine")));
 }

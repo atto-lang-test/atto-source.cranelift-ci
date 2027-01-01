@@ -35,6 +35,57 @@ fn guard_key(function: &str, number: Option<usize>) -> String {
 }
 
 pub(crate) fn emit(source: &str, unit: &str) -> Result<String, String> {
+    emit_by(source, unit, None)
+}
+
+/// What `--check SOURCE --index FILE` writes: the facts, or for a source that
+/// has none the unit as rejected, and why. Only a wrong `unit` is an error.
+pub(crate) fn check(
+    source: &str,
+    unit: &str,
+    revision: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    if !logical_unit(unit) {
+        return Err("invalid logical unit identity".into());
+    }
+    let why = match emit_by(source, unit, revision) {
+        Ok(facts) => return Ok((facts, None)),
+        Err(why) => why,
+    };
+    // `E_NOMINAL_SOURCE: E_STATE: text` is E_STATE.
+    let (mut code, mut message) = ("E_INDEX_SOURCE", why.as_str());
+    while let Some((first, rest)) = message.split_once(": ") {
+        if !first.starts_with("E_") || first.contains(' ') {
+            break;
+        }
+        (code, message) = (first, rest);
+    }
+    let diagnostic = format!(
+        r#"{{"code":{},"message":{}}}"#,
+        quoted(code),
+        quoted(message)
+    );
+    let facts = unit_record(source, unit, revision, "rejected", &diagnostic);
+    Ok((facts + "\n", Some(why)))
+}
+
+fn unit_record(
+    source: &str,
+    unit: &str,
+    revision: Option<&str>,
+    outcome: &str,
+    diagnostic: &str,
+) -> String {
+    format!(
+        r#"{{"kind":"unit","schema":"atto-index-facts-v1","unit":{},"source_sha256":"{}","compiler":"atto-source.cranelift","compiler_version":"cranelift-nominal-sites-v1","compiler_git_sha":{},"outcome":"{outcome}","diagnostic":{diagnostic},"precision":"start-pos","lines":{}}}"#,
+        quoted(unit),
+        hex_digest(source.as_bytes()),
+        revision.map_or_else(|| "null".into(), quoted),
+        source.lines().count(),
+    )
+}
+
+fn emit_by(source: &str, unit: &str, revision: Option<&str>) -> Result<String, String> {
     if !logical_unit(unit) || source.starts_with('\u{feff}') || source.contains('\0') {
         return Err("invalid source or logical unit identity".into());
     }
@@ -43,14 +94,15 @@ pub(crate) fn emit(source: &str, unit: &str) -> Result<String, String> {
     let (program, inventory) = nominal::parse_covered(source)
         .map_err(|e| e.replace("E_COVERAGE_UNSUPPORTED", "E_INDEX_UNSUPPORTED"))?;
     let calls = nominal::resolved_calls(&program, &inventory);
-    facts(source, unit, &inventory, &calls)
+    facts(source, unit, revision, &inventory, &calls)
 }
 
 fn facts(
     source: &str,
     unit: &str,
+    revision: Option<&str>,
     inventory: &nominal::Inventory,
-    reached: &[Option<Vec<String>>],
+    reached: &[Option<nominal::CallTarget>],
 ) -> Result<String, String> {
     let mut sites: BTreeMap<&str, Vec<&nominal::CoverSite>> = BTreeMap::new();
     for site in &inventory.sites {
@@ -75,10 +127,8 @@ fn facts(
         }};
     }
     record!(
-        r#"{{"kind":"unit","schema":"atto-index-facts-v1","unit":{},"source_sha256":"{}","compiler":"atto-source.cranelift","compiler_version":"cranelift-nominal-sites-v1","compiler_git_sha":null,"outcome":"accepted","diagnostic":null,"precision":"start-pos","lines":{}}}"#,
-        quoted(unit),
-        hex_digest(source.as_bytes()),
-        source.lines().count(),
+        "{}",
+        unit_record(source, unit, revision, "accepted", "null")
     );
     let mut known = BTreeSet::new();
     for signature in &inventory.signatures {
@@ -117,18 +167,26 @@ fn facts(
             quoted(id),
             quoted(id.rsplit_once('/').map_or(id, |(name, _)| name)),
             signature.params.len(),
-            signature
-                .class
-                .as_ref()
-                .map_or_else(|| quoted("top"), |class| quoted(&format!("class:{class}"))),
+            signature.owner.as_ref().map_or_else(
+                || quoted("top"),
+                |(kind, name)| quoted(&format!("{kind}:{name}"))
+            ),
             quoted(&signature.result),
             statements.last().map_or(line, |site| site.line),
             list(gaps.into_iter().map(String::from)),
         );
-        let receiver = signature.receiver.as_ref().zip(signature.class.as_ref());
-        let receiver = receiver.map(|(name, class)| (name, class, "self", "null".to_owned()));
+        let receiver = signature.receiver.as_ref().zip(signature.owner.as_ref());
+        let receiver =
+            receiver.map(|(name, (_, ty))| (name, ty.as_str(), "self", "null".to_owned()));
         let params = signature.params.iter().enumerate();
-        let params = params.map(|(i, (name, ty))| (name, ty, "param", i.to_string()));
+        // The mail of an actor's `receive` is reported as its payload.
+        let params = params.map(|(i, (name, ty))| {
+            let payload = ty.strip_prefix("ActorMail<");
+            match payload.and_then(|ty| ty.strip_suffix('>')) {
+                Some(payload) if signature.receives() => (name, payload, "mail", i.to_string()),
+                _ => (name, ty.as_str(), "param", i.to_string()),
+            }
+        });
         // `mutable` is about assigning the name again, which no formal allows.
         for (name, ty, role, index) in receiver.into_iter().chain(params) {
             record!(
@@ -154,14 +212,26 @@ fn facts(
             );
         }
         for (call, targets) in calls {
-            let targets = targets.as_deref().unwrap_or(&[]);
+            let Some(targets) = targets else {
+                continue;
+            };
             let args = vec![r#"{"reads":[],"direct":false}"#; call.arity].join(",");
-            for target in targets {
+            for target in &targets.reached {
+                let actor = if targets.kind == "spawn" {
+                    "actor:"
+                } else {
+                    ""
+                };
                 record!(
-                    r#"{{"kind":"call","fn":{},"callee":{},"call_kind":"call","certainty":"{}","line":{},"col":{},"guard":{},"args":[{args}]}}"#,
+                    r#"{{"kind":"call","fn":{},"callee":{},"call_kind":"{}","certainty":"{}","line":{},"col":{},"guard":{},"args":[{args}]}}"#,
                     quoted(id),
-                    quoted(target),
-                    if targets.len() == 1 { "EXACT" } else { "MAY" },
+                    quoted(&format!("{actor}{target}")),
+                    targets.kind,
+                    if targets.reached.len() == 1 {
+                        "EXACT"
+                    } else {
+                        "MAY"
+                    },
                     call.line,
                     call.column,
                     guard_key(id, call.guard),

@@ -119,6 +119,22 @@ dynamic indexing checks the actual index against product extent before
 publishing the copied element. The deliberate hot-deploy broken fixture
 therefore emits a native object and fails on its real guest bounds operation.
 
+`(a, b)` makes such a tuple, like `tuple(a, b)`, and `val (a, b) = value;`
+binds its elements to names. All elements have one type: `int`, `bool` or
+`String`.
+
+A parameter is written `int a` or `a: int`, in any callable and in any mix. Both
+declare the same parameter and compile to the same object, so two declarations
+that differ only in this order are duplicates. `mut` and `rebind` stay in front:
+`rebind a: int`.
+
+Any callable may call a `routine`. A routine cannot recurse, suspend or be used
+as a value.
+
+`type Name = T;` and `define type Name as T;` give a type a second name. The
+two names mean the same type. An alias has no type parameters and can be used
+only in the file that declares it.
+
 The standalone hosted HTTP actor verifier also admits canonical sealed
 scalar state with declared state.write and a synchronous scoped
 critical-write block, alongside its retained historical fixture profile.
@@ -140,3 +156,27 @@ adapter compiles every supplied source path with the pinned compiler, resolves
 whether the native object exports the standalone nominal entry or hosted
 source supervisor, links the corresponding verified runtime source, and writes
 source, compiler, object, runtime, and binary hash receipts to its cache.
+
+## Function values
+
+A lambda or the name of a function can be a local, a parameter or a result, and
+can be called. Every spelling of a function type in the spec is accepted:
+`fnc(A) => R`, `(A) => R`, `(A) -> R`, `(A). => R`, `|A|. => R` and `Fnc<R, (A)>`.
+
+A function value is one immutable record. Its schema names the compiled body, and
+its fields are the captured values. A call selects the body by schema, as an
+interface call does, so there are no function pointers and no run-time code. A
+function value never changes, so a function may return one that it only borrows,
+and `val b = a;` gives a function a second name.
+
+These limits are checked and give `E_CAPTURE` or `E_FUNCTION_TYPE`:
+
+- A lambda can capture `int` and `bool` bindings that never change. It copies them
+  when it is made. For a `let` binding, copy it to a `val` first.
+- A function value cannot be a field, an element or the payload of an `Option`,
+  `Result`, `Future` or channel.
+- The function cannot suspend.
+- A parameter of a class type inside a function type is a read loan.
+
+Coverage and index facts refuse a program with a lambda. Passing a named function
+is fine.

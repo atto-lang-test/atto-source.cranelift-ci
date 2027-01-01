@@ -54,6 +54,15 @@ fn an_interface_is_lent_as_the_interface_it_extends() {
 }
 
 #[test]
+fn a_mut_interface_parameter_that_keeps_the_object_accepts_take() {
+    let source = with(
+        "fnc hold(mut Source s): Source { return s; }
+         pub fnc main(): int { val up = new Up(); val Source s = hold(take! up); val int got = s.next(); return got * 10 + s.left(); }",
+    );
+    assert_eq!(run(&source), Some(18));
+}
+
+#[test]
 fn an_owned_object_still_converts() {
     let source = main_of(
         "val Source s = new Up(); s.next(); val Both b = new Down(); val int got = pull(borrow! s); return got * 10 + peek(b) + b.id();",
@@ -142,12 +151,22 @@ fn loans_as_interfaces_keep_the_rules_of_loans() {
             "val up = new Up(); return mixed(borrow! up, up);",
             "exclusive object loan",
         ),
-        ("val up = new Up(); return keep(up);", "E_"),
+        // The bodies of `keep` and `hold` keep their parameter, so only `take!`
+        // reaches it.
+        (
+            "val up = new Up(); val Source s = keep(up); return s.left();",
+            "E_OWNERSHIP: the body keeps parameter s",
+        ),
+        (
+            "val up = new Up(); val Source s = hold(borrow! up); return s.left();",
+            "E_OWNERSHIP: the body keeps parameter s",
+        ),
     ] {
         let source = with(&format!(
             "fnc two(mut Source a, mut Source b): int {{ return a.next() + b.next(); }}
              fnc mixed(mut Source a, Source b): int {{ return a.next() + b.left(); }}
-             fnc keep(take! Source s): int {{ return s.left(); }}
+             fnc keep(rebind Source s): Source {{ return take! s; }}
+             fnc hold(mut Source s): Source {{ return s; }}
              pub fnc main(): int {{ {body} }}"
         ));
         let found = compile(&source).expect_err(body);
@@ -162,7 +181,6 @@ fn loans_as_interfaces_keep_the_rules_of_loans() {
             "fnc bad(mut Source s): int { return pull_both(borrow! s); } fnc pull_both(mut Both b): int { return b.next(); }",
             "does not implement",
         ),
-        ("fnc bad(mut Source s): Source { return s; }", "E_"),
         (
             "define interface A extends B as end define interface B extends A as end",
             "cannot extend itself",

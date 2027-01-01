@@ -24,6 +24,13 @@ static Record *find(int64_t handle, int64_t schema) {
 }
 int64_t ores_record_region_begin(void) { return 0; }
 int64_t ores_record_region_end(void) { return 0; }
+/* Handles are never used again, so a released one stays refused. */
+int64_t ores_record_region_mark(void) { return count; }
+int32_t ores_record_region_release(int64_t mark) {
+    if (mark < 0 || mark > count) abort();
+    for (int64_t i = mark; i < count; ++i) records[i].schema = INT64_MIN;
+    return 1;
+}
 int64_t ores_record_new_mutable(int64_t schema, int64_t fields, const int64_t *values, uint64_t writable) {
     if (count == 4096 || fields < 0 || fields > 32) abort();
     Record *record = &records[count++];
@@ -58,10 +65,24 @@ int64_t ores_string_region_begin(int64_t console) { (void)console; return 0; }
 int64_t ores_string_region_end(void) { return 0; }
 int32_t ores_string_region_is_healthy(void) { return 1; }
 static struct { const char *data; int64_t size; } texts[256];
+static int64_t texts_used;
 int64_t ores_string_literal(const char *data, int64_t size) {
-    static int64_t used;
-    if (used == 256) abort();
-    texts[used].data = data; texts[used].size = size; return ++used;
+    if (texts_used == 256) abort();
+    texts[texts_used].data = data; texts[texts_used].size = size; return ++texts_used;
+}
+int64_t ores_string_region_mark(void) { return texts_used; }
+/* Kept text gets a new handle. Reading a released one stops the program. */
+int32_t ores_string_region_release(int64_t mark, int64_t *kept, int64_t kept_count) {
+    int64_t end = texts_used;
+    if (mark < 0 || mark > end) abort();
+    for (int64_t i = 0; i < kept_count; ++i) {
+        int64_t old = kept[i];
+        if (old <= mark || old > end) continue;
+        int64_t moved = ores_string_literal(texts[old - 1].data, texts[old - 1].size);
+        for (int64_t j = i; j < kept_count; ++j) if (kept[j] == old) kept[j] = moved;
+    }
+    for (int64_t i = mark; i < end; ++i) { texts[i].data = NULL; texts[i].size = INT32_MAX; }
+    return 1;
 }
 /* ASCII only, so bytes and scalars agree. */
 int64_t ores_string_scalar_length(int64_t text) { return texts[text - 1].size; }
@@ -77,14 +98,17 @@ int32_t ores_string_region_view(int64_t text, const char **data, int64_t *size) 
 int64_t ores_string_contains_literal(int64_t text, int64_t part) { return find_text(text, part, 0) >= 0; }
 int64_t ores_string_from_i64(void) { abort(); }
 int64_t ores_string_from_bool(void) { abort(); }
+int64_t atto_string_from_double(void) { abort(); }
 int64_t ores_string_concat(void) { abort(); }
 int64_t ores_string_equal(int64_t left, int64_t right) {
     return texts[left - 1].size == texts[right - 1].size && find_text(left, right, 0) == 0;
 }
 int64_t ores_string_starts_with(void) { abort(); }
 int64_t ores_string_replace_literal(void) { abort(); }
-/* A handle is never used again, so one that was dropped stays refused. */
-static int64_t *arrays[16384], sizes[16384], dropped[16384], arrays_used, arrays_live;
+/* Starts with what compiled code reads: the elements, the capacity, the length.
+ * A handle is never used again, so one that was dropped stays refused. */
+static struct { int64_t *values; uint64_t capacity; int64_t length; } arrays[16384];
+static int64_t dropped[16384], arrays_used, arrays_live;
 static int64_t array(int64_t handle) {
     if (handle < 1 || handle > arrays_used || dropped[handle - 1]) abort();
     return handle - 1;
@@ -94,37 +118,44 @@ void oreslang_int_array_region_close(void *region) { (void)region; }
 int32_t oreslang_int_array_try_new(void *region, int64_t *out) {
     (void)region;
     if (arrays_live == 64 || arrays_used == 16384) abort();
-    if (!(arrays[arrays_used] = malloc(64 * sizeof(int64_t)))) abort();
+    if (!(arrays[arrays_used].values = malloc(64 * sizeof(int64_t)))) abort();
     arrays_live++; *out = ++arrays_used; return 0;
 }
 int32_t oreslang_int_array_try_add(void *region, int64_t handle, int64_t value) {
     int64_t at = array(handle); (void)region;
-    if (sizes[at] == 64) abort();
-    arrays[at][sizes[at]++] = value; return 0;
+    if (arrays[at].length == 64) abort();
+    /* Every push moves the elements, so an address kept across one is wrong. */
+    int64_t *old = arrays[at].values, *moved = malloc(64 * sizeof(int64_t));
+    if (!moved) abort();
+    for (int64_t i = 0; i < arrays[at].length; i++) { moved[i] = old[i]; old[i] = -7777; }
+    free(old); arrays[at].values = moved;
+    moved[arrays[at].length++] = value; return 0;
 }
-int64_t oreslang_int_array_length(void *region, int64_t handle) { (void)region; return sizes[array(handle)]; }
+int64_t oreslang_int_array_length(void *region, int64_t handle) { (void)region; return arrays[array(handle)].length; }
+const void *atto_int_array_view(void *region, int64_t handle) { (void)region; return &arrays[array(handle)]; }
 int32_t oreslang_int_array_try_get_copy(void *region, int64_t handle, int64_t index, int64_t *out) {
     int64_t at = array(handle); (void)region;
-    if (index < 0 || index >= sizes[at]) return 0;
-    *out = arrays[at][index]; return 1;
+    if (index < 0 || index >= arrays[at].length) return 0;
+    *out = arrays[at].values[index]; return 1;
 }
 void oreslang_int_array_set(void *region, int64_t handle, int64_t index, int64_t value) {
     int64_t at = array(handle); (void)region;
-    if (index < 0 || index >= sizes[at]) abort();
-    arrays[at][index] = value;
+    if (index < 0 || index >= arrays[at].length) abort();
+    arrays[at].values[index] = value;
 }
 int32_t oreslang_int_array_try_pop_owned(void *region, int64_t handle, int64_t owned, int64_t *out, int64_t size) {
     int64_t at = array(handle); (void)region; (void)owned; (void)size;
-    if (sizes[at] == 0) return 0;
-    *out = arrays[at][--sizes[at]]; return 1;
+    if (arrays[at].length == 0) return 0;
+    *out = arrays[at].values[--arrays[at].length]; return 1;
 }
 void oreslang_int_array_drop(void *region, int64_t handle) {
     int64_t at = array(handle); (void)region;
-    dropped[at] = 1; arrays_live--; free(arrays[at]);
+    dropped[at] = 1; arrays_live--; free(arrays[at].values);
+    arrays[at].values = NULL; arrays[at].length = 0;
 }
 int32_t ores_string_split_literal(void *region, int64_t handle, int64_t text, int64_t separator) {
     int64_t from = 0, at, size = texts[separator - 1].size;
-    if (size == 0 || sizes[array(handle)] != 0) abort();
+    if (size == 0 || arrays[array(handle)].length != 0) abort();
     while ((at = find_text(text, separator, from)) >= 0) {
         oreslang_int_array_try_add(region, handle, ores_string_literal(texts[text - 1].data + from, at - from));
         from = at + size;

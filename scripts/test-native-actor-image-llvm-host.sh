@@ -52,6 +52,12 @@ build() { # name
   "$cranelift" emit-native-actor-image-v1 "$work/src/$1.atto" \
     "$work/cranelift/$1.o" "$work/cranelift/$1.manifest"
   cmp "$work/llvm/$1.manifest" "$work/cranelift/$1.manifest"
+  "$llvmc" --target=host "--actor-abi=$work/llvm/$1.attoabi" "--actor-interface=$work/llvm/$1.attoi" \
+    "$work/src/$1.atto" >/dev/null
+  "$cranelift" emit-native-actor-interface-v1 "$work/src/$1.atto" \
+    "$work/cranelift/$1.attoabi" "$work/cranelift/$1.attoi"
+  cmp "$work/llvm/$1.attoabi" "$work/cranelift/$1.attoabi"
+  cmp "$work/llvm/$1.attoi" "$work/cranelift/$1.attoi"
   local compiler
   for compiler in llvm cranelift; do
     "$cc" "${so_flags[@]}" "$work/$compiler/$1.o" -o "$work/$compiler/$1.module"
@@ -121,14 +127,18 @@ grep -q E_UPGRADE_MIGRATE_MISSING "$work/err" || fail "wrong diagnostic for a re
 
 export ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1
 modules() { local dir="$1" v; shift; for v in "$@"; do printf '%s\n' "$dir/$v.module"; done; }
+# Since rollouts by customer, LLVM's host also reads the key vectors.
+vectors=("$llvm/tests/fixtures/atto-hot-deploy/bucket-vectors-v1.txt")
+keys="$llvm/tests/fixtures/atto-hot-deploy/key-vectors-v1.txt"
+if [ -f "$keys" ]; then vectors+=("$keys"); fi
 # Link one host with its running image, then try both compilers' upgrades.
 pair() { # running upgrade
   local at="$work/$1-$2" marker images=()
   while read -r m; do images+=("$m"); done < <(modules "$work/$2" "${deploy[@]:1}")
   "$cc" "${san[@]}" -pthread "$work/$1/counter-v1.o" "$work/deploy-host.o" "$work"/rt/*.o \
     ${host_flags[@]+"${host_flags[@]}"} -o "$at.deploy"
-  "$at.deploy" "${images[@]}" "$work/v7.module" \
-    "$llvm/tests/fixtures/atto-hot-deploy/bucket-vectors-v1.txt" >"$at.out" 2>&1 \
+  "$at.deploy" "${images[@]}" "$work/v7.module" "${vectors[@]}" \
+    >"$at.out" 2>&1 \
     || { tail -40 "$at.out" >&2; fail "deploy running=$1 upgrade=$2"; }
   for marker in SCHEMA_GATE CANARY CANARY_PANIC PROMOTE SUPERVISOR_RESTART ROLLBACK \
                 SCHEMA_MIGRATION MIGRATION_FAILURE MIGRATION_BUDGET; do

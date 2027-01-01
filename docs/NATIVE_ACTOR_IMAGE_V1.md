@@ -34,6 +34,25 @@ incompatibility. They do not authenticate an image.
 The object imports the runtime's field, frame and panic calls, so it only loads
 into a host that defines them. The host owns the actor's state.
 
+## Interface files
+
+```sh
+orescranelift emit-native-actor-interface-v1 counter.atto counter.attoabi counter.attoi
+```
+
+`.attoabi` (profile `atto-actor-image-int-v1`) describes the compiled image for
+a host: symbols, compatibility IDs, state slots in heap order and migration
+headers. `.attoi` (format `atto-actor-interface-int-v1`) describes the actor
+for a sender or an upgrade: what it receives and replies, its state, and the
+versions it upgrades from and downgrades to. An actor has these files exactly
+when it has an image. LLVM's `--actor-abi` and `--actor-interface` write the
+same bytes;
+[its document](https://github.com/atto-lang/atto-source.llvm/blob/main/docs/ATTO_ACTOR_HOT_DEPLOY_V1.md)
+explains each value.
+
+The files under `tests/fixtures/native-actor-interface` are the same in both
+repositories. Change them together.
+
 ## Rules
 
 - A turn computes every value before it writes any. If its arithmetic

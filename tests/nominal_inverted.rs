@@ -71,7 +71,7 @@ fn rows_pass_to_functions_like_objects() {
             "{PARTICLE}
              fnc speed(Particle p): int {{ return p.v; }}
              fnc gap(Particle a, int scale, Particle b): int {{ return (b.x - a.x) * scale; }}
-             fnc push(borrow! mut Particle p, int by): void {{ p.x = p.x + by; p.step(1); return; }}
+             fnc push(mut Particle p, int by): void {{ p.x = p.x + by; p.step(1); return; }}
              pub fnc main(): int {{
                const mut ps = new InvertedArray<Particle>();
                ps.push(new Particle(1, 2, 7)); ps.push(new Particle(10, 3, 8));
@@ -172,6 +172,60 @@ fn erase_swap_moves_the_last_row() {
 }
 
 #[test]
+fn columns_that_grow_are_read_where_they_are_now() {
+    check(
+        &format!(
+            "{PARTICLE}
+             fnc grow(mut InvertedArray<Particle> ps, int by): int {{
+               let int before = ps[0].x;
+               ps[0].x = before + 1;
+               for (let int i = 0; i < by; i++) {{
+                 val x = ps[0].x; val last = ps.size;
+                 ps.push(new Particle(x, 1, last));
+                 ps[last].step(x);
+                 ps[0].x = ps[0].x + 1;
+               }}
+               return before * 10000 + ps[0].x * 100 + ps.size;
+             }}
+             pub fnc main(): int {{
+               const mut ps = new InvertedArray<Particle>();
+               ps.push(new Particle(3, 2, 0));
+               ps[0].step(1);
+               val int seen = grow(borrow! mut ps, 9);
+               let int sum = 0;
+               for (const p of ps) {{ sum = sum + p.x; }}
+               return seen * 1000 + sum + ps[9].id;
+             }}"
+        ),
+        // x: 5, then 6 to 15 in row 0; the rows added are 2 * (6 + .. + 14).
+        (5 * 10_000 + 15 * 100 + 10) * 1000 + 15 + 180 + 9,
+    );
+}
+
+#[test]
+fn function_values_and_columns_go_together() {
+    // What a lambda captures is read like a field, but of no declared class.
+    check(
+        &format!(
+            "{PARTICLE}
+             fnc total(InvertedArray<Particle> ps, (fnc(int) => int) f): int {{
+               let int sum = 0;
+               for (let int i = 0; i < ps.size; i++) {{ sum = sum + f(ps[i].x); }}
+               return sum;
+             }}
+             pub fnc main(): int {{
+               const mut ps = new InvertedArray<Particle>();
+               for (let int i = 0; i < 4; i++) {{ ps.push(new Particle(i, 1, i)); }}
+               val int by = ps[3].x; val bool up = true;
+               return total(borrow! ps, |int n| -> up ? n * by : n) * 100
+                 + total(borrow! ps, |n| -> n + 1);
+             }}"
+        ),
+        18 * 100 + 10,
+    );
+}
+
+#[test]
 fn a_method_body_decides_whether_a_row_is_written() {
     let source = |main: &str| {
         format!(
@@ -224,7 +278,7 @@ fn generic_classes_and_structs() {
            pub let T first;
            pub let U second;
            pub constructor(T first, U second) { self.first = first; self.second = second; }
-           pub replace(mut self)(T first): void { self.first = first; return; }
+           pub replace(mut self)(rebind T first): void { self.first = take! first; return; }
            pub unused(T a, T b): T { return a + b; }
          end
          impl Pair<T, U> as pub mtd get(): T { return self.first; } end
@@ -333,7 +387,7 @@ fn stores_live_in_fields_and_parameters() {
              fnc total(InvertedArray<Particle> ps): int {{
                let int sum = 0; for (const p of ps) {{ sum = sum + p.x; }} return sum;
              }}
-             fnc fill(borrow! mut InvertedArray<Particle> ps): void {{ ps.push(new Particle(4, 0, 0)); return; }}
+             fnc fill(mut InvertedArray<Particle> ps): void {{ ps.push(new Particle(4, 0, 0)); return; }}
              pub fnc main(): int {{
                const mut world = new World(); world.add(1, 2); world.add(3, 4); world.tick(10);
                const mut own = new InvertedArray<Particle>(); fill(borrow! own); fill(borrow! own);
@@ -403,15 +457,15 @@ fn a_row_never_leaves_its_store() {
             "val q = keep(ps[0]); return q.x;",
         ),
         (
-            "fnc eat(take! Point p): int { return p.x; }",
+            "fnc eat(rebind Point p): int { return p.x; }",
             "return eat(ps[0]);",
         ),
         (
-            "fnc eat(take! Point p): int { return p.x; }",
+            "fnc eat(rebind Point p): int { return p.x; }",
             "return eat(take! ps[0]);",
         ),
         (
-            "fnc two(borrow! mut Point a, borrow! mut Point b): void { return; }",
+            "fnc two(mut Point a, mut Point b): void { return; }",
             "two(borrow! ps[0], borrow! ps[1]); return 0;",
         ),
         (

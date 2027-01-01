@@ -1,5 +1,6 @@
-//! int / int gives a double (atto-spec decisions/2026-12-31-int-division.md). This
-//! compiler has no double, so it must refuse the operator and never truncate.
+//! int / int gives a double (atto-spec decisions/2026-12-31-int-division.md). Only
+//! the nominal front end has a double. The others must refuse the operator and
+//! never truncate.
 #[path = "support/nominal_guest.rs"]
 mod nominal_guest;
 use std::{fs, path::PathBuf, process::Command};
@@ -49,6 +50,9 @@ fn every_front_end_refuses_int_by_int() {
         "pub fnc main(int n) -> int { val Option<int> x = n eq 0 ? None : Some(42 / n); return trap! x.unwrap() |> match<int> over on Ok(v): int -> v, on Err(): int -> 7, end; }",
         // units are declared, but these two values have none
         "define dimension Length; define unit Meter: Length; fnc main():int{return 7 / 2;}",
+        // sized integers follow the same rule
+        "type Narrow = i32 where self > 0; pub fnc main() -> int { val Narrow a = 42; val Narrow b = 2; return a / b; }",
+        "type Narrow = i32 where self > 0; pub fnc main() -> int { val Narrow a = 42; return a / 2; }",
     ] {
         for verb in ["run", "ir", "check"] {
             let (ok, stdout, stderr) = space.command(verb, source);
@@ -65,6 +69,58 @@ fn every_front_end_refuses_int_by_int() {
     }
 }
 
+/// `Integer.div_trunc` takes two values of one integer type and gives that type
+/// (atto-spec language/integer-operations.md, #1289).
+#[test]
+fn div_trunc_takes_one_integer_type() {
+    let space = Workspace::new("div-trunc-width");
+    let narrow = "type Narrow = i32 where self > 0; type Small = i32 where self < 0;";
+    let run = |body: &str| {
+        let (ok, stdout, stderr) = space.command(
+            "run",
+            &format!("{narrow} pub fnc main() -> int {{ {body} }}"),
+        );
+        if ok { Ok(stdout) } else { Err(stderr) }
+    };
+    for (body, want) in [
+        (
+            "val Narrow a = 85; val Narrow b = 2; return Integer.div_trunc(a, b);",
+            "42",
+        ),
+        ("val Narrow a = 85; return Integer.div_trunc(a, 2);", "42"),
+        ("val Small a = -85; return Integer.div_trunc(a, 2);", "-42"),
+        ("val Small a = -2; return Integer.div_trunc(85, a);", "-42"),
+        (
+            "val int a = 85; val int b = 2; return Integer.div_trunc(a, b);",
+            "42",
+        ),
+    ] {
+        assert_eq!(run(body).as_deref(), Ok(want), "{body}");
+    }
+    for (body, why) in [
+        (
+            "val Narrow a = 85; val int b = 2; return Integer.div_trunc(a, b);",
+            "one integer type",
+        ),
+        (
+            "val int a = 85; val Narrow b = 2; return Integer.div_trunc(a, b);",
+            "one integer type",
+        ),
+        (
+            "val Narrow a = 85; return Integer.div_trunc(a, 4294967296);",
+            "E_I32_RANGE",
+        ),
+        // i32 min / -1 does not fit i32, so it must not become an int
+        (
+            "val Small a = -2147483648; val Small b = -1; return Integer.div_trunc(a, b);",
+            "",
+        ),
+    ] {
+        let error = run(body).expect_err(body);
+        assert!(error.contains(why), "{body}: {error}");
+    }
+}
+
 #[test]
 fn quantities_keep_their_own_division() {
     let space = Workspace::new("quantity-division");
@@ -76,12 +132,16 @@ fn quantities_keep_their_own_division() {
 }
 
 #[test]
-fn the_nominal_front_end_refuses_it_too() {
+fn the_nominal_front_end_never_truncates() {
     let source = |value: &str| format!("pub fnc main(): int {{ let int n = 84; return {value}; }}");
     assert_eq!(
         nominal_guest::run(&source("Integer.div_trunc(n, 2)")),
         Some(42)
     );
+    assert_eq!(
+        nominal_guest::run(&source("n / 8 == 10.5 ? 1 : 2")),
+        Some(1)
+    );
     let error = nominal_guest::compile(&source("n / 2")).unwrap_err();
-    assert!(error.contains("E_INT_DIVISION"), "{error}");
+    assert!(error.contains("Integer.div_trunc"), "{error}");
 }

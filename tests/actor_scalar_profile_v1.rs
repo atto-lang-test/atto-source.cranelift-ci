@@ -701,7 +701,7 @@ fn migration_blocks_are_refused_with_the_shared_diagnostics(build: Build) {
         assert!(why.contains(expected), "{name}: {why}");
         files += 1;
     }
-    assert_eq!(files, 18);
+    assert_eq!(files, 19);
 }
 
 #[test]

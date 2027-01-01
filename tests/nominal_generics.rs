@@ -10,7 +10,7 @@ define pub class Holder<T> as
   pub let int swaps = 0;
 end
 pub mtd (Holder<T> self) is_full(): bool { return self.slot.is_some(); }
-pub mtd (mut self: Holder<T>) replace(take! T next): Option<T> {
+pub mtd (mut self: Holder<T>) replace(rebind T next): Option<T> {
   self.swaps = self.swaps + 1;
   let Option<T> old = take! self.slot;
   self.slot = Some(take! next);
@@ -26,7 +26,7 @@ pub mtd (mut self: Holder<T>) empty(): Option<T> {
   self.slot = None;
   return take! old;
 }
-pub fnc holding<T>(take! T value): Holder<T> {
+pub fnc holding<T>(rebind T value): Holder<T> {
   let mut Holder<T> result = new Holder<T>();
   result.replace(take! value);
   return take! result;
@@ -80,7 +80,7 @@ fn a_method_is_checked_for_the_types_it_is_called_with() {
 fn an_array_moves_out_of_a_field_and_stays_alive() {
     let source = "
         define class Bag<T> as let mut Array<T> items = new Array<T>(); end
-        pub mtd (mut self: Bag<T>) add(take! T item): void { self.items.add(take! item); return; }
+        pub mtd (mut self: Bag<T>) add(rebind T item): void { self.items.add(take! item); return; }
         pub mtd (mut self: Bag<T>) drain(): Array<T> {
           let Array<T> all = take! self.items;
           self.items = new Array<T>();
@@ -165,18 +165,19 @@ fn comparisons_are_still_comparisons() {
 
 #[test]
 fn a_type_argument_means_the_same_in_every_file() {
-    // Both files declare a Point. Each copy must use the one named by its caller.
+    // Files of two folders declare a Point. Each copy must use the one named by
+    // its caller.
     let holder = format!(
         "define pub module holder as {} end",
         HOLDER.replace("pub mtd", "mtd").replace("mtd", "pub mtd")
     );
     let shapes = "
-        import module holder from \"./holder.atto\";
+        import module holder from \"../holder.atto\";
         define pub class Point as pub val int x; end
         pub fnc held(): holder.Holder<Point> { return holder.holding<Point>(new Point(7)); }";
     let source = "
         import module holder from \"./holder.atto\";
-        import namespace shapes from \"./shapes.atto\";
+        import namespace shapes from \"./shapes/shapes.atto\";
         define class Point as pub val int y; end
         fnc theirs(Option<shapes.Point> value): int {
           if value.is_none() do return 0; fi return value.unwrap().x;
@@ -189,7 +190,10 @@ fn a_type_argument_means_the_same_in_every_file() {
           let mut holder.Holder<Point> b = holder.holding<Point>(new Point(5));
           return theirs(a.empty()) * 10 + ours(b.empty());
         }";
-    let files = [("holder.atto", holder.as_str()), ("shapes.atto", shapes)];
+    let files = [
+        ("holder.atto", holder.as_str()),
+        ("shapes/shapes.atto", shapes),
+    ];
     assert_eq!(run_package(source, &files), Some(75));
 
     let mixed = source.replace("shapes.held()", "holder.holding<Point>(new Point(5))");
@@ -210,7 +214,6 @@ fn what_is_not_supported_is_rejected() {
         )
     };
     for (source, message) in [
-        (call("return id(1);"), "write the type arguments of id"),
         (call("return id<int, int>(1);"), "id takes 1 type arguments, found 2"),
         (call("return id<Nothing>(1);"), "unknown type Nothing"),
         (call("return main<int>();"), "no generic function main"),
@@ -224,14 +227,14 @@ fn what_is_not_supported_is_rejected() {
             "int is already a type",
         ),
         (class("fnc id<T, T>(T v): T { return v; }"), "duplicate type parameter T"),
-        (class("fnc id<T: Any>(T v): T { return v; }"), "bounds and defaults"),
+        (class("fnc id<T: Any>(T v): T { return v; }"), "Eq is the only limit"),
         (
             class("define class T as pub val int x; end fnc id<T>(T v): T { return v; }"),
             "type parameter T is also a declared type",
         ),
         (
-            class("define class C as pub val int x; pick<T>(T v): T { return v; } end"),
-            "generic methods are not supported",
+            class("define interface C as pick<T>(T v): T; end"),
+            "E_GENERIC_DISPATCH_OPEN",
         ),
         (
             class("define class B<T> as pub val T x; end define class B as pub val int x; end"),
@@ -243,7 +246,7 @@ fn what_is_not_supported_is_rejected() {
         ),
         (
             "define class B<T> as pub val T x; end pub fnc main(): int { val B b = new B<int>(1); return 0; }".into(),
-            "B takes 1 type arguments, found 0",
+            "B needs a type argument for T",
         ),
         // Each copy asks for a larger one.
         (
@@ -262,7 +265,7 @@ fn what_is_not_supported_is_rejected() {
         ),
         // A copy still ends the use of what it takes, also for scalars.
         (
-            "fnc twice<T>(take! T v): T { val T a = take! v; return take! v; }
+            "fnc twice<T>(rebind T v): T { val T a = take! v; return take! v; }
             pub fnc main(): int { return twice<int>(1); }"
                 .into(),
             "use after move",

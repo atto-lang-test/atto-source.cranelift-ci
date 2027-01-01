@@ -5,7 +5,8 @@
 #![cfg(unix)]
 
 use orescranelift::actor_scalar_profile_v1::{
-    IMAGE_MAGIC, IMAGE_VERSION, emit_native_image, fnv1a64, native_image_manifest,
+    IMAGE_MAGIC, IMAGE_VERSION, emit_native_image, fnv1a64, native_actor_interface,
+    native_image_manifest,
 };
 use std::{
     ffi::{CString, c_void},
@@ -62,8 +63,7 @@ impl Image {
     fn load(source: &str, actor: &'static str) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("atto-native-image-{}-{id}", std::process::id()));
+        let dir = temp_dir().join(format!("atto-native-image-{}-{id}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let (object, module) = (dir.join("actor.o"), dir.join("actor.module"));
         std::fs::write(&object, emit_native_image(source).unwrap()).unwrap();
@@ -389,6 +389,12 @@ end
     );
 }
 
+/// The compiler refuses a source path that runs through a symlink, and macOS's
+/// default temporary folder does.
+fn temp_dir() -> std::path::PathBuf {
+    std::env::temp_dir().canonicalize().unwrap()
+}
+
 #[test]
 fn an_image_is_deterministic() {
     assert_eq!(emit_native_image(LEDGER), emit_native_image(LEDGER));
@@ -396,7 +402,7 @@ fn an_image_is_deterministic() {
 
 #[test]
 fn the_command_writes_a_new_object_or_nothing() {
-    let dir = std::env::temp_dir().join(format!("atto-native-image-cli-{}", std::process::id()));
+    let dir = temp_dir().join(format!("atto-native-image-cli-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let run = |source: &Path, output: &Path| {
         Command::new(env!("CARGO_BIN_EXE_orescranelift"))
@@ -436,5 +442,158 @@ fn the_command_writes_a_new_object_or_nothing() {
         std::fs::read_to_string(&names).unwrap(),
         native_image_manifest(COUNTER).unwrap()
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The same sources and reviewed files as atto-source.llvm.
+const REVIEWED: [(&str, &str, &str, &str); 2] = [
+    (
+        "Ledger",
+        include_str!("fixtures/native-actor-interface/ledger.atto"),
+        include_str!("fixtures/native-actor-interface/ledger.attoabi"),
+        include_str!("fixtures/native-actor-interface/ledger.attoi"),
+    ),
+    (
+        "Quiet",
+        include_str!("fixtures/native-actor-interface/quiet.atto"),
+        include_str!("fixtures/native-actor-interface/quiet.attoabi"),
+        include_str!("fixtures/native-actor-interface/quiet.attoi"),
+    ),
+];
+
+#[test]
+fn the_interface_files_are_the_reviewed_ones() {
+    for (_, source, attoabi, attoi) in REVIEWED {
+        let files = native_actor_interface(source).unwrap();
+        assert_eq!(files.attoabi, attoabi);
+        assert_eq!(files.attoi, attoi);
+    }
+}
+
+#[test]
+fn the_abi_file_holds_the_exported_words() {
+    for (actor, source, attoabi, _) in REVIEWED {
+        let image = Image::load(source, actor);
+        let word = image.words("abi", 8);
+        for (name, value) in [
+            ("state_schema_id", word[3]),
+            ("protocol_id", word[4]),
+            ("control_id", word[6]),
+        ] {
+            assert!(
+                attoabi.contains(&format!("\"{name}\":\"{value:016x}\"")),
+                "{name}"
+            );
+        }
+        let rows: Vec<&str> = attoabi
+            .lines()
+            .filter(|line| line.starts_with("{\"name\""))
+            .collect();
+        assert_eq!((rows.len() as u64, word[7]), (word[2], word[2]));
+        let table = image.words("fields", 1 + 5 * rows.len());
+        for (row, words) in rows.iter().zip(table[1..].chunks(5)) {
+            let constant = if words[3] == 1 {
+                words[4].cast_signed().to_string()
+            } else {
+                "null".into()
+            };
+            let expected = format!(
+                "\"name_id\":\"{:016x}\",\"type\":\"int64\",\"mutable\":{},\"upgrade_value\":{constant}}}",
+                words[0],
+                words[2] == 1,
+            );
+            assert!(row.trim_end_matches(',').ends_with(&expected), "{row}");
+        }
+    }
+}
+
+#[test]
+fn each_digest_covers_its_own_part() {
+    let [(_, ledger, _, attoi), _] = REVIEWED;
+    let digest = |file: &str, part: &str| {
+        let key = format!("\"{part}_sha256\"");
+        file.lines()
+            .find(|l| l.starts_with(&key))
+            .unwrap()
+            .trim_end_matches([',', '}'])
+            .to_owned()
+    };
+    // (edit, moves the message digest, moves the state digest)
+    for (from, to, messages, state) in [
+        ("mail.value * s.step", "mail.value - s.step", false, false),
+        (
+            "self.send(self.handle_state(critical-read |s| -> s.total));",
+            "",
+            true,
+            false,
+        ),
+        ("seen = -7", "seen = -8", false, true),
+        ("val int step", "let int step", false, true),
+        ("amount", "sum", false, true),
+    ] {
+        let edited = ledger.replace(from, to);
+        assert_ne!(edited, ledger);
+        let edited = native_actor_interface(&edited).unwrap().attoi;
+        assert_eq!(
+            digest(&edited, "messages") != digest(attoi, "messages"),
+            messages,
+            "{from}"
+        );
+        assert_eq!(
+            digest(&edited, "state") != digest(attoi, "state"),
+            state,
+            "{from}"
+        );
+    }
+}
+
+#[test]
+fn a_source_without_an_image_has_no_interface() {
+    let receive = "receive(ActorMail<int> mail): void { return; }";
+    for source in [
+        format!("define actor T as let int a; {receive} end"),
+        format!("define actor T as let bool a = true; {receive} end"),
+        format!("define actor T as {receive} end"),
+        format!(
+            "define actor T as let int a = 1; {receive} end define actor U as let int a = 1; {receive} end"
+        ),
+        "define actor T as let int a = 1; receive(ActorMail<String> mail): void { return; } end"
+            .into(),
+    ] {
+        assert!(native_actor_interface(&source).is_err(), "{source}");
+        assert!(emit_native_image(&source).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn the_interface_command_writes_both_files_or_neither() {
+    let dir = temp_dir().join(format!("atto-actor-interface-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let (source, abi, interface) = (
+        dir.join("a.atto"),
+        dir.join("a.attoabi"),
+        dir.join("a.attoi"),
+    );
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_orescranelift"))
+            .arg("emit-native-actor-interface-v1")
+            .args([&source, &abi, &interface])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let (_, ledger, attoabi, attoi) = REVIEWED[0];
+    std::fs::write(&source, ledger.replace("int seen", "bool seen")).unwrap();
+    assert!(!run());
+    assert!(!abi.exists() && !interface.exists());
+    std::fs::write(&source, ledger).unwrap();
+    std::fs::write(&interface, "taken").unwrap();
+    assert!(!run(), "never overwrites");
+    assert!(!abi.exists());
+    std::fs::remove_file(&interface).unwrap();
+    assert!(run());
+    assert_eq!(std::fs::read_to_string(&abi).unwrap(), attoabi);
+    assert_eq!(std::fs::read_to_string(&interface).unwrap(), attoi);
     std::fs::remove_dir_all(&dir).unwrap();
 }

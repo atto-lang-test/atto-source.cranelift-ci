@@ -336,7 +336,7 @@ fn inspect_expression(
             }
             // Match the reserved integer intrinsic lowering exactly. Check
             // operands in source order and keep ordinary expression budgets.
-            if matches!(target.as_str(), "Integer.rem" | "Integer.mod" | "Integer.bitXor") {
+            if matches!(target.as_str(), "Integer.rem" | "Integer.mod" | "Integer.bit_xor") {
                 if scope.contains_key(target) || functions.contains_key(target) {
                     return Err("E_INTEGER_INTRINSIC_SHADOW".into());
                 }
@@ -839,7 +839,7 @@ fn emit_expr(
                 builder.seal_block(merge);
                 return Ok(builder.block_params(merge)[0]);
             }
-            if name == "Integer.bitXor" {
+            if name == "Integer.bit_xor" {
                 if arguments.len() != 2 {
                     return Err("E_INTEGER_INTRINSIC_ARITY".into());
                 }

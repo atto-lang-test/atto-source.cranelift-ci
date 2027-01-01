@@ -1,5 +1,8 @@
 // Shared bounded scalar syntax and direct-function graph parser.
-use crate::frontend::{skip_block_comment, validate_source_envelope};
+use crate::frontend::{
+    primitive_spelling::{canonical_after, is_type_name},
+    skip_block_comment, validate_source_envelope,
+};
 use std::collections::{HashMap, HashSet};
 
 const MAX_SOURCE: usize = 16 * 1024;
@@ -173,6 +176,7 @@ fn lex_scalar(text: &str, linked_text: bool) -> Result<Vec<String>, String> {
         if reserved_sum_name(token) {
             return Err("E_PIPE_TAGGED_SUM_UNSUPPORTED: typed Option/Result/trap is unsupported by the Cranelift scalar backend".into());
         }
+        let token = canonical_after(tokens.last().map(String::as_str), token);
         tokens.push(token.to_owned());
     }
     // Reserved fnc tokens identify declaration boundaries in valid source.
@@ -483,6 +487,7 @@ impl<'a> Parser<'a> {
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
             || !word.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
+            || is_type_name(word)
             || matches!(
                 word,
                 "pub"
@@ -899,10 +904,10 @@ impl<'a> Parser<'a> {
                     Box::new(lhs),
                     Box::new(self.expr(bp + 1, depth + 1, pipe.as_deref())?),
                 ),
-                // Integer XOR is the reserved Integer.bitXor intrinsic; the
+                // Integer XOR is the reserved Integer.bit_xor intrinsic; the
                 // linked checker rejects non-int operands (no boolean ^^).
                 "^^" => Raw::Call(
-                    "Integer.bitXor".into(),
+                    "Integer.bit_xor".into(),
                     vec![lhs, self.expr(bp + 1, depth + 1, pipe.as_deref())?],
                 ),
                 "<" => Raw::Lt(
@@ -1591,6 +1596,9 @@ pub(crate) enum LinkedImportKind {
     Module,
     /// The public declarations of a file that declares no module.
     Namespace,
+    /// One type of a file, with the keyword that declares it.
+    #[allow(dead_code)] // Constructed by the CLI, like `Function`.
+    Type(&'static str),
 }
 
 pub(crate) struct LinkedUnit {
@@ -1604,6 +1612,17 @@ pub(crate) struct LinkedUnit {
     // Absolute no-follow-admitted path; host-created synthetic units have no source identity.
     #[allow(dead_code)] // Used by the CLI nominal graph; synthetic host units have no identity.
     pub(crate) source_identity: Option<std::path::PathBuf>,
+    /// The namespaces of this file and of the file that imports it, each with
+    /// its package. `None` is a file that shares its names with no other.
+    #[allow(dead_code)] // Used by the CLI nominal graph, like the path.
+    pub(crate) scope: Option<String>,
+    #[allow(dead_code)]
+    pub(crate) importer_scope: Option<String>,
+    /// The packages of this file and of the file that imports it.
+    #[allow(dead_code)]
+    pub(crate) package: Option<String>,
+    #[allow(dead_code)]
+    pub(crate) importer_package: Option<String>,
 }
 
 /// Preserve the separately parsed function graph and symbolic calls for
@@ -1700,6 +1719,10 @@ impl ScalarGraph {
                 source: text,
                 imports,
                 source_identity: _,
+                scope: _,
+                importer_scope: _,
+                package: _,
+                importer_package: _,
             } = unit;
             if reserved_sum_name(requested) || reserved_sum_name(local) {
                 return Err("E_PIPE_TAGGED_SUM_UNSUPPORTED: typed Option/Result/trap is unsupported by the Cranelift scalar backend".into());
@@ -1709,6 +1732,9 @@ impl ScalarGraph {
             }
             if *kind == LinkedImportKind::Namespace {
                 return Err("E_LINK_UNSUPPORTED_IMPORT_KIND: importing a file as a namespace needs the nominal front end".into());
+            }
+            if let LinkedImportKind::Type(keyword) = kind {
+                return Err(format!("E_LINK_UNSUPPORTED_IMPORT_KIND: importing one {keyword} needs the nominal front end"));
             }
             validate_source_envelope(text)?;
             let prefix = format!("$module_{}", self.next_id);

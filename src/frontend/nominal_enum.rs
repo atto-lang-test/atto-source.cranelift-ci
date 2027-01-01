@@ -5,6 +5,11 @@
 //! an immutable record of the ordinal followed by one cell per field
 //! (`Ty::Data`). Variants share cells of the same kind and leave the others at
 //! zero or "", so two values are equal exactly when all their cells are.
+//!
+//! An enum with a field that has an owner (`Ty::Owning`) is such a record too, but
+//! it owns its fields: building a variant takes them, `match` on a name lends
+//! them, and `match take! name` moves them into the arm. It is the only kind
+//! that can contain itself, because the nested value is one cell, its handle.
 use super::*;
 
 const ENUM_SCHEMA: i64 = 1 << 27;
@@ -12,21 +17,28 @@ const ENUM_SCHEMA: i64 = 1 << 27;
 const MAX_CELLS: usize = 32;
 
 /// One field of a variant: its name (none for `Count: int`) and its type.
-type RawField = (Option<String>, TypeSyntax);
+pub(super) type RawField = (Option<String>, TypeSyntax);
 
 #[derive(Clone)]
 pub(super) struct RawEnum {
-    name: String,
-    public: bool,
+    pub(super) name: String,
+    pub(super) public: Visibility,
+    pub(super) type_parameters: Vec<generics::TypeParameter>,
     variants: Vec<(String, Vec<RawField>)>,
 }
 impl RawEnum {
-    pub(super) fn export(&self) -> (&str, bool) {
+    pub(super) fn export(&self) -> (&str, Visibility) {
         (&self.name, self.public)
     }
     pub(super) fn types_mut(&mut self) -> impl Iterator<Item = &mut TypeSyntax> {
         let fields = self.variants.iter_mut().flat_map(|(_, fields)| fields);
         fields.map(|(_, ty)| ty)
+    }
+    /// The fields of one variant.
+    pub(super) fn fields(&self, variant: &str) -> Option<&[RawField]> {
+        let mut variants = self.variants.iter();
+        let (_, fields) = variants.find(|(name, _)| name == variant)?;
+        Some(fields)
     }
 }
 struct Variant {
@@ -35,10 +47,12 @@ struct Variant {
     fields: Vec<(Option<String>, Ty, Vec<usize>)>,
 }
 pub(super) struct Enum {
-    public: bool,
+    public: Visibility,
     variants: Vec<Variant>,
     /// Kind of each cell; the first is the ordinal.
     cells: Vec<Ty>,
+    /// A field has an owner, so the value has one as well.
+    owning: bool,
 }
 impl Enum {
     pub(super) fn plain(names: &[&str]) -> Self {
@@ -47,20 +61,22 @@ impl Enum {
             fields: vec![],
         });
         Self {
-            public: true,
+            public: Visibility::Public,
             variants: variants.collect(),
             cells: vec![Ty::Int],
+            owning: false,
         }
     }
     /// A record of one string that no source can construct or match.
     pub(super) fn text_record() -> Self {
         Self {
-            public: false,
+            public: Visibility::Private,
             variants: vec![Variant {
                 name: "$record".into(),
                 fields: vec![(Some("$text".into()), Ty::Text, vec![1])],
             }],
             cells: vec![Ty::Int, Ty::Text],
+            owning: false,
         }
     }
 }
@@ -120,8 +136,10 @@ type Lowered<'p, T> = (Value, Vec<(Ty, &'p str, Value)>, Option<&'p Expr>, &'p T
 impl Parser {
     /// `define enum Name { A, B { x: int } }`, or `define enum Name as A = 1
     /// B: int = 2 end`.
-    pub(super) fn enumeration(&mut self, public: bool) -> Result<RawEnum, String> {
+    pub(super) fn enumeration(&mut self, public: Visibility) -> Result<RawEnum, String> {
         let name = self.name()?;
+        let targets = self.targets.len();
+        let type_parameters = self.type_parameters()?;
         let braces = self.eat("{");
         if !braces {
             self.need("as")?;
@@ -172,9 +190,13 @@ impl Parser {
         if variants.is_empty() {
             return Err(error("enum requires a variant"));
         }
+        if !type_parameters.is_empty() {
+            self.no_targets_since(targets)?;
+        }
         Ok(RawEnum {
             name,
             public,
+            type_parameters,
             variants,
         })
     }
@@ -328,6 +350,7 @@ impl Declarations {
                 if self.class_names.contains_key(&key)
                     || self.interface_names.contains_key(&key)
                     || self.actor_names.contains_key(&key)
+                    || self.error_names.contains_key(&key)
                     || self.enum_names.insert(key, self.enums.len()).is_some()
                 {
                     return Err(error("E_DUPLICATE: duplicate enum name"));
@@ -336,9 +359,12 @@ impl Declarations {
                     public: raw.public,
                     variants: vec![],
                     cells: vec![],
+                    owning: false,
                 });
             }
         }
+        self.share_types();
+        self.find_owning_enums()?;
         for unit in 0..self.units.len() {
             for raw in self.units[unit].enums.clone() {
                 let id = self.enum_names[&(unit, raw.name.clone())];
@@ -354,6 +380,161 @@ impl Declarations {
             }
         }
         Ok(())
+    }
+    /// The enum that a type written in `unit` names, if it names one.
+    fn enum_named(&self, unit: usize, syntax: &TypeSyntax) -> Result<Option<usize>, String> {
+        if !syntax.args.is_empty() {
+            return Ok(None);
+        }
+        let key = match syntax.name.as_slice() {
+            [name] => Some((unit, name.clone())),
+            path => generics::placed_name(path)?,
+        };
+        Ok(match key {
+            Some(key) => self.enum_names.get(&key).copied(),
+            // `module.Color`
+            None => match self.resolve_member(unit, syntax)? {
+                Ty::Enum(id) | Ty::Data(id) | Ty::Owning(id) => Some(id),
+                _ => None,
+            },
+        })
+    }
+    /// The declaration of an enum and its file. The built-in ones have none.
+    fn raw_enum(&self, id: usize) -> Option<(usize, RawEnum)> {
+        self.units.iter().enumerate().find_map(|(unit, file)| {
+            let declares =
+                |raw: &&RawEnum| self.enum_names.get(&(unit, raw.name.clone())) == Some(&id);
+            file.enums
+                .iter()
+                .find(declares)
+                .map(|raw| (unit, raw.clone()))
+        })
+    }
+    /// Finds the enums that own something. This comes before any layout, because
+    /// the type of a field that holds such an enum depends on it. An enum owns
+    /// what its fields own, and one that contains itself owns the nested value.
+    fn find_owning_enums(&mut self) -> Result<(), String> {
+        let count = self.enums.len();
+        let mut inside = vec![HashSet::new(); count];
+        let declared: Vec<_> = (0..count).map(|id| self.raw_enum(id)).collect();
+        for (id, raw) in declared.iter().enumerate() {
+            let Some((unit, raw)) = raw else {
+                continue;
+            };
+            for (_, syntax) in raw.variants.iter().flat_map(|(_, fields)| fields) {
+                if !syntax.args.is_empty() {
+                    // `ActorRef<A>` is an address. The others have an owner, or
+                    // are refused when the enum is laid out.
+                    self.enums[id].owning |= syntax.name.as_slice() != ["ActorRef"];
+                } else if let Some(nested) = self.enum_named(*unit, syntax)? {
+                    inside[id].insert(nested);
+                } else {
+                    self.enums[id].owning |= self.resolve_member(*unit, syntax)?.owner();
+                }
+            }
+        }
+        // Everything reachable through enum fields.
+        loop {
+            let next: Vec<HashSet<usize>> = inside
+                .iter()
+                .map(|direct| {
+                    let further = direct.iter().flat_map(|id| &inside[*id]);
+                    direct.iter().chain(further).copied().collect()
+                })
+                .collect();
+            if next == inside {
+                break;
+            }
+            inside = next;
+        }
+        let owning: Vec<bool> = (0..count)
+            .map(|id| {
+                let owns = |id: &usize| self.enums[*id].owning || inside[*id].contains(id);
+                owns(&id) || inside[id].iter().any(owns)
+            })
+            .collect();
+        // A value exists only if some variant needs no value of the enum itself.
+        let mut exists = vec![false; count];
+        loop {
+            let mut changed = false;
+            for (id, raw) in declared.iter().enumerate() {
+                let Some((unit, raw)) = raw else {
+                    continue;
+                };
+                let mut possible = false;
+                for (_, fields) in &raw.variants {
+                    let mut all = true;
+                    for (_, syntax) in fields {
+                        if let Some(nested) = self.enum_named(*unit, syntax)? {
+                            all &= exists[nested] || declared[nested].is_none();
+                        }
+                    }
+                    possible |= all;
+                }
+                changed |= possible && !exists[id];
+                exists[id] |= possible;
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (id, raw) in declared.iter().enumerate() {
+            if let Some((_, raw)) = raw
+                && !exists[id]
+            {
+                return Err(error(format!(
+                    "E_TYPE: every variant of {} contains another {}, so no value of it can be made",
+                    self.enum_label(raw),
+                    self.enum_label(raw)
+                )));
+            }
+        }
+        for (declared, owning) in self.enums.iter_mut().zip(owning) {
+            declared.owning = owning;
+        }
+        Ok(())
+    }
+    /// How a message names a declared enum: `Tree` for each copy of `Tree<T>`.
+    fn enum_label(&self, raw: &RawEnum) -> String {
+        raw.name.split('<').next().unwrap_or(&raw.name).to_owned()
+    }
+    /// Lays out the enums named anywhere in the type of a field.
+    fn define_enums_in(
+        &mut self,
+        unit: usize,
+        syntax: &TypeSyntax,
+        depth: usize,
+    ) -> Result<(), String> {
+        for arg in &syntax.args {
+            self.define_enums_in(unit, arg, depth)?;
+        }
+        if let Some(nested) = self.enum_named(unit, syntax)?
+            && !self.enums[nested].owning
+            && let Some((home, raw)) = self.raw_enum(nested)
+        {
+            self.define_enum(home, nested, &raw, depth + 1)?;
+        }
+        Ok(())
+    }
+    /// What an enum may own: objects, arrays, `Option` and `Result` values and
+    /// other enums. Handles that have to be closed, joined or awaited are not
+    /// among them, because nothing would do so when the enum is dropped.
+    pub(super) fn enum_owns(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_) => true,
+            Ty::Class(_) | Ty::Interface(_) | Ty::Owning(_) => true,
+            Ty::Array(element) => self.enum_owns(self.array_element(element)),
+            Ty::Option(id) => {
+                let inner = self.option_types.borrow()[id];
+                self.enum_owns(inner)
+            }
+            Ty::Result(id) => {
+                let (ok, err) = self.result_types.borrow()[id];
+                let side = |ty| matches!(ty, Ty::Void | Ty::Error) || self.enum_owns(ty);
+                side(ok) && side(err)
+            }
+            _ => false,
+        }
     }
     /// Lays out one enum after the enums its fields contain.
     fn define_enum(
@@ -375,29 +556,22 @@ impl Declarations {
             let mut fields = Vec::new();
             let mut used = HashSet::from([0]);
             for (field, syntax) in raw_fields {
-                let nested = match syntax.name.as_slice() {
-                    [name] => self.enum_names.get(&(unit, name.clone())).copied(),
-                    _ => None,
-                };
-                if let Some(nested) = nested {
-                    let raw = self.units[unit]
-                        .enums
-                        .iter()
-                        .find(|raw| Some(&raw.name) == syntax.name.first())
-                        .cloned()
-                        .expect("registered enum");
-                    self.define_enum(unit, nested, &raw, depth + 1)?;
-                }
-                let ty = self.resolve_type(unit, syntax)?;
+                self.define_enums_in(unit, syntax, depth)?;
+                let ty = self.resolve_member(unit, syntax)?;
                 let kinds = match ty {
+                    Ty::Double => vec![Ty::Double],
                     Ty::Int | Ty::Bool | Ty::Enum(_) => vec![Ty::Int],
+                    // The address of a general actor is one word.
+                    Ty::ActorRef(actor) if self.is_mail_actor(actor) => vec![Ty::Int],
                     Ty::Text => vec![Ty::Text],
                     Ty::Data(nested) if !self.enums[nested].cells.is_empty() => {
                         self.enums[nested].cells.clone()
                     }
+                    // An owned value is one handle, also when it is this enum.
+                    owned if owned.owner() && self.enum_owns(owned) => vec![owned],
                     _ => {
                         return Err(error(
-                            "E_TYPE: enum fields are int, bool, String or another enum",
+                            "E_TYPE: enum fields are int, double, bool, String, an enum, an object, an interface, an Array, an Option, a Result or the ActorRef of a general actor",
                         ));
                     }
                 };
@@ -426,7 +600,9 @@ impl Declarations {
         Ok(())
     }
     pub(super) fn enum_type(&self, id: usize) -> Ty {
-        if self.enums[id].cells.len() == 1 {
+        if self.enums[id].owning {
+            Ty::Owning(id)
+        } else if self.enums[id].cells.len() == 1 {
             Ty::Enum(id)
         } else {
             Ty::Data(id)
@@ -454,6 +630,14 @@ impl Declarations {
             _ => None,
         }
     }
+    /// Every field of every variant, for a rule that the cells do not show.
+    pub(super) fn enum_fields(&self, id: usize) -> impl Iterator<Item = Ty> + '_ {
+        let fields = self.enums[id]
+            .variants
+            .iter()
+            .flat_map(|variant| &variant.fields);
+        fields.map(|(_, ty, _)| *ty)
+    }
     pub(super) fn named_enum(
         &self,
         unit: usize,
@@ -463,7 +647,7 @@ impl Declarations {
         let Some(id) = self.enum_names.get(&(unit, name.to_owned())).copied() else {
             return Ok(self.target_enum(name));
         };
-        if unit != from && !self.enums[id].public {
+        if !self.admits((unit, name, None), from, self.enums[id].public) {
             return Err(error(format!("private enum {name}")));
         }
         Ok(Some(self.enum_type(id)))
@@ -471,7 +655,7 @@ impl Declarations {
 }
 
 pub(super) fn cell_of(ty: Ty, count: usize, value: Value, at: usize) -> Value {
-    let (Ty::Enum(id) | Ty::Data(id)) = ty else {
+    let (Ty::Enum(id) | Ty::Data(id) | Ty::Owning(id)) = ty else {
         unreachable!("enum record");
     };
     cell(id, count, value, at)
@@ -500,6 +684,10 @@ impl Checker<'_> {
     pub(super) fn enum_of(&self, scope: &Scope, expr: &Expr) -> Result<Option<usize>, String> {
         let unit = self.signature.unit;
         let ty = match expr {
+            // `Poll<int>`, which stands for one copy of a generic enum.
+            Expr::Type(ty) if ty.name.first().is_some_and(|name| name == generics::UNIT) => {
+                Some(self.declarations.resolve_type(unit, ty)?)
+            }
             Expr::Name(name) if !scope.contains_key(name) => {
                 self.declarations.named_enum(unit, name, unit)?
             }
@@ -515,7 +703,7 @@ impl Checker<'_> {
             _ => None,
         };
         Ok(match ty {
-            Some(Ty::Enum(id) | Ty::Data(id)) => Some(id),
+            Some(Ty::Enum(id) | Ty::Data(id) | Ty::Owning(id)) => Some(id),
             _ => None,
         })
     }
@@ -583,7 +771,7 @@ impl Checker<'_> {
                 .ok_or_else(|| error(format!("E_TYPE: enum variant {name} field")))?;
             let value = self
                 .expression_expected(scope, value, Some(*ty))?
-                .expect(*ty, false)?;
+                .expect(*ty, ty.owner())?;
             let simple = matches!(value, Value::Int(_) | Value::Text(_) | Value::Local(_));
             if let ([place], true) = (places.as_slice(), simple) {
                 cells[*place] = value;
@@ -599,14 +787,15 @@ impl Checker<'_> {
             }
         }
         let value = Value::Product(Declarations::enum_schema(id), cells);
-        Ok(Some(TypedValue::plain(
-            Ty::Data(id),
-            if code.is_empty() {
-                value
-            } else {
-                Value::Block(code, Box::new(value))
-            },
-        )))
+        let value = if code.is_empty() {
+            value
+        } else {
+            Value::Block(code, Box::new(value))
+        };
+        Ok(Some(match self.declarations.enum_type(id) {
+            ty @ Ty::Owning(_) => TypedValue::owned(ty, value),
+            ty => TypedValue::plain(ty, value),
+        }))
     }
     /// A local for an enum record and the reads of all its cells.
     pub(super) fn enum_projection(&mut self, ty: Ty) -> Result<(usize, Vec<Value>), String> {
@@ -661,7 +850,7 @@ impl Checker<'_> {
         &self,
         id: usize,
         ordinal: usize,
-        local: usize,
+        case: &Binding,
         name: &str,
     ) -> Result<TypedValue, String> {
         let (_, ty, places) = self.declarations.enums[id].variants[ordinal]
@@ -669,8 +858,13 @@ impl Checker<'_> {
             .iter()
             .find(|(field, _, _)| field.as_deref() == Some(name))
             .ok_or_else(|| error(format!("unknown enum field {name}")))?;
-        let value = self.enum_field(id, &|| Value::Local(local), *ty, places);
-        Ok(TypedValue::plain(*ty, value))
+        let value = self.enum_field(id, &|| Value::Local(case.index), *ty, places);
+        let mut value = TypedValue::borrowed(*ty, value);
+        if ty.owner() {
+            // The view reads the field through the lender of the whole value.
+            value.root = Some(case.loan_root.ok_or_else(|| error("missing enum lender"))?);
+        }
+        Ok(value)
     }
     pub(super) fn enum_equality(
         &mut self,
@@ -690,10 +884,10 @@ impl Checker<'_> {
             let [left, right] =
                 sides.map(|side| Box::new(cell(id, cells.len(), Value::Local(side), at)));
             let test = Value::Binary(
-                if *kind == Ty::Text {
-                    Binary::TextEq
-                } else {
-                    Binary::Eq
+                match kind {
+                    Ty::Text => Binary::TextEq,
+                    Ty::Double => Binary::Double(DoubleOp::Eq),
+                    _ => Binary::Eq,
                 },
                 left,
                 right,
@@ -729,16 +923,16 @@ impl Checker<'_> {
         lender: Option<usize>,
     ) -> Result<Vec<Lowered<'p, T>>, String> {
         if matches!(ty, Ty::Option(_) | Ty::Result(_)) {
-            return self.sum_patterns(ty, subject, arms, lender);
+            return self.sum_patterns(ty, subject, arms);
         }
-        let (Ty::Enum(id) | Ty::Data(id)) = ty else {
+        let (Ty::Enum(id) | Ty::Data(id) | Ty::Owning(id)) = ty else {
             return Self::literal_patterns(ty, subject, arms);
         };
         let declared = &self.declarations.enums[id];
         let count = declared.cells.len();
         let tag = || match ty {
-            Ty::Data(_) => cell(id, count, Value::Local(subject), 0),
-            _ => Value::Local(subject),
+            Ty::Enum(_) => Value::Local(subject),
+            _ => cell(id, count, Value::Local(subject), 0),
         };
         let mut seen = HashSet::new();
         let mut lowered = Vec::new();
@@ -761,7 +955,11 @@ impl Checker<'_> {
                 return Err(error("E_TYPE: a literal cannot match an enum"));
             }
             let (name, owner) = pattern.path.split_last().expect("pattern path");
-            if !owner.is_empty() {
+            if !owner.is_empty()
+                && !self
+                    .declarations
+                    .copies_enum(ty, self.signature.unit, owner)
+            {
                 let mut path = Expr::Name(owner[0].clone());
                 for part in &owner[1..] {
                     path = Expr::Member(Box::new(path), part.clone());
@@ -800,6 +998,11 @@ impl Checker<'_> {
                 PatternPayload::Single(name) => bind(None, name)?,
             }
             if let Some(alias) = &pattern.alias {
+                if matches!(ty, Ty::Owning(_)) && lender.is_none() {
+                    return Err(error(
+                        "E_BORROW: `as` reads a value that is lent, and this match takes it; name the fields instead",
+                    ));
+                }
                 bindings.push((Ty::EnumCase(id, ordinal), alias, Value::Local(subject)));
             }
             lowered.push((
@@ -824,13 +1027,7 @@ impl Checker<'_> {
         ty: Ty,
         subject: usize,
         arms: &'p [Arm<T>],
-        lender: Option<usize>,
     ) -> Result<Vec<Lowered<'p, T>>, String> {
-        if lender.is_none() && !self.declarations.copy_sum(ty) {
-            return Err(error(
-                "E_TYPE: this match requires int, bool, String, enum, or nested Option and Result payloads",
-            ));
-        }
         let schema = Declarations::sum_schema(ty).expect("sum schema");
         let option = matches!(ty, Ty::Option(_));
         let mut seen = HashSet::new();
@@ -899,15 +1096,63 @@ impl Checker<'_> {
     /// The owner that a match reads an `Option` or `Result` of owned payloads
     /// from. The arms may read the payload while that owner stays lent.
     pub(super) fn match_lender(&self, subject: &TypedValue) -> Option<usize> {
-        (matches!(subject.ty, Ty::Option(_) | Ty::Result(_))
-            && subject.access == Access::Read
-            && !self.declarations.copy_sum(subject.ty))
-        .then_some(subject.root)
-        .flatten()
+        (self.owns_payload(subject.ty) && matches!(subject.access, Access::Read | Access::Write))
+            .then_some(subject.root)
+            .flatten()
     }
-    /// Lets a borrowed `Option` or `Result` of plain values be returned.
+    /// A sum or enum whose payload has an owner. One of plain values never
+    /// changes, so matching it lends nothing.
+    fn owns_payload(&self, ty: Ty) -> bool {
+        matches!(ty, Ty::Option(_) | Ty::Result(_)) && !self.declarations.copy_sum(ty)
+            || matches!(ty, Ty::Owning(_))
+    }
+    /// Whether the match takes the value, as in `match take! tree` or a match on
+    /// the result of a call. Its arms then own what they bind.
+    fn match_takes(&self, subject: &TypedValue) -> Result<bool, String> {
+        if !self.owns_payload(subject.ty) {
+            return Ok(false);
+        }
+        let takes = subject.access == Access::Own;
+        // A payload that has to be awaited, joined or closed would be dropped by
+        // an arm that does not name it.
+        if takes && !self.declarations.enum_owns(subject.ty) {
+            return Err(error(
+                "E_TYPE: this match requires int, bool, String, enum, or nested Option and Result payloads, or ones that an arm can own",
+            ));
+        }
+        if !takes && self.match_lender(subject).is_none() {
+            return Err(error("E_BORROW: this match reads a value without an owner"));
+        }
+        Ok(takes)
+    }
+    /// Whether a name for `ty` keeps the lender of the matched value lent.
+    pub(super) fn lends(&self, ty: Ty) -> bool {
+        ty.owner() || matches!(ty, Ty::EnumCase(id, _) if self.declarations.enums[id].owning)
+    }
+    /// How an arm holds its payload. An owned payload is read through its lender.
+    /// A nested `Option` or `Result` of plain values has none and never changes,
+    /// so the arm owns it and may pass it on with `take!`.
+    /// It also owns a value that it has to use, such as a thread handle, and
+    /// what it finds in a value that the match takes.
+    pub(super) fn payload_access(&self, ty: Ty, lender: Option<usize>, taken: bool) -> Access {
+        if !ty.owner() {
+            Access::Copy
+        } else if lender.is_none()
+            && (taken && self.declarations.enum_owns(ty)
+                || self.declarations.copy_sum(ty)
+                || self.declarations.must_use(ty).is_some())
+        {
+            Access::Own
+        } else {
+            Access::Read
+        }
+    }
+    /// Lets a borrowed function, or a borrowed `Option` or `Result` of plain values, be
+    /// returned. None of them ever changes, so the lender and the caller may share it.
     pub(super) fn share_copy_sum(&self, value: TypedValue) -> TypedValue {
-        if value.access == Access::Read && self.declarations.copy_sum(value.ty) {
+        if value.access == Access::Read
+            && (matches!(value.ty, Ty::Function(_)) || self.declarations.copy_sum(value.ty))
+        {
             return TypedValue::owned(value.ty, value.value);
         }
         value
@@ -974,7 +1219,8 @@ impl Checker<'_> {
             return Err(error("a match guard compares values without calls"));
         }
         let mut arm = scope.clone();
-        let code = self.bind_pattern(&mut arm, bindings, lender)?;
+        // A guard only looks, also when the arm will own the value.
+        let code = self.bind_pattern(&mut arm, bindings, lender, false)?;
         let guard = self.expression(&mut arm, guard)?.expect(Ty::Bool, false)?;
         Ok(Value::Choose(
             Box::new(test),
@@ -987,6 +1233,7 @@ impl Checker<'_> {
         arm: &mut Scope,
         bindings: &[(Ty, &str, Value)],
         lender: Option<usize>,
+        taken: bool,
     ) -> Result<Vec<Instruction>, String> {
         let mut code = Vec::new();
         for (ty, name, value) in bindings {
@@ -995,14 +1242,9 @@ impl Checker<'_> {
                     arm,
                     (*name).to_owned(),
                     *ty,
-                    // A nested Option or Result is read through the value matched.
-                    if ty.owner() {
-                        Access::Read
-                    } else {
-                        Access::Copy
-                    },
+                    self.payload_access(*ty, lender, taken),
                     BindingFlavor::Read,
-                    lender.filter(|_| ty.owner()),
+                    lender.filter(|_| self.lends(*ty)),
                 )?;
                 code.push(Instruction::Let(index, value.clone()));
             }
@@ -1026,6 +1268,7 @@ impl Checker<'_> {
     ) -> Result<(Vec<Instruction>, bool), String> {
         let ty = subject.ty;
         let lender = self.match_lender(&subject);
+        let taken = self.match_takes(&subject)?;
         let local = self.hidden_local(ty)?;
         let mut lowered = Vec::new();
         for (test, bindings, guard, body) in self.enum_patterns(ty, local, arms, lender)? {
@@ -1036,6 +1279,7 @@ impl Checker<'_> {
             scope,
             vec![Instruction::Let(local, subject.value)],
             lowered,
+            taken,
             lender,
         )
     }
@@ -1048,6 +1292,7 @@ impl Checker<'_> {
     ) -> Result<TypedValue, String> {
         let subject = self.match_subject(scope, target)?;
         let lender = self.match_lender(&subject);
+        let takes = self.match_takes(&subject)?;
         let local = self.hidden_local(subject.ty)?;
         let mut result = expected;
         let mut lowered = Vec::new();
@@ -1056,14 +1301,17 @@ impl Checker<'_> {
         for (test, bindings, guard, body) in self.enum_patterns(subject.ty, local, arms, lender)? {
             let condition = self.guarded(scope, test, &bindings, guard, lender)?;
             let mut arm = scope.clone();
-            let mut code = self.bind_pattern(&mut arm, &bindings, lender)?;
+            let mut code = self.bind_pattern(&mut arm, &bindings, lender, takes)?;
+            let enclosing = self.site;
             let body = if let Expr::Cover(site, body) = body {
                 code.insert(0, Instruction::Cover(*site));
+                self.site = Some(*site);
                 body.as_ref()
             } else {
                 body
             };
             let value = self.expression_expected(&mut arm, body, result)?;
+            self.site = enclosing;
             if self.state_taken != taken {
                 return Err(error("critical state take inside a match expression"));
             }
@@ -1079,7 +1327,7 @@ impl Checker<'_> {
             } else {
                 Value::Block(code, Box::new(value))
             };
-            Self::check_request_join(scope, &moved, &arm)?;
+            self.check_request_join(scope, &moved, &arm)?;
             Self::merge_moves(&mut moved, &arm);
             lowered.push((condition, value));
         }

@@ -235,7 +235,6 @@ fn forwarder(unit: &SourceModule<'_>) -> Result<(String, String), String> {
     p.word("fnc")?;
     let name = p.name()?;
     p.punct(b'(')?;
-    p.word("borrow!")?;
     p.word("mut")?;
     p.word("HttpExchange")?;
     let exchange = p.name()?;
@@ -688,7 +687,7 @@ mod tests {
     "#;
     const HELPER: &str = r#"
         define module wire as
-          pub fnc text(borrow! mut HttpExchange exchange, int status, String body) -> Future<void> {
+          pub fnc text(mut HttpExchange exchange, int status, String body) -> Future<void> {
             return exchange.respond(status, "text/plain; charset=utf-8", body);
           }
         end
@@ -791,7 +790,8 @@ mod tests {
         }
         for (before, after) in [
             ("pub fnc", "fnc"),
-            ("borrow! mut", "borrow!"),
+            ("mut HttpExchange", "HttpExchange"),
+            ("mut HttpExchange", "borrow! mut HttpExchange"),
             ("exchange.respond", "other.respond"),
             (
                 "status, \"text/plain; charset=utf-8\", body",
