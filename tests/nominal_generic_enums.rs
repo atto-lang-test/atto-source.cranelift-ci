@@ -419,7 +419,7 @@ fnc or_else<T>(Poll<T> poll, T other): T {
     let files = [("s.atto", shared)];
     let body = "
   let P<int> none = P.Pending;
-  val some = P.Ready<int> { value: 7 };
+  val some = P.Ready { value: 7 } with {T=int};
   val color = P<C>.Ready { value: C.Green };
   val box = new B<int>(3);
   val big = box.map(|n| -> n > 2);

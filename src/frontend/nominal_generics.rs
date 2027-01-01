@@ -146,33 +146,45 @@ impl Parser {
         let args = self.type_arguments_before(|parser| parser.peek() == ".")?;
         Some(owner_type(name, args))
     }
-    /// `Poll.Ready<int>` before its fields or at the end of a value. It means
-    /// `Poll<int>.Ready`. Nothing here can follow the `>` of a comparison.
-    pub(super) fn variant_arguments(&mut self, variant: &Expr) -> Result<Option<Expr>, String> {
-        let Expr::Member(owner, name) = variant else {
-            return Ok(None);
-        };
-        let twice = matches!(owner.as_ref(), Expr::Type(_));
-        let Some(path) = owner_path(owner).or(twice.then(Vec::new)) else {
-            return Ok(None);
-        };
-        let ends = |parser: &Parser| match parser.peek() {
-            "{" => parser
-                .tokens
-                .get(parser.at + 2)
-                .is_some_and(|next| next == ":"),
-            next => VALUE_ENDS.contains(&next),
-        };
-        let Some(args) = self.type_arguments_before(ends) else {
-            return Ok(None);
-        };
-        if twice {
-            return Err(error(format!(
-                "E_GENERIC: the type arguments of {name} are given twice"
-            )));
+    /// `Poll.Pending with {T=int}`, which means `Poll<T=int>.Pending`. The `=`
+    /// tells it from a copy with other fields, `value with {age: 31}`.
+    pub(super) fn variant_clause(&mut self, value: &mut Expr) -> Result<bool, String> {
+        let token = |at: usize| self.tokens.get(self.at + at).map(String::as_str);
+        if [token(0), token(1), token(3)] != [Some("with"), Some("{"), Some("=")] {
+            return Ok(false);
         }
-        let owner = Box::new(owner_type(path, args));
-        Ok(Some(Expr::Member(owner, name.clone())))
+        let variant = match value {
+            Expr::Call(callee, _) | Expr::Variant(callee, _) => callee.as_mut(),
+            value => value,
+        };
+        let (path, owner, name) = match variant {
+            Expr::Member(owner, name) if matches!(owner.as_ref(), Expr::Type(_)) => {
+                return Err(error(format!(
+                    "E_GENERIC: the type arguments of {name} are given twice"
+                )));
+            }
+            Expr::Member(owner, name) => (owner_path(owner), owner, name),
+            _ => return Err(error(CLAUSE)),
+        };
+        let path = path.ok_or_else(|| error(CLAUSE))?;
+        self.at += 2;
+        let mut args = Vec::new();
+        loop {
+            if args.len() == 4 {
+                return Err(error(format!(
+                    "E_GENERIC: {name} has more than 4 type arguments"
+                )));
+            }
+            let label = self.name()?;
+            self.need("=")?;
+            args.push(labeled(&label, self.ty(0)?));
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.need("}")?;
+        **owner = owner_type(path, args);
+        Ok(true)
     }
     /// `<int, E=String>`, if what comes after it fits. Otherwise the `<` is a
     /// comparison and nothing is read.
@@ -199,11 +211,7 @@ impl Parser {
     }
 }
 
-/// What may stand after a value, and never after the `>` of a comparison.
-const VALUE_ENDS: [&str; 17] = [
-    ";", ",", ")", "]", "}", ":", "?", "end", "over", "then", "do", "and", "or", "eq", "neq", "==",
-    "!=",
-];
+const CLAUSE: &str = "E_GENERIC: `with {T=int}` gives type arguments to a variant of an enum";
 /// `Poll` or `module.Poll`.
 fn owner_path(owner: &Expr) -> Option<Vec<String>> {
     match owner {
@@ -963,19 +971,6 @@ impl Expander {
             Node::Expr(_) | Node::Place(_) | Node::Store(..) => Ok(()),
         }
     }
-    /// `Poll.Some<int>(7)` means `Poll<int>.Some(7)`.
-    fn move_to_owner(&self, unit: usize, callee: &mut Expr, written: &mut Option<Vec<TypeSyntax>>) {
-        let Expr::Member(owner, _) = callee else {
-            return;
-        };
-        let Some(path) = owner_path(owner) else {
-            return;
-        };
-        let key = self.place(unit, &path);
-        if key.is_some_and(|key| self.enums.contains_key(&key)) {
-            **owner = owner_type(path, written.take().unwrap_or_default());
-        }
-    }
     /// `Poll.Ready` where `Poll` is generic. The type arguments that are not
     /// written follow from the type that is expected there, or from the fields.
     fn variant(&mut self, unit: usize, owner: &mut Expr) -> Result<(), String> {
@@ -1158,7 +1153,6 @@ impl Expander {
             written = Some(std::mem::take(arguments));
             let target = target.as_ref().clone();
             *callee = target;
-            self.move_to_owner(unit, callee, &mut written);
         }
         let path = match callee {
             Expr::Name(name) => vec![name.clone()],
