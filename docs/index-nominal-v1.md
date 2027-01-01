@@ -36,3 +36,18 @@ Programs with `try`, `trap!`, tasks, channels, imports, namespaces, generic
 declarations or a `match` inside an expression are refused with
 `E_INDEX_UNSUPPORTED`, as coverage objects refuse them. `--index-facts-v1` is unchanged: it covers closed `int` and
 `bool` programs, without positions.
+
+## With atto-index
+
+`orescranelift --check SOURCE.atto --index NEW_FILE --index-unit UNIT
+[--compiler-git-sha SHA]` is how atto-index asks a compiler for facts, so a whole
+project can be indexed by the compiler that builds it:
+
+```
+atto-index update . --attoc orescranelift
+```
+
+The facts are those of `--index-nominal-facts-v1`. A source without facts, because
+it is wrong or uses something from the list above, gives one `unit` record with the
+outcome `rejected` and the reason. The exit status is then 1. It is 2 if nothing
+was written.
