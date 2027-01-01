@@ -762,7 +762,7 @@ mod tests {
         for (before, after) in [
             ("mail.value", "\"forged\""),
             ("exchange.body_text()", "other.body_text()"),
-            ("self.count + 1", "self.other + 1"),
+            ("s.count + 1", "s.other + 1"),
             ("mut exchange, 201", "mut other, 201"),
             ("await response;", "await wrong;"),
             ("await response;", "await response; await response;"),
