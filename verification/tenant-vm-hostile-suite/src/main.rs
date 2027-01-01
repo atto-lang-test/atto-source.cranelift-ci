@@ -1,7 +1,7 @@
 //! The shared hostile tenant suite, run from a Rust process through this repository's host library.
 use atto_tenancy::{
-    CallError, End, Error, GuestTrust, Status, TenantActor, TenantGuest, TenantLimits, TenantUsage,
-    TenantVmHost,
+    BesideGuests, CallError, CoreScheduling, End, Error, GuestTrust, Status, TenantActor,
+    TenantGuest, TenantLimits, TenantUsage, TenantVmHost,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -186,6 +186,8 @@ fn check_host(suite: &Suite, guest_path: &str, digest: &str) {
         TenantVmHost::new(0, 1),
     );
 
+    check_core_scheduling(suite);
+
     // Dropping a tenant ends it, also while an actor is still held.
     let vm = host
         .open("dropped", &suite.guest, Duration::from_secs(30))
@@ -226,6 +228,35 @@ fn check_host(suite: &Suite, guest_path: &str, digest: &str) {
     last.kill();
     if last.wait_closed() != End::HostKill {
         suite.fail("the last tenant did not end".into());
+    }
+}
+
+/// The core's own test shows that it works. Here, that the question and the answer get through.
+fn check_core_scheduling(suite: &Suite) {
+    if suite.host.beside_guests() != BesideGuests::NotAsked {
+        suite.fail("the host scheduled cores without being asked".into());
+    }
+    let with = |mode| TenantVmHost::with_core_scheduling(2, 1, mode);
+    let host = with(CoreScheduling::IfPossible).expect("a host that schedules cores if possible");
+    let beside = host.beside_guests();
+    println!("  beside a guest: {beside}");
+    match (beside, with(CoreScheduling::Required)) {
+        (BesideGuests::Unavailable, Err(Error::HostNotStarted)) => {}
+        (BesideGuests::Nothing | BesideGuests::NotNeeded, Ok(required))
+            if required.beside_guests() == beside => {}
+        (_, required) => {
+            let required = required.map(|host| host.beside_guests());
+            suite.fail(format!(
+                "core scheduling: {beside} if possible, {required:?} if required"
+            ));
+        }
+    }
+    let vm = host
+        .open("alone", &suite.guest, Duration::from_secs(5))
+        .expect("open");
+    let actor = vm.spawn(0).expect("spawn");
+    if turn(&actor, 0, 5, 0) != (Status::Ok, 5) {
+        suite.fail("no turn on a host that schedules cores".into());
     }
 }
 

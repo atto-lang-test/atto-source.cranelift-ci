@@ -22,14 +22,14 @@ use turn::Queue;
 pub use turn::TenantTurn;
 pub use types::{ActorTypes, ValueRefused};
 
-const REQUIRED_API_VERSION: u32 = 9;
+const REQUIRED_API_VERSION: u32 = 10;
 
 macro_rules! codes {
-    ($(#[$doc:meta])* $name:ident { $($variant:ident = $code:literal),+ $(,)? }) => {
+    ($(#[$doc:meta])* $name:ident { $($(#[$about:meta])* $variant:ident = $code:literal),+ $(,)? }) => {
         $(#[$doc])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum $name {
-            $($variant,)+
+            $($(#[$about])* $variant,)+
             /// A code that is newer than this crate.
             Unknown(i32),
         }
@@ -64,6 +64,33 @@ codes! {
     }
 }
 
+codes! {
+    /// What can run on the other hardware thread of a core while a guest runs on it. Two such threads share caches, so one can
+    /// measure what the other does.
+    BesideGuests {
+        /// The host was not asked to prevent it.
+        NotAsked = 0,
+        /// Nothing.
+        Nothing = 1,
+        /// This machine shows no core with two hardware threads. A virtual machine may hide that it has them.
+        NotNeeded = 2,
+        /// Anything, and the system cannot prevent it.
+        Unavailable = 3,
+    }
+}
+
+/// Whether the other hardware thread of a core stays idle while a guest runs. Linux 5.14 and later can do it, at the price of
+/// throughput.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CoreScheduling {
+    #[default]
+    Off,
+    /// [`TenantVmHost::beside_guests`] says whether it worked.
+    IfPossible,
+    /// The host does not start if it would be [`BesideGuests::Unavailable`].
+    Required,
+}
+
 /// Who vouches for a guest. The default is the one that is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GuestTrust {
@@ -79,7 +106,7 @@ pub enum GuestTrust {
 pub enum Error {
     /// The library is older than this crate needs.
     CoreTooOld(u32),
-    /// Too few carriers or tenants, or the core could not start its threads.
+    /// Too few carriers or tenants, the core could not start its threads, or [`CoreScheduling::Required`] is not possible.
     HostNotStarted,
     UntrustedGuest,
     /// The file is not a guest library with that SHA-256.
@@ -283,11 +310,26 @@ pub struct TenantVmHost(Arc<HostOwner>);
 impl TenantVmHost {
     /// `carriers` threads run guests, and `max_tenants` can be open at once.
     pub fn new(carriers: u32, max_tenants: u32) -> Result<Self, Error> {
+        Self::with_core_scheduling(carriers, max_tenants, CoreScheduling::Off)
+    }
+
+    /// As [`Self::new`].
+    pub fn with_core_scheduling(
+        carriers: u32,
+        max_tenants: u32,
+        core_scheduling: CoreScheduling,
+    ) -> Result<Self, Error> {
         let version = unsafe { ffi::ores_vm_c_api_version() };
         if version < REQUIRED_API_VERSION {
             return Err(Error::CoreTooOld(version));
         }
-        let host = unsafe { ffi::ores_vm_c_host_new(carriers, max_tenants) };
+        let options = ffi::HostOptions {
+            carriers,
+            max_vms: max_tenants,
+            core_scheduling: core_scheduling as u32,
+            reserved: [0; 5],
+        };
+        let host = unsafe { ffi::atto_vm_c_host_new(&options) };
         if host.is_null() {
             return Err(Error::HostNotStarted);
         }
@@ -295,6 +337,11 @@ impl TenantVmHost {
             raw: host,
             queue: OnceLock::new(),
         })))
+    }
+
+    /// As it was when the host started.
+    pub fn beside_guests(&self) -> BesideGuests {
+        BesideGuests::from_code(unsafe { ffi::atto_vm_c_core_scheduling(self.0.raw) })
     }
 
     /// Admits a lowered guest library by its SHA-256. Loading a library already runs its code, so an untrusted one is
