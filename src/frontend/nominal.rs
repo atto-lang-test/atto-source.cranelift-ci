@@ -73,6 +73,8 @@ mod migration;
 #[path = "nominal_namespace.rs"]
 mod namespace;
 pub(crate) use namespace::{published_names, shared_names};
+#[path = "nominal_pair.rs"]
+mod pair;
 #[path = "nominal_stream.rs"]
 mod stream;
 #[path = "nominal_targets.rs"]
@@ -203,7 +205,7 @@ fn lex_at(source: &str) -> Result<(Vec<String>, Vec<usize>), String> {
         } else if source[at..].starts_with(">>>") || source[at..].starts_with("<<<") {
             at += 3;
         } else if [
-            "->", "<-", "=>", "==", "!=", "<=", ">=", "&&", "||", "++", "|>", "^^",
+            "->", "<-", "=>", "==", "!=", "<=", ">=", "&&", "||", "++", "|>", "^^", ":=",
         ]
         .iter()
         .any(|op| source[at..].starts_with(op))
@@ -613,6 +615,9 @@ struct RawUnit {
     /// An imported namespace, which holds only names that its importer may use:
     /// declarations of files in `named`, and no own ones.
     facade: bool,
+    pairs: pair::Use,
+    /// Brought along by the compiler. It does not count as a file of the program.
+    built_in: bool,
     /// The words of the source, until its imports are bound.
     words: HashSet<String>,
     provider: Option<cli::Provider>,
@@ -1045,6 +1050,9 @@ impl Parser {
     fn expr(&mut self, precedence: u8, depth: usize) -> Result<Expr, String> {
         if depth > MAX_DEPTH {
             return Err(error("expression nesting limit"));
+        }
+        if precedence == 0 && self.at_pair() {
+            return self.pair(depth);
         }
         let mut root = self.at;
         // `handle_state(...)` and `self.handle_state(...)` are one intrinsic.
@@ -1708,6 +1716,11 @@ impl Parser {
             self.need(")")?;
             self.need("=")?;
             return Ok(Stmt::TupleLet(names, self.expr(0, 0)?, flavor));
+        }
+        if self.at_pair() {
+            let name = self.name()?;
+            let value = self.pair_value(name.clone(), 0)?;
+            return Ok(Stmt::Let(name, None, value, flavor));
         }
         let annotation = self.tokens.get(self.at + 1).map(String::as_str);
         let (name, ty) = match annotation {
@@ -3019,6 +3032,8 @@ impl Parser {
             named: namespace::Named::default(),
             reexports,
             facade: false,
+            pairs: self.pair_use(),
+            built_in: false,
             words: std::mem::take(&mut self.words),
             provider: None,
         };
@@ -4711,7 +4726,7 @@ impl Declarations {
                 || function.suspends
                 || function.static_method
                 || function.name == "main"
-                || self.units.len() != 1
+                || self.files() != 1
                 || self.units[unit].module.is_some()
                 || function.name.starts_with('$')
                 || (owner.is_none() && function.public != Visibility::Private)
@@ -4730,7 +4745,7 @@ impl Declarations {
             || function.suspends
             || function.static_method
             || function.name == "main"
-            || self.units.len() != 1
+            || self.files() != 1
             || self.units[unit].module.is_some()
             || function.name.starts_with('$')
         {
@@ -5050,7 +5065,7 @@ impl Declarations {
             || function.routine
             || function.suspends
             || function.static_method
-            || self.units.len() != 1
+            || self.files() != 1
             || self.units[unit].module.is_some()
         {
             return Err(error(
@@ -5136,6 +5151,10 @@ impl Declarations {
         Ok(())
     }
 
+    /// How many files the program has.
+    fn files(&self) -> usize {
+        self.units.iter().filter(|unit| !unit.built_in).count()
+    }
     // A default nominal initializer must construct a fresh owner each
     // time. The bounded single-file profile admits only a zero-argument
     // implicit constructor and a finite acyclic default-initializer graph.
@@ -5148,7 +5167,7 @@ impl Declarations {
         if verified.contains(&class_id) {
             return Ok(());
         }
-        if self.units.len() != 1 || visiting.len() >= MAX_DEPTH || !visiting.insert(class_id) {
+        if self.files() != 1 || visiting.len() >= MAX_DEPTH || !visiting.insert(class_id) {
             return Err(error(
                 "E_DEFAULT_INITIALIZER: nominal default requires a finite single-file construction graph",
             ));
@@ -5354,6 +5373,13 @@ impl Declarations {
                         init: field.init,
                     });
                 }
+                for field in &mut fields {
+                    if let (Ty::Enum(_) | Ty::Data(_) | Ty::Owning(_), Some(init)) =
+                        (field.ty, &field.init)
+                    {
+                        field.init = Some(result.default_variant(unit, init, field.ty)?);
+                    }
+                }
                 result.check_stored_fields(id, &fields)?;
                 result.classes[id].fields = fields;
             }
@@ -5378,7 +5404,9 @@ impl Declarations {
                         }
                         Expr::Bool(_) => Ty::Bool,
                         Expr::Text(_) => Ty::Text,
-                        Expr::Member(..) if matches!(field.ty, Ty::Enum(_)) => field.ty,
+                        _ if matches!(field.ty, Ty::Enum(_) | Ty::Data(_) | Ty::Owning(_)) => {
+                            field.ty
+                        }
                         Expr::Name(name) if name == "None" && matches!(field.ty, Ty::Option(_)) => {
                             field.ty
                         }
@@ -6360,7 +6388,11 @@ impl<'d> Checker<'d> {
             Expr::Name(name) if matches!(formal.ty, Ty::Function(_)) => scope.contains_key(name),
             Expr::Member(..) if matches!(formal.ty, Ty::Function(_)) => false,
             Expr::Name(name) => name != "None",
-            Expr::Member(..) | Expr::Index(..) => true,
+            // `Tree.Leaf` is a fresh value too, also while its type arguments are open.
+            Expr::Member(owner, _) => {
+                inference::open_site(owner).is_none() && !self.names_variant(scope, arg)
+            }
+            Expr::Index(..) => true,
             Expr::Prefix(op, _) => op == "borrow!",
             _ => false,
         };
@@ -8229,22 +8261,9 @@ impl<'d> Checker<'d> {
                                 self.uses_arrays = true;
                                 TypedValue::owned(field.ty, Value::ArrayNew(Vec::new()))
                             }
-                            Expr::New(..) if matches!(field.ty, Ty::Class(_)) => {
-                                self.expression(scope, &initial)?
-                            }
-                            Expr::Int(_) | Expr::Bool(_) | Expr::Text(_) | Expr::ChannelNew(..) => {
-                                self.expression(scope, &initial)?
-                            }
-                            // Declaration checking admits only `None`.
-                            Expr::Name(_) => {
-                                self.expression_expected(scope, &initial, Some(field.ty))?
-                            }
-                            Expr::Prefix(ref op, ref operand)
-                                if op == "-" && matches!(operand.as_ref(), Expr::Int(_)) =>
-                            {
-                                self.expression(scope, &initial)?
-                            }
-                            _ => return Err(error("unsupported default field initializer")),
+                            // It has also admitted only literals, `None`, channels,
+                            // variants of an enum and objects of the same file.
+                            _ => self.expression_expected(scope, &initial, Some(field.ty))?,
                         }
                     } else {
                         self.expression_expected(
@@ -11255,6 +11274,7 @@ fn checked_root(
         graph.leave_out_unused(root_id);
     }
     graph.share_modules();
+    graph.add_pairs()?;
     let mut pass = |units, answers: &_, found| {
         checked_units(
             units,
