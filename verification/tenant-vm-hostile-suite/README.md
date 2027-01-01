@@ -103,6 +103,11 @@ Two hardware threads of one core share its caches, so what runs on one can measu
 can keep the second one idle while a guest runs. `TenantVmHost::with_core_scheduling` asks for that, and `beside_guests` says what it got. It costs throughput, so it is off by default. In a virtual machine the
 hypervisor has to do the same, or other machines can still run there.
 
+A processor also remembers where branches went, and that can steer what it runs ahead of time for the next tenant. `TenantVmHost::with_protection`
+asks it to forget that between two tenants, and `predictors` says what the host got. This needs Linux with a small
+[kernel module](https://github.com/atto-lang/atto-source.llvm/blob/main/tools/tenant-vm/kernel/README.md), and a free core for each
+carrier. It is one layer of several, and untrusted guests stay refused.
+
 ## AttoAssembly, experimental
 
 `atto-suite` also runs `tests/tenant-vm/assembly/cases.tsv`, with a guest that `atto-lower-assembly` of `atto-source.llvm` made from
