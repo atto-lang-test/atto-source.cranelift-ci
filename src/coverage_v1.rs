@@ -140,7 +140,7 @@ fn instrument_nominal(
     }
     // Coverage never accepts more than the ordinary command does.
     let plain = nominal_native::emit(&nominal_frontend::parse(source, &[])?)?;
-    let (program, inventory) = nominal_frontend::parse_covered(source, true)?;
+    let (program, inventory) = nominal_frontend::parse_covered(source)?;
     if nominal_native::emit_uncounted(&program)? != plain {
         return Err("E_COVERAGE_INVENTORY: counters changed the program (compiler bug)".into());
     }
@@ -151,6 +151,10 @@ fn instrument_nominal(
 /// function, in the order of the map (atto-profiler CALL_COUNTS_V1).
 pub(crate) fn emit_calls(source: &str, unit: &str) -> Result<(Vec<u8>, String), String> {
     let (program, sites) = instrument_nominal(source, unit)?;
+    // The hooks of an actor are tasks and its members have no function.
+    if program.uses_cli || program.root_suspends || !program.tasks.is_empty() {
+        return Err("E_PROFILE_UNSUPPORTED: actors and other hosted programs".into());
+    }
     let entries = nominal_frontend::entry_sites(&program, &sites);
     let mut order: Vec<usize> = (0..sites.len())
         .filter(|&i| sites[i].kind == "function")
@@ -307,7 +311,7 @@ pub(crate) fn capabilities() -> String {
   "backend": "atto-source.cranelift",
   "compiler_version": "{}",
   "contract": "atto.tool-hooks.v1",
-  "scope": "native scalar and nominal objects; index facts of closed scalar programs (--index-facts-v1) hold declarations and calls without positions; those of nominal programs (--index-nominal-facts-v1) hold functions and actor members, parameters, guards, statement sites and resolved calls, spawns and sends with positions, but no locals, references or builtin calls; coverage compiles counters into the AOT object of one closed source: int/bool programs (emit-coverage-object-v1), and nominal programs with classes, enums, options, loops and match (emit-coverage-nominal-object-v1); it refuses imports, actors, tasks, try, generic declarations and match inside an expression with E_COVERAGE_UNSUPPORTED; the profiler counts calls, normal exits and failing exits of the same nominal programs (emit-profile-nominal-object-v1), without telling a throw from a checked failure; no debugger or tracer probes are emitted",
+  "scope": "native scalar and nominal objects; index facts of closed scalar programs (--index-facts-v1) hold declarations and calls without positions; those of nominal programs (--index-nominal-facts-v1) hold functions and actor members, parameters, guards, statement sites and resolved calls, spawns and sends with positions, but no locals, references or builtin calls; coverage compiles counters into the AOT object of one closed source: int/bool programs (emit-coverage-object-v1), and nominal programs with classes, actors, enums, options, loops and match (emit-coverage-nominal-object-v1); it refuses imports, tasks, channels, try, generic declarations and match inside an expression with E_COVERAGE_UNSUPPORTED; the profiler counts calls, normal exits and failing exits of nominal programs without actors or other hosted parts (emit-profile-nominal-object-v1), without telling a throw from a checked failure; no debugger or tracer probes are emitted",
   "flags": {{"index": "--index-facts-v1 SOURCE.atto UNIT", "coverage": "emit-coverage-object-v1 SOURCE.atto UNIT MAP.json", "profiler": "emit-profile-nominal-object-v1 SOURCE.atto UNIT MAP.json"}},
   "tools": {{
     "index": {{"modes": ["aot"], "level": "L1"}},

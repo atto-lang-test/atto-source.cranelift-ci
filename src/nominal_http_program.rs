@@ -2292,6 +2292,7 @@ fn emit_root(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let text = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -2361,7 +2362,7 @@ fn emit_root(
         array_context,
         array_frame: None,
         actor_heap: None,
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -2519,6 +2520,7 @@ fn emit_serve_lane(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let text = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -2581,7 +2583,7 @@ fn emit_serve_lane(
         array_context,
         array_frame: None,
         actor_heap: None,
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -3852,6 +3854,7 @@ fn emit_actor<'a>(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let actor_text_refs = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -3952,7 +3955,7 @@ fn emit_actor<'a>(
         array_context,
         array_frame: None,
         actor_heap: Some([heap, domain, epoch]),
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -4058,6 +4061,7 @@ fn emit_actor<'a>(
         let serve_callbacks = serve_refs(module, &mut ctx, graph);
         let task_callbacks = task_refs(module, &mut ctx, graph);
         let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+        let counters = graph.counters(module, &mut ctx);
         let text = refs_for_text(module, &mut ctx, texts);
         let mut fbctx = FunctionBuilderContext::new();
         let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -4090,7 +4094,7 @@ fn emit_actor<'a>(
             array_context: None,
             array_frame: None,
             actor_heap: Some(heap),
-            counters: Counters::Refused,
+            counters,
             depth,
             breaks: Vec::new(),
             continues: Vec::new(),
@@ -4528,6 +4532,7 @@ fn emit_task(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let texts = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -4587,7 +4592,7 @@ fn emit_task(
         array_context,
         array_frame: None,
         actor_heap: None,
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -4802,6 +4807,7 @@ pub(super) fn emit_pipe_receive(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let texts = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -4849,7 +4855,7 @@ pub(super) fn emit_pipe_receive(
         array_context: Some(arrays),
         array_frame: None,
         actor_heap: None,
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: vec![],
         continues: vec![],
