@@ -173,7 +173,7 @@ fn index_and_coverage_agree_on_a_loop_over_an_array() {
     let source = "fnc sum(Array<int> xs, int lim): int {
   let int s = 0;
   for (const x of xs) {
-    if x > lim { s = s + x; }
+    if x > lim { set s <- s + x; }
   }
   if s > 3 { return s; }
   return 0;
