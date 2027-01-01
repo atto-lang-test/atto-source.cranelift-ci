@@ -1,8 +1,8 @@
 {
   "version": 1,
   "upstream": {
-    "commit": "bb9e95d45cb4ce9a75d9291cdcf899584f2e941f",
-    "tree": "3c1736420226bf2e50db101d2b45830a2c4d8580"
+    "commit": "9370b0df5849ffa3fae78c703824ed88531ab269",
+    "tree": "4c4d73a16cc3de5bd1b121cfcd8617bc0e8cba70"
   },
   "units": [
     {
@@ -832,6 +832,12 @@
       "output": "stdlib/env.atto",
       "source_sha256": "6328164ac785a5e849277cd567b6f69d8b83072f464efdb2f461efa608129728",
       "output_sha256": "6328164ac785a5e849277cd567b6f69d8b83072f464efdb2f461efa608129728"
+    },
+    {
+      "source": "stdlib/std/fs.atto",
+      "output": "stdlib/std/fs.atto",
+      "source_sha256": "ee50fc245b3e7a4ab02cceb78bbbb8eb305713976ce33ce77db8b993d3a73f1e",
+      "output_sha256": "ee50fc245b3e7a4ab02cceb78bbbb8eb305713976ce33ce77db8b993d3a73f1e"
     },
     {
       "source": "stdlib/std/fs_api_policy.atto",
