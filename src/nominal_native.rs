@@ -556,6 +556,9 @@ impl<'a> FunctionGraph<'a> {
     ) -> Counters<'a, cranelift_codegen::ir::GlobalValue> {
         match self.counters {
             Counters::Skipped => Counters::Skipped,
+            Counters::Sites(list, rows) => {
+                Counters::Sites(module.declare_data_in_func(list, &mut ctx.func), rows)
+            }
             Counters::At(data, order) => {
                 Counters::At(module.declare_data_in_func(data, &mut ctx.func), order)
             }
@@ -653,6 +656,9 @@ enum Counters<'a, T> {
     /// Three call counters for each row, and the row of each function. A
     /// function only sees its own row.
     Calls(T, &'a [Option<u32>]),
+    /// No counters: spawns and sends name their statement. The digest of the
+    /// list of statements, and the row of each site in it.
+    Sites(T, &'a [Option<u32>]),
 }
 /// One past the largest count of a profiler row, so that it means "more".
 const CALLS_MAX: i64 = 1 << 32;
@@ -1844,7 +1850,7 @@ impl Lower<'_, '_> {
             match instr {
                 Instruction::Cover(site) => match self.counters {
                     Counters::Refused => return Err("E_COVERAGE_UNSUPPORTED".into()),
-                    Counters::Skipped | Counters::Calls(..) => {}
+                    Counters::Skipped | Counters::Calls(..) | Counters::Sites(..) => {}
                     Counters::At(block, order) => {
                         let base = self.builder.ins().symbol_value(I64, block);
                         let counter = order[*site as usize];
@@ -2787,6 +2793,26 @@ pub(crate) fn emit_profiled(program: &Program, rows: &[Option<u32>]) -> Result<V
     })
 }
 
+/// The object of a program from `parse_covered` whose spawns and sends tell the
+/// runtime their statement: row `rows[i]` of the list named `digest` for site `i`.
+#[allow(dead_code)] // used by the CLI, not the library build
+pub(crate) fn emit_actor_sites(
+    program: &Program,
+    digest: [u8; 32],
+    rows: &[Option<u32>],
+) -> Result<Vec<u8>, String> {
+    emit_with(program, |module| {
+        let name = "atto_source_mail_sites_v1";
+        let list = module
+            .declare_data(name, Linkage::Local, false, false)
+            .map_err(|e| e.to_string())?;
+        let mut data = DataDescription::new();
+        data.define(digest.into());
+        module.define_data(list, &data).map_err(|e| e.to_string())?;
+        Ok(Counters::Sites(list, rows))
+    })
+}
+
 /// The same object without its counters: exactly the bytes of the plain program.
 #[allow(dead_code)] // used by the CLI, not the library build
 pub(crate) fn emit_uncounted(program: &Program) -> Result<Vec<u8>, String> {
@@ -2911,7 +2937,10 @@ fn emit_with<'a>(
     }
     let operations =
         (hosted && !program.uses_cli).then(|| http_program::operations(program, &reachable));
-    let imports = Imports::declare(&mut module, program, operations.as_ref())?;
+    let mut imports = Imports::declare(&mut module, program, operations.as_ref())?;
+    if let (Counters::Sites(..), Some(mail)) = (counters, &mut imports.mail) {
+        mail.declare_sites(&mut module)?;
+    }
     let mut texts = BTreeMap::new();
     for (index, (text, ())) in literals.into_iter().enumerate() {
         let id = module

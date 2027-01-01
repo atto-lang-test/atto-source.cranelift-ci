@@ -19,7 +19,8 @@ mod cli;
 #[path = "nominal_coverage.rs"]
 mod coverage;
 pub(crate) use coverage::{
-    CallTarget, CoverGuard, CoverSite, Inventory, entry_sites, parse_covered, resolved_calls,
+    CallTarget, CoverGuard, CoverSite, Inventory, actor_sites, entry_sites, parse_covered,
+    resolved_calls,
 };
 #[path = "nominal_nio.rs"]
 mod nio;
@@ -5433,6 +5434,8 @@ struct Checker<'a> {
     /// Parameters to read as owned, only while `infer_kept_parameters` reads
     /// the body.
     owned_parameters: HashSet<usize>,
+    /// The statement being checked, if the source has a plan.
+    site: Option<u32>,
 }
 impl<'d> Checker<'d> {
     fn new(declarations: &'d Declarations, signature: &'d Signature) -> Self {
@@ -5488,6 +5491,7 @@ impl<'d> Checker<'d> {
             checked_rows: HashSet::new(),
             receiver_effects: None,
             owned_parameters: HashSet::new(),
+            site: None,
         }
     }
     /// Check one callable from its formals to its last statement.
@@ -7537,6 +7541,7 @@ impl<'d> Checker<'d> {
             prefix.push(Instruction::Let(slot, value));
         }
         self.actor_member_stack.push(name.to_owned());
+        let enclosing = self.site;
         let previous_effects = self.member_effects.replace(effects);
         let previous_suspend = self.member_suspends.replace(member.suspends);
         let lowered = (|| {
@@ -7555,6 +7560,12 @@ impl<'d> Checker<'d> {
                 ));
             }
             prefix.append(&mut instructions);
+            // The result is part of the last statement.
+            let last = body.iter().rev().find_map(|statement| match statement {
+                Stmt::Cover(site) => Some(*site),
+                _ => None,
+            });
+            self.site = last.or(self.site);
             let value = match result {
                 Some(value) => self
                     .expression_expected(&mut member_scope, &value, Some(result_ty))?
@@ -7569,6 +7580,7 @@ impl<'d> Checker<'d> {
                 TypedValue::plain(result_ty, value)
             })
         })();
+        self.site = enclosing;
         self.member_effects = previous_effects;
         self.member_suspends = previous_suspend;
         self.actor_member_stack.pop();
@@ -8834,6 +8846,16 @@ impl<'d> Checker<'d> {
         scope: &mut Scope,
         body: &[Stmt],
     ) -> Result<(Vec<Instruction>, bool), String> {
+        let enclosing = self.site;
+        let checked = self.statements_in(scope, body);
+        self.site = enclosing;
+        checked
+    }
+    fn statements_in(
+        &mut self,
+        scope: &mut Scope,
+        body: &[Stmt],
+    ) -> Result<(Vec<Instruction>, bool), String> {
         let block_local_start = self.locals;
         let mut result = Vec::new();
         let mut returned = false;
@@ -8876,7 +8898,11 @@ impl<'d> Checker<'d> {
                 next => (None, next),
             };
             let start = result.len();
-            if self.exchange_field(scope, statement, next, &mut result)? {
+            // An exchange belongs to the second statement, as its counter does.
+            let enclosing = self.site;
+            self.site = counter.or(enclosing);
+            let exchange = self.exchange_field(scope, statement, next, &mut result)?;
+            if exchange {
                 exchanged = if let Some(site) = counter {
                     result.insert(start, Instruction::Cover(site));
                     2
@@ -8885,8 +8911,12 @@ impl<'d> Checker<'d> {
                 };
                 continue;
             }
+            self.site = enclosing;
             match statement {
-                Stmt::Cover(site) => result.push(Instruction::Cover(*site)),
+                Stmt::Cover(site) => {
+                    self.site = Some(*site);
+                    result.push(Instruction::Cover(*site));
+                }
                 Stmt::TupleLet(names, value, flavor) => {
                     result.extend(self.destructure(scope, names, value, *flavor)?)
                 }
@@ -9686,6 +9716,7 @@ impl<'d> Checker<'d> {
         for (at, stmt) in self.signature.body.iter().enumerate() {
             // A counter must not decide when the object is allocated.
             if let Stmt::Cover(site) = stmt {
+                self.site = Some(*site);
                 body.push(Instruction::Cover(*site));
                 continue;
             }

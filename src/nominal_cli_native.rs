@@ -519,10 +519,10 @@ impl Lower<'_, '_> {
                 | CliOp::MailSend(..)
                 | CliOp::MailReserve(_)
                 | CliOp::MailRestarted(_)
-                | CliOp::MailStart
+                | CliOp::MailStart(..)
                 | CliOp::MailSlotDrop
                 | CliOp::MailTargets
-                | CliOp::MailBroadcast
+                | CliOp::MailBroadcast(..)
                 | CliOp::MailReport
                 | CliOp::MailStateGet(_)
                 | CliOp::MailStateSet(_)
@@ -640,10 +640,10 @@ impl Lower<'_, '_> {
             | CliOp::MailSend(..)
             | CliOp::MailReserve(_)
             | CliOp::MailRestarted(_)
-            | CliOp::MailStart
+            | CliOp::MailStart(..)
             | CliOp::MailSlotDrop
             | CliOp::MailTargets
-            | CliOp::MailBroadcast
+            | CliOp::MailBroadcast(..)
             | CliOp::MailReport
             | CliOp::MailStateGet(_)
             | CliOp::MailStateSet(_)

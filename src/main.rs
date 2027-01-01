@@ -347,8 +347,9 @@ fn run() -> Result<(), String> {
     if mode == "emit-coverage-object-v1"
         || mode == "emit-coverage-nominal-object-v1"
         || mode == "emit-profile-nominal-object-v1"
+        || mode == "emit-debug-nominal-object-v1"
     {
-        let usage = "emit-coverage-object-v1|emit-coverage-nominal-object-v1|emit-profile-nominal-object-v1 <source.atto> <logical-unit> <new-map.json>";
+        let usage = "emit-coverage-object-v1|emit-coverage-nominal-object-v1|emit-profile-nominal-object-v1|emit-debug-nominal-object-v1 <source.atto> <logical-unit> <new-map.json>";
         let path = std::path::PathBuf::from(argv.next().ok_or(usage)?);
         let unit = argv.next().ok_or(usage)?.into_string().map_err(|_| usage)?;
         let map_path = std::path::PathBuf::from(argv.next().ok_or(usage)?);
@@ -370,6 +371,8 @@ fn run() -> Result<(), String> {
             coverage_v1::emit_nominal(&source, &unit)?
         } else if mode == "emit-profile-nominal-object-v1" {
             coverage_v1::emit_calls(&source, &unit)?
+        } else if mode == "emit-debug-nominal-object-v1" {
+            coverage_v1::emit_actor_sites(&source, &unit)?
         } else {
             coverage_v1::emit(&source, &unit, |functions, named| {
                 if selects_linked_lane(&source, functions, named) {
