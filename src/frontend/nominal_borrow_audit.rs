@@ -212,6 +212,36 @@ impl Audit {
         let loan = self.borrow(owner, mutable);
         self.call_loans.push((owner, loan, false));
     }
+    /// `name.field = value` or a changing method on `name`. Through a loan, the
+    /// use of `name` says it all; an owner is lent for writing for a moment.
+    pub(super) fn write(&mut self, binding: &Binding) {
+        if !self.aliases.contains_key(&binding.index) {
+            let mark = self.call_begin();
+            self.call_borrow(binding.index, true);
+            self.call_end(mark, None, true);
+        }
+    }
+    /// `set name <- value;` for an owner. `source` is the local that `take!`
+    /// moved, if the value is one.
+    pub(super) fn replace(&mut self, binding: &Binding, source: Option<usize>, owned: bool) {
+        if !owned || binding.access != Access::Own || self.aliases.contains_key(&binding.index) {
+            self.unsupported("set of a local that borrows outside bounded ownership observation");
+            return;
+        }
+        let owner = Self::owner(binding.index);
+        self.push(Op::Drop(owner));
+        let moved = source.and_then(|source| {
+            self.pending_moves
+                .iter()
+                .position(|(index, _)| *index == source)
+        });
+        if let Some(at) = moved {
+            let (_, incoming) = self.pending_moves.remove(at);
+            self.push(Op::Move(incoming, owner));
+        } else {
+            self.push(Op::Init(owner));
+        }
+    }
     pub(super) fn call_temporary_borrow(&mut self, mutable: bool) {
         // The source checker has proved a fresh owned nominal temporary
         // with storage in the current region. Its call-local logical
@@ -327,12 +357,16 @@ impl Audit {
         self.current.take()
     }
     pub(super) fn join(&mut self, left: Option<usize>, right: Option<usize>) {
-        if left.is_none() && right.is_none() {
+        self.join_all(&[left, right]);
+    }
+    /// Continue after branches that ended in `ends`; `None` for one that left.
+    pub(super) fn join_all(&mut self, ends: &[Option<usize>]) {
+        if ends.iter().all(Option::is_none) {
             self.current = None;
             return;
         }
         let join = self.block();
-        for from in [left, right].into_iter().flatten() {
+        for from in ends.iter().copied().flatten() {
             self.connect(from, join);
         }
         self.enter(join);
