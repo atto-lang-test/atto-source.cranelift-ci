@@ -543,6 +543,10 @@ pub(super) fn walk_expr(expr: &mut Expr, visit: &mut Visit<'_>) -> Result<(), St
             walk_expr(yes, visit)?;
             walk_expr(no, visit)
         }
+        Expr::Arm(before, value) => {
+            walk_body(before, visit)?;
+            walk_expr(value, visit)
+        }
         Expr::StateGuard(_, _, body, result) => {
             walk_body(body, visit)?;
             result
