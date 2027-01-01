@@ -8012,22 +8012,69 @@ pub fn durable_counter_descriptor(source: &str) -> Result<Vec<u8>, String> {
     }
     expect(
         &mut p,
+        &[Punct(b'-'), Punct(b'>'), Word("void"), Punct(b'{')],
+    )?;
+    // Every actor, durable ones included, reaches its state through handle_state.
+    let mut scan = Parser::new(source)?;
+    let mut seen = [End; 3];
+    while scan.current != End {
+        seen = [seen[1], seen[2], scan.current];
+        if seen == [Word("self"), Punct(b'.'), Word(field)] {
+            return Err(format!(
+                "E_SEALED: actor state '{field}' is reachable only through self.handle_state"
+            ));
+        }
+        scan.next()?;
+    }
+    // One guarded update: self.handle_state(critical-write |s| -> { s.f = s.f + mail.value; });
+    if p.current == Word("self") {
+        expect(&mut p, &[Word("self"), Punct(b'.')])?;
+    }
+    expect(
+        &mut p,
+        &[
+            Word("handle_state"),
+            Punct(b'('),
+            Word("critical"),
+            Punct(b'-'),
+            Word("write"),
+            Punct(b'|'),
+        ],
+    )?;
+    let guard = match p.current {
+        Word(v)
+            if v != field
+                && v != mail
+                && !["self", "handle_state", "critical", "read", "write", "value"].contains(&v) =>
+        {
+            v
+        }
+        _ => return Err(deny()),
+    };
+    expect(&mut p, &[Word(guard), Punct(b'|')])?;
+    if p.current != Punct(b'-') || source.as_bytes().get(p.pos) != Some(&b'>') {
+        return Err(deny());
+    }
+    expect(
+        &mut p,
         &[
             Punct(b'-'),
             Punct(b'>'),
-            Word("void"),
             Punct(b'{'),
-            Word("self"),
+            Word(guard),
             Punct(b'.'),
             Word(field),
             Punct(b'='),
-            Word("self"),
+            Word(guard),
             Punct(b'.'),
             Word(field),
             Punct(b'+'),
             Word(mail),
             Punct(b'.'),
             Word("value"),
+            Punct(b';'),
+            Punct(b'}'),
+            Punct(b')'),
             Punct(b';'),
             Punct(b'}'),
             Word("end"),
