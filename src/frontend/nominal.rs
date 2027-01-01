@@ -1294,6 +1294,10 @@ impl Parser {
                 value = Expr::Index(Box::new(value), Box::new(index));
                 continue;
             }
+            if let Some(owner) = self.variant_owner(&value) {
+                value = owner;
+                continue;
+            }
             if let Some(arguments) = self.call_type_arguments(&value) {
                 value = Expr::Generic(Box::new(value), arguments);
             }
@@ -6626,6 +6630,9 @@ impl<'d> Checker<'d> {
             let value = Self::returned(scope, value);
             return self.expression_expected(scope, &value, expected);
         }
+        if let Some(value) = self.open_variant(scope, expr, expected)? {
+            return Ok(value);
+        }
         if let Some(ty) = expected
             && let Some(value) = self.function_value(scope, expr, ty)?
         {
@@ -7173,6 +7180,9 @@ impl<'d> Checker<'d> {
             && let Some((callee, site)) = inference::open_site(callee)
         {
             return self.open_call(scope, callee, site, args);
+        }
+        if let Some(value) = self.open_variant(scope, expr, None)? {
+            return Ok(value);
         }
         if let Some(value) = self.struct_literal(scope, expr)? {
             return Ok(value);
@@ -10468,7 +10478,9 @@ fn checked_root(
     let mut answers = inference::Answers::default();
     let generic = |unit: &RawUnit| {
         let mut functions = unit.functions.iter();
+        let mut enums = unit.enums.iter();
         functions.any(|function| !function.type_parameters.is_empty())
+            || enums.any(|item| !item.type_parameters.is_empty())
     };
     if !graph.units.iter().any(generic) {
         return pass(graph.units, &answers, Rc::default());

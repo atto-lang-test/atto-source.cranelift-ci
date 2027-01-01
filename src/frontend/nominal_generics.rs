@@ -1,4 +1,4 @@
-//! Generic classes and functions, compiled as one concrete copy per use
+//! Generic classes, interfaces, enums and functions, compiled as one concrete copy per use
 //! (atto-spec generic-callables-v1). The pass runs after linking and before any
 //! declaration is resolved, so the checker only ever sees concrete types.
 //!
@@ -6,7 +6,7 @@
 //! `$unit.<index>.<name>`, which names the same declaration from every file.
 //! A call may leave its type arguments out; `inference` then finds them.
 use super::*;
-use inference::{Answers, Site, Templates};
+use inference::{Answers, Site, Target, Templates};
 
 const MAX_COPIES: usize = 256;
 /// `f<T>` calling `f<Pair<T, T>>` doubles the name of each copy.
@@ -120,6 +120,41 @@ impl Parser {
             }
             if self.eat(">") && self.peek() == "(" {
                 return Some(arguments);
+            }
+            break;
+        }
+        self.at = at;
+        self.targets.truncate(targets);
+        None
+    }
+    /// `Poll<int>` directly before the `.` of a variant. A comparison never
+    /// has a `.` there.
+    pub(super) fn variant_owner(&mut self, owner: &Expr) -> Option<Expr> {
+        let name = match owner {
+            Expr::Name(name) => vec![name.clone()],
+            Expr::Member(module, name) => match module.as_ref() {
+                Expr::Name(module) => vec![module.clone(), name.clone()],
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if self.peek() != "<" {
+            return None;
+        }
+        let (at, targets) = (self.at, self.targets.len());
+        self.at += 1;
+        let mut args = Vec::new();
+        while let Ok(ty) = self.ty(0) {
+            args.push(ty);
+            if args.len() < 4 && self.eat(",") {
+                continue;
+            }
+            if self.eat(">") && self.peek() == "." {
+                return Some(Expr::Type(TypeSyntax {
+                    name,
+                    args,
+                    lifetime: None,
+                }));
             }
             break;
         }
@@ -425,6 +460,7 @@ pub(super) fn walk_expr(expr: &mut Expr, visit: &mut Visit<'_>) -> Result<(), St
 enum Copy {
     Class(RawClass),
     Interface(RawInterface),
+    Enum(enums::RawEnum),
     Function(RawFunction),
 }
 #[derive(Default)]
@@ -438,6 +474,7 @@ struct Expander {
     actors: HashSet<(usize, String)>,
     classes: HashMap<(usize, String), RawClass>,
     interfaces: HashMap<(usize, String), RawInterface>,
+    enums: HashMap<(usize, String), enums::RawEnum>,
     /// By unit, name and parameter count, like every other function.
     functions: HashMap<(usize, String, usize), RawFunction>,
     made: HashSet<(usize, String, Option<usize>)>,
@@ -475,6 +512,10 @@ pub(super) fn expand(units: &mut [RawUnit], answers: &Answers) -> Result<Templat
                 walk_interface(&mut interface, &mut |node| expander.node(index, node))?;
                 units[index].interfaces.push(interface);
             }
+            Copy::Enum(mut item) => {
+                item.types_mut().try_for_each(|ty| expander.ty(index, ty))?;
+                units[index].enums.push(item);
+            }
             Copy::Function(mut function) => {
                 let arity = function.params.len();
                 expander.site = (index, format!("{}/{arity}", function.name), 0);
@@ -485,6 +526,7 @@ pub(super) fn expand(units: &mut [RawUnit], answers: &Answers) -> Result<Templat
     }
     let mut templates = expander.templates;
     templates.functions = expander.functions;
+    templates.enums = expander.enums;
     Ok(templates)
 }
 
@@ -501,10 +543,13 @@ impl Expander {
             self.types.insert(key(&interface.name), interface.public);
         }
         unit.interfaces = plain;
-        for item in &unit.enums {
-            let (name, public) = item.export();
-            self.types.insert(key(name), public);
+        let (generic_enums, plain): (Vec<_>, Vec<_>) = std::mem::take(&mut unit.enums)
+            .into_iter()
+            .partition(|item| !item.type_parameters.is_empty());
+        for item in &plain {
+            self.types.insert(key(&item.name), item.public);
         }
+        unit.enums = plain;
         for actor in &unit.actors {
             self.actors.insert(key(&actor.name));
         }
@@ -544,6 +589,20 @@ impl Expander {
             parameters.extend(interface.type_parameters.iter().cloned());
             self.interfaces.insert(key, interface);
         }
+        for item in generic_enums {
+            let key = key(&item.name);
+            if RESERVED.contains(&item.name.as_str())
+                || self.types.contains_key(&key)
+                || self.actors.contains(&key)
+                || self.classes.contains_key(&key)
+                || self.interfaces.contains_key(&key)
+                || self.enums.contains_key(&key)
+            {
+                return Err(error(format!("E_DUPLICATE: generic enum {}", item.name)));
+            }
+            parameters.extend(item.type_parameters.iter().cloned());
+            self.enums.insert(key, item);
+        }
         let (generic, plain): (Vec<_>, Vec<_>) = std::mem::take(&mut unit.functions)
             .into_iter()
             .partition(|function| !function.type_parameters.is_empty());
@@ -569,6 +628,7 @@ impl Expander {
                 || self.actors.contains(&key)
                 || self.classes.contains_key(&key)
                 || self.interfaces.contains_key(&key)
+                || self.enums.contains_key(&key)
             {
                 return Err(error(format!(
                     "E_GENERIC: type parameter {name} is also a declared type"
@@ -581,8 +641,43 @@ impl Expander {
         match node {
             Node::Type(ty) => self.ty(unit, ty),
             Node::Expr(Expr::Call(callee, arguments)) => self.callee(unit, callee, arguments.len()),
+            Node::Expr(Expr::Member(owner, _)) => self.variant(unit, owner),
             Node::Expr(_) | Node::Place(_) => Ok(()),
         }
+    }
+    /// `Poll.Ready` where `Poll` is generic. Its type arguments follow from the
+    /// type that is expected there, or from the fields.
+    fn variant(&mut self, unit: usize, owner: &mut Expr) -> Result<(), String> {
+        let path = match owner {
+            Expr::Name(name) => vec![name.clone()],
+            Expr::Member(module, name) => match module.as_ref() {
+                Expr::Name(module) => vec![module.clone(), name.clone()],
+                _ => return Ok(()),
+            },
+            _ => return Ok(()),
+        };
+        let Some(key) = self
+            .place(unit, &path)
+            .filter(|key| self.enums.contains_key(key))
+        else {
+            return Ok(());
+        };
+        let site = self.site.clone();
+        self.site.2 += 1;
+        if let Some(arguments) = self.answers.get(&site) {
+            let mut ty = TypeSyntax {
+                name: path,
+                args: arguments.clone(),
+                lifetime: None,
+            };
+            self.ty(unit, &mut ty)?;
+            *owner = Expr::Type(ty);
+            return Ok(());
+        }
+        self.templates.sites.push((site, Target::Enum(key)));
+        let written = std::mem::replace(owner, Expr::Int(0));
+        *owner = inference::open_callee(written, self.templates.sites.len() - 1);
+        Ok(())
     }
     /// The unit and name of `name` or `import.name`, as written in `unit`.
     fn place(&self, unit: usize, path: &[String]) -> Option<(usize, String)> {
@@ -624,6 +719,22 @@ impl Expander {
                     Ok(())
                 })?;
                 self.queue.push_back((key.0, Copy::Interface(interface)));
+            }
+            *ty = placed(key.0, name);
+            return Ok(());
+        }
+        if let Some(item) = self.enums.get(&key) {
+            if !self.reaches(key.0, &key.1, unit) && !item.public {
+                return Err(error(format!("private enum {}", item.name)));
+            }
+            let mut item = item.clone();
+            let (name, arguments) = self.bind(unit, &key.1, &item.type_parameters, &ty.args)?;
+            if self.is_new((key.0, name.clone(), None))? {
+                self.remember(&key, &name, &item.type_parameters, &arguments);
+                item.name.clone_from(&name);
+                item.type_parameters.clear();
+                item.types_mut().for_each(|ty| substitute(ty, &arguments));
+                self.queue.push_back((key.0, Copy::Enum(item)));
             }
             *ty = placed(key.0, name);
             return Ok(());
@@ -696,7 +807,7 @@ impl Expander {
             let Some(found) = self.answers.get(&site) else {
                 self.templates
                     .sites
-                    .push((site, (owner, name.clone(), arity)));
+                    .push((site, Target::Function((owner, name.clone(), arity))));
                 let call = std::mem::replace(callee, Expr::Int(0));
                 *callee = inference::open_callee(call, self.templates.sites.len() - 1);
                 return Ok(());

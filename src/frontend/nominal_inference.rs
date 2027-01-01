@@ -42,13 +42,20 @@ const SIMPLE: &[&str] = &[
     "SelectResult",
 ];
 
+/// What an open site uses: a function with its parameter count, or an enum.
+pub(super) enum Target {
+    Function((usize, String, usize)),
+    Enum(Named),
+}
+
 /// What the checker needs to know about the generic declarations.
 #[derive(Default)]
 pub(super) struct Templates {
     pub(super) functions: HashMap<(usize, String, usize), RawFunction>,
-    /// The generic class or interface behind each copy, and its arguments.
+    pub(super) enums: HashMap<Named, enums::RawEnum>,
+    /// The generic class, interface or enum behind each copy, and its arguments.
     pub(super) origins: HashMap<Named, (Named, Vec<TypeSyntax>)>,
-    pub(super) sites: Vec<(Site, (usize, String, usize))>,
+    pub(super) sites: Vec<(Site, Target)>,
     /// Arguments of `T: Eq` parameters, with the declaration that asks.
     pub(super) equalities: Vec<(String, TypeSyntax)>,
 }
@@ -253,6 +260,12 @@ impl Declarations {
             None => syntax,
         })
     }
+    /// Whether `path`, written in `unit`, names the generic enum behind `ty`.
+    pub(super) fn copies_enum(&self, ty: Ty, unit: usize, path: &[String]) -> bool {
+        let copy = self.declared(ty);
+        let origin = copy.and_then(|copy| self.templates.origins.get(&copy));
+        origin.is_some_and(|(origin, _)| Some(origin) == self.generic_named(unit, path).as_ref())
+    }
     /// `T: Eq` takes the types that `eq` compares by value.
     pub(super) fn check_equalities(&self) -> Result<(), String> {
         for (name, ty) in &self.templates.equalities {
@@ -299,7 +312,9 @@ impl Checker<'_> {
             return self.call(scope, callee, args, false);
         }
         let declarations = self.declarations;
-        let (site, key) = &declarations.templates.sites[site];
+        let (site, Target::Function(key)) = &declarations.templates.sites[site] else {
+            return Err(error("a generic enum is not a function"));
+        };
         let function = &declarations.templates.functions[key];
         let mut known = Known {
             owner: key.0,
@@ -370,6 +385,152 @@ impl Checker<'_> {
         } else {
             TypedValue::plain(ty, Value::Int(0))
         })
+    }
+}
+/// `Poll.Ready`, `Poll.Count(7)` or `Poll.Ready { value: 7 }` with an open
+/// owner: the name before the variant, its site, the variant and its fields.
+type OpenVariant<'a> = (&'a Expr, usize, &'a str, Vec<(Option<&'a str>, &'a Expr)>);
+fn open_variant(expr: &Expr) -> Option<OpenVariant<'_>> {
+    let (path, fields) = match expr {
+        Expr::Member(..) => (expr, vec![]),
+        Expr::Call(callee, args) => (
+            callee.as_ref(),
+            args.iter().map(|arg| (None, arg)).collect(),
+        ),
+        Expr::Variant(callee, fields) => (
+            callee.as_ref(),
+            fields
+                .iter()
+                .map(|(name, value)| (Some(name.as_str()), value))
+                .collect(),
+        ),
+        _ => return None,
+    };
+    let Expr::Member(owner, variant) = path else {
+        return None;
+    };
+    let (owner, site) = open_site(owner)?;
+    Some((owner, site, variant, fields))
+}
+/// `expr` as it was written, before its owner became an open site.
+fn closed_variant(expr: &Expr) -> Expr {
+    match expr {
+        Expr::Member(owner, name) => {
+            let owner = open_site(owner).map_or(owner.as_ref(), |(owner, _)| owner);
+            Expr::Member(Box::new(owner.clone()), name.clone())
+        }
+        Expr::Call(callee, args) => Expr::Call(Box::new(closed_variant(callee)), args.clone()),
+        Expr::Variant(callee, fields) => {
+            Expr::Variant(Box::new(closed_variant(callee)), fields.clone())
+        }
+        expr => expr.clone(),
+    }
+}
+
+impl Checker<'_> {
+    /// A variant of a generic enum that waits for its type arguments. The
+    /// expected type decides; without one, the fields do. This pass is not kept.
+    pub(super) fn open_variant(
+        &mut self,
+        scope: &mut Scope,
+        expr: &Expr,
+        expected: Option<Ty>,
+    ) -> Result<Option<TypedValue>, String> {
+        let Some((owner, site, variant, given)) = open_variant(expr) else {
+            return Ok(None);
+        };
+        let root = match owner {
+            Expr::Member(module, _) => module.as_ref(),
+            owner => owner,
+        };
+        if matches!(root, Expr::Name(name) if scope.contains_key(name)) {
+            return self.expression(scope, &closed_variant(expr)).map(Some);
+        }
+        let declarations = self.declarations;
+        let (site, Target::Enum(key)) = &declarations.templates.sites[site] else {
+            return Err(error("a generic function has no variants"));
+        };
+        let item = &declarations.templates.enums[key];
+        let fields = item
+            .fields(variant)
+            .ok_or_else(|| error(format!("unknown enum variant {variant}")))?;
+        let mut known = Known {
+            owner: key.0,
+            parameters: &item.type_parameters,
+            types: HashMap::new(),
+        };
+        let wanted = expected.and_then(|ty| declarations.arguments_of(ty, key));
+        for (parameter, ty) in item
+            .type_parameters
+            .iter()
+            .zip(wanted.into_iter().flatten())
+        {
+            known.types.insert(&parameter.name, ty);
+        }
+        let mut problem = None;
+        let mut waiting = given;
+        // A field may need what a later one says, so go on while that helps.
+        loop {
+            let before = waiting.len();
+            let mut left = Vec::new();
+            for (field, value) in waiting {
+                let (_, pattern) = fields
+                    .iter()
+                    .find(|(name, _)| name.as_deref() == field)
+                    .ok_or_else(|| error(format!("E_TYPE: enum variant {variant} field")))?;
+                let wanted = declarations.close(&known, pattern);
+                let mut attempt = scope.clone();
+                match self.expression_expected(&mut attempt, value, wanted) {
+                    Ok(found) => {
+                        *scope = attempt;
+                        declarations.learn(&mut known, pattern, found.ty);
+                    }
+                    Err(message) => {
+                        problem = Some(message);
+                        left.push((field, value));
+                    }
+                }
+            }
+            if left.is_empty() || left.len() == before {
+                break;
+            }
+            waiting = left;
+        }
+        let mut answer = Vec::new();
+        for parameter in &item.type_parameters {
+            let ty = known
+                .types
+                .get(parameter.name.as_str())
+                .and_then(|ty| declarations.written(*ty))
+                .ok_or_else(|| {
+                    let reason = problem
+                        .as_ref()
+                        .map_or(String::new(), |message| format!(" ({message})"));
+                    error(format!(
+                        "E_GENERIC: write the type arguments, as in {}<...>.{variant}; {} does not follow from the expected type or the fields{reason}",
+                        key.1, parameter.name
+                    ))
+                })?;
+            answer.push(ty);
+        }
+        declarations.found.borrow_mut().insert(site.clone(), answer);
+        let whole = TypeSyntax {
+            name: vec![key.1.clone()],
+            args: item
+                .type_parameters
+                .iter()
+                .map(|parameter| TypeSyntax {
+                    name: vec![parameter.name.clone()],
+                    args: Vec::new(),
+                    lifetime: None,
+                })
+                .collect(),
+            lifetime: None,
+        };
+        let ty = declarations
+            .close(&known, &whole)
+            .ok_or_else(|| error(format!("{} has no copy for these types yet", key.1)))?;
+        Ok(Some(TypedValue::plain(ty, Value::Int(0))))
     }
 }
 /// The argument without the words that lend, move or copy it.
