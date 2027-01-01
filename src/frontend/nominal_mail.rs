@@ -977,18 +977,21 @@ impl Checker<'_> {
         vec![Instruction::If(restarted, vec![], code)]
     }
     /// `mail.value` and `mail.sequence`; the token itself is not a value.
+    /// A receive owns its message, so `take! mail.value` moves it out.
     pub(super) fn mail_member(
         &mut self,
-        scope: &Scope,
+        scope: &mut Scope,
         receiver: &Expr,
         name: &str,
+        take: bool,
     ) -> Result<Option<TypedValue>, String> {
         let Expr::Name(local) = receiver else {
             return Ok(None);
         };
-        if scope.get(local).is_none_or(|b| b.ty != Ty::MailToken) {
+        let Some(binding) = scope.get(local).filter(|b| b.ty == Ty::MailToken) else {
             return Ok(None);
-        }
+        };
+        let moved = binding.moved_fields.contains(&0);
         let mail = self.mail_actor().expect("mail token outside its actor");
         match name {
             "value" => {
@@ -996,6 +999,26 @@ impl Checker<'_> {
                     [message] => *message,
                     members => self.union_type(members),
                 };
+                if moved {
+                    return Err(error("use after move: mail.value was taken"));
+                }
+                if take {
+                    if !ty.owner() || matches!(ty, Ty::Union(_)) {
+                        return Err(error("take! mail.value requires one message class"));
+                    }
+                    if self.capture_limit.is_some() {
+                        return Err(error("a task cannot take the mail of its receive"));
+                    }
+                    if self.temporary_loans.contains(&0) || scope.values().any(|b| b.borrows(0)) {
+                        return Err(error(
+                            "E_BORROW: take requires an owner without any active loans",
+                        ));
+                    }
+                    let binding = scope.get_mut(local).expect("checked mail");
+                    binding.moved_fields.insert(0);
+                    self.record_exceptional_ownership(scope);
+                    return Ok(Some(TypedValue::owned(ty, Value::Local(0))));
+                }
                 let mut value = TypedValue::borrowed(ty, Value::Local(0));
                 if ty.owner() {
                     self.temporary_loans.insert(0);

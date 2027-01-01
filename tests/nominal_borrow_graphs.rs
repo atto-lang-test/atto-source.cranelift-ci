@@ -28,7 +28,13 @@ fn records(bodies: &[&str]) -> Vec<String> {
     command.arg("--emit-borrow-report");
     for (index, body) in bodies.iter().enumerate() {
         let path = dir.join(format!("{index}.atto"));
-        std::fs::write(&path, format!("{COMMON}pub fnc main(): int {{ {body} }}")).unwrap();
+        let kind = if body.contains("await") {
+            "susp fnc"
+        } else {
+            "fnc"
+        };
+        let source = format!("{COMMON}pub {kind} main(): int {{ {body} }}");
+        std::fs::write(&path, source).unwrap();
         command.arg(path);
     }
     let run = command
@@ -158,4 +164,24 @@ fn what_the_recorder_does_not_know_has_no_graph() {
         assert!(!record.contains("\"mir\":"), "{record}");
         assert!(record.contains("\"mirUnavailable\":"), "{record}");
     }
+}
+
+#[test]
+fn a_sent_object_is_moved() {
+    let sink = "define actor Sink as receive(ActorMail<Box> mail): void { return; } end ";
+    let body = |rest: &str| format!("{rest} return 0; }} {sink} fnc unused(): int {{ return 0;");
+    let (moved, used, loan) = (
+        body("val sink = await spawn Sink(); let a = new Box(); sink.send(take! a);"),
+        body("val sink = await spawn Sink(); let a = new Box(); sink.send(take! a); show(a);"),
+        body("val sink = await spawn Sink(); let a = new Box(); sink.send(a);"),
+    );
+    let records = records(&[&moved, &used, &loan]);
+    for record in &records[..2] {
+        let operations = operations(record).concat();
+        assert!(operations.contains(&"Move"), "{record}");
+    }
+    assert!(records[0].contains("\"verdict\":\"accept\""));
+    assert!(records[1].contains("\"code\":\"E_MOVED\""));
+    // The compiler wants `take!` here, which a graph cannot say.
+    assert!(!records[2].contains("\"mir\":"), "{}", records[2]);
 }

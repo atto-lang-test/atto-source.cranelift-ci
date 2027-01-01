@@ -73,6 +73,8 @@ mod migration;
 #[path = "nominal_namespace.rs"]
 mod namespace;
 pub(crate) use namespace::{published_names, shared_names};
+#[path = "nominal_pair.rs"]
+mod pair;
 #[path = "nominal_stream.rs"]
 mod stream;
 #[path = "nominal_targets.rs"]
@@ -203,7 +205,7 @@ fn lex_at(source: &str) -> Result<(Vec<String>, Vec<usize>), String> {
         } else if source[at..].starts_with(">>>") || source[at..].starts_with("<<<") {
             at += 3;
         } else if [
-            "->", "<-", "=>", "==", "!=", "<=", ">=", "&&", "||", "++", "|>", "^^",
+            "->", "<-", "=>", "==", "!=", "<=", ">=", "&&", "||", "++", "|>", "^^", ":=",
         ]
         .iter()
         .any(|op| source[at..].starts_with(op))
@@ -618,6 +620,9 @@ struct RawUnit {
     /// An imported namespace, which holds only names that its importer may use:
     /// declarations of files in `named`, and no own ones.
     facade: bool,
+    pairs: pair::Use,
+    /// Brought along by the compiler. It does not count as a file of the program.
+    built_in: bool,
     /// The words of the source, until its imports are bound.
     words: HashSet<String>,
     provider: Option<cli::Provider>,
@@ -1050,6 +1055,9 @@ impl Parser {
     fn expr(&mut self, precedence: u8, depth: usize) -> Result<Expr, String> {
         if depth > MAX_DEPTH {
             return Err(error("expression nesting limit"));
+        }
+        if precedence == 0 && self.at_pair() {
+            return self.pair(depth);
         }
         let mut root = self.at;
         // `handle_state(...)` and `self.handle_state(...)` are one intrinsic.
@@ -1713,6 +1721,11 @@ impl Parser {
             self.need(")")?;
             self.need("=")?;
             return Ok(Stmt::TupleLet(names, self.expr(0, 0)?, flavor));
+        }
+        if self.at_pair() {
+            let name = self.name()?;
+            let value = self.pair_value(name.clone(), 0)?;
+            return Ok(Stmt::Let(name, None, value, flavor));
         }
         let annotation = self.tokens.get(self.at + 1).map(String::as_str);
         let (name, ty) = match annotation {
@@ -3060,6 +3073,8 @@ impl Parser {
             named: namespace::Named::default(),
             reexports,
             facade: false,
+            pairs: self.pair_use(),
+            built_in: false,
             words: std::mem::take(&mut self.words),
             provider: None,
         };
@@ -4752,7 +4767,7 @@ impl Declarations {
                 || function.suspends
                 || function.static_method
                 || function.name == "main"
-                || self.units.len() != 1
+                || self.files() != 1
                 || self.units[unit].module.is_some()
                 || function.name.starts_with('$')
                 || (owner.is_none() && function.public != Visibility::Private)
@@ -4771,7 +4786,7 @@ impl Declarations {
             || function.suspends
             || function.static_method
             || function.name == "main"
-            || self.units.len() != 1
+            || self.files() != 1
             || self.units[unit].module.is_some()
             || function.name.starts_with('$')
         {
@@ -5091,7 +5106,7 @@ impl Declarations {
             || function.routine
             || function.suspends
             || function.static_method
-            || self.units.len() != 1
+            || self.files() != 1
             || self.units[unit].module.is_some()
         {
             return Err(error(
@@ -5177,6 +5192,10 @@ impl Declarations {
         Ok(())
     }
 
+    /// How many files the program has.
+    fn files(&self) -> usize {
+        self.units.iter().filter(|unit| !unit.built_in).count()
+    }
     // A default nominal initializer must construct a fresh owner each
     // time. The bounded single-file profile admits only a zero-argument
     // implicit constructor and a finite acyclic default-initializer graph.
@@ -5189,7 +5208,7 @@ impl Declarations {
         if verified.contains(&class_id) {
             return Ok(());
         }
-        if self.units.len() != 1 || visiting.len() >= MAX_DEPTH || !visiting.insert(class_id) {
+        if self.files() != 1 || visiting.len() >= MAX_DEPTH || !visiting.insert(class_id) {
             return Err(error(
                 "E_DEFAULT_INITIALIZER: nominal default requires a finite single-file construction graph",
             ));
@@ -5395,6 +5414,13 @@ impl Declarations {
                         init: field.init,
                     });
                 }
+                for field in &mut fields {
+                    if let (Ty::Enum(_) | Ty::Data(_) | Ty::Owning(_), Some(init)) =
+                        (field.ty, &field.init)
+                    {
+                        field.init = Some(result.default_variant(unit, init, field.ty)?);
+                    }
+                }
                 result.check_stored_fields(id, &fields)?;
                 result.classes[id].fields = fields;
             }
@@ -5419,7 +5445,9 @@ impl Declarations {
                         }
                         Expr::Bool(_) => Ty::Bool,
                         Expr::Text(_) => Ty::Text,
-                        Expr::Member(..) if matches!(field.ty, Ty::Enum(_)) => field.ty,
+                        _ if matches!(field.ty, Ty::Enum(_) | Ty::Data(_) | Ty::Owning(_)) => {
+                            field.ty
+                        }
                         Expr::Name(name) if name == "None" && matches!(field.ty, Ty::Option(_)) => {
                             field.ty
                         }
@@ -6406,7 +6434,11 @@ impl<'d> Checker<'d> {
             Expr::Name(name) if matches!(formal.ty, Ty::Function(_)) => scope.contains_key(name),
             Expr::Member(..) if matches!(formal.ty, Ty::Function(_)) => false,
             Expr::Name(name) => name != "None",
-            Expr::Member(..) | Expr::Index(..) => true,
+            // `Tree.Leaf` is a fresh value too, also while its type arguments are open.
+            Expr::Member(owner, _) => {
+                inference::open_site(owner).is_none() && !self.names_variant(scope, arg)
+            }
+            Expr::Index(..) => true,
             Expr::Prefix(op, _) => op == "borrow!",
             _ => false,
         };
@@ -7769,12 +7801,24 @@ impl<'d> Checker<'d> {
         self.expression_context(scope, expr, false)
     }
 
-    /// `name.method()` on a local object. The receiver is the only loan.
-    fn calls_own_method(scope: &Scope, callee: &Expr, args: &[Expr]) -> bool {
-        args.is_empty()
-            && matches!(callee, Expr::Member(receiver, _)
-                if matches!(receiver.as_ref(), Expr::Name(name)
-                    if scope.get(name).is_some_and(|local| matches!(local.ty, Ty::Class(_)))))
+    /// Does the ownership graph show this method call in full? `name.method()`
+    /// on a local object lends only the receiver. `name.send(value)` lends
+    /// nothing, and the value is a move, a new object or plain data.
+    fn records_method(scope: &Scope, callee: &Expr, args: &[Expr]) -> bool {
+        let Expr::Member(receiver, method) = callee else {
+            return false;
+        };
+        let Expr::Name(name) = receiver.as_ref() else {
+            return false;
+        };
+        match (scope.get(name).map(|local| local.ty), args) {
+            (Some(Ty::Class(_)), []) => true,
+            (Some(Ty::ActorRef(_)), [Expr::Name(value)]) => {
+                method == "send" && scope.get(value).is_some_and(|value| !value.ty.owner())
+            }
+            (Some(Ty::ActorRef(_)), [_]) => method == "send",
+            _ => false,
+        }
     }
     // Only the syntactically direct operand of await may retain a shared
     // loan during a suspending helper call. Recursive expression evaluation
@@ -7799,6 +7843,7 @@ impl<'d> Checker<'d> {
                     | Expr::Prefix(..)
                     | Expr::Binary(..)
                     | Expr::Task(..)
+                    | Expr::Spawn(..)
             ) {
                 audit.unsupported("expression outside bounded ownership observation");
             }
@@ -7813,7 +7858,7 @@ impl<'d> Checker<'d> {
             if let Expr::Call(callee, args) = expr
                 && !matches!(callee.as_ref(), Expr::Name(_))
                 && !matches!(callee.as_ref(), Expr::Member(receiver, method) if matches!(receiver.as_ref(), Expr::Name(name) if name == "process") && method == "sleep_async")
-                && !Self::calls_own_method(scope, callee, args)
+                && !Self::records_method(scope, callee, args)
             {
                 audit.unsupported("call outside bounded ownership observation");
             }
@@ -7969,7 +8014,7 @@ impl<'d> Checker<'d> {
                 if let Some(value) = self.old_state(receiver, name) {
                     return Ok(value);
                 }
-                if let Some(value) = self.mail_member(scope, receiver, name)? {
+                if let Some(value) = self.mail_member(scope, receiver, name, false)? {
                     return Ok(value);
                 }
                 if let Some((index, ty, mutable)) = self.state_member(receiver, name)? {
@@ -8261,22 +8306,9 @@ impl<'d> Checker<'d> {
                                 self.uses_arrays = true;
                                 TypedValue::owned(field.ty, Value::ArrayNew(Vec::new()))
                             }
-                            Expr::New(..) if matches!(field.ty, Ty::Class(_)) => {
-                                self.expression(scope, &initial)?
-                            }
-                            Expr::Int(_) | Expr::Bool(_) | Expr::Text(_) | Expr::ChannelNew(..) => {
-                                self.expression(scope, &initial)?
-                            }
-                            // Declaration checking admits only `None`.
-                            Expr::Name(_) => {
-                                self.expression_expected(scope, &initial, Some(field.ty))?
-                            }
-                            Expr::Prefix(ref op, ref operand)
-                                if op == "-" && matches!(operand.as_ref(), Expr::Int(_)) =>
-                            {
-                                self.expression(scope, &initial)?
-                            }
-                            _ => return Err(error("unsupported default field initializer")),
+                            // It has also admitted only literals, `None`, channels,
+                            // variants of an enum and objects of the same file.
+                            _ => self.expression_expected(scope, &initial, Some(field.ty))?,
                         }
                     } else {
                         self.expression_expected(
@@ -8358,6 +8390,11 @@ impl<'d> Checker<'d> {
                 "take!" => {
                     if let Expr::Member(receiver, name) = operand.as_ref()
                         && let Some(value) = self.pipe_mail_member(scope, receiver, name, true)?
+                    {
+                        return Ok(value);
+                    }
+                    if let Expr::Member(receiver, name) = operand.as_ref()
+                        && let Some(value) = self.mail_member(scope, receiver, name, true)?
                     {
                         return Ok(value);
                     }
@@ -9706,11 +9743,12 @@ impl<'d> Checker<'d> {
                 continue;
             }
             arrow::check_round(name, original, next, before)?;
-            // A taken target list is no owner, but its name ended as well.
+            // A taken target list is no owner, but its name ended as well, and so
+            // did the value of mail that was taken.
             if next.moved && !original.moved
+                || next.moved_fields != original.moved_fields
                 || original.ty.owner()
                     && (next.moved != original.moved
-                        || next.moved_fields != original.moved_fields
                         || next.task_result_consumed != original.task_result_consumed)
             {
                 if let Some(audit) = &mut self.audit {
@@ -10940,7 +10978,9 @@ impl<'d> Checker<'d> {
                 }
                 Stmt::Eval(value) => {
                     let value = self.expression(scope, value)?;
+                    // The answer to a send has no name and holds no loan.
                     if value.ty.owner()
+                        && value.ty != self.declarations.result_type(Ty::SendAck, Ty::SendError)
                         && let Some(audit) = &mut self.audit
                     {
                         audit.unsupported(
@@ -11282,6 +11322,7 @@ fn checked_root(
         graph.leave_out_unused(root_id);
     }
     graph.share_modules();
+    graph.add_pairs()?;
     let mut pass = |units, answers: &_, found| {
         checked_units(
             units,
