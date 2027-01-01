@@ -9,7 +9,6 @@ const UNSUPPORTED: [&str; 2] = [
     // Units of measure exist only in the scalar compiler.
     "core/measure",
     // Reads the environment through a runtime function that is missing here.
-    "std/env",
 ];
 
 fn check(source: &str) -> Output {
