@@ -466,3 +466,37 @@ fn a_program_holds_only_what_it_uses() {
     let spawn = "val w = spawn x.Worker(); w.send(2); return 0;";
     assert!(object(large, spawn).len() > object(large, main).len());
 }
+
+#[test]
+fn files_of_the_library_still_see_each_other() {
+    let files = [
+        (
+            "src/lib.atto",
+            "export pub fnc deep from './deep/d.atto';
+             pub fnc total(): int { return helper() + new Part(2).n; }",
+        ),
+        (
+            "src/b.atto",
+            "use default namespace;
+             fnc helper(): int { return 30; }
+             define class Part as pub val int n; end",
+        ),
+        (
+            "src/deep/d.atto",
+            "pub fnc deep(): int { return near() + 1; }",
+        ),
+        ("src/deep/e.atto", "fnc near(): int { return 6; }"),
+    ];
+    for (main, expected) in [
+        ("return x.total();", 32),
+        ("return x.deep();", 7),
+        ("return x.total() + x.deep();", 39),
+    ] {
+        let source = format!(
+            "import default as x from pkg '@acme.bar.baz';\npub fnc main(): int {{ {main} }}"
+        );
+        let object = compile(&source, &[("default", "src/lib.atto")], &files);
+        let object = object.unwrap_or_else(|error| panic!("{main}: {error}"));
+        assert_eq!(run_object(object), Some(expected), "{main}");
+    }
+}
