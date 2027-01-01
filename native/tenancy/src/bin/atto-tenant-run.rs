@@ -1,6 +1,6 @@
 //! Compiles an `.atto` file and runs one of its actors in a tenant VM inside this process.
 //! The .NET and Java compilers have the same command, with the same arguments and the same output.
-use atto_tenancy::{CallError, End, GuestTrust, TenantVmHost};
+use atto_tenancy::{ActorTypes, CallError, End, GuestTrust, TenantVmHost};
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,8 @@ const USAGE: &str =
 Compiles FILE.atto, starts one of its actors in a tenant VM and sends it the messages in order. Prints one line for
 each answer and then how the tenant ended. Only for code that you have reviewed: untrusted tenants are not allowed yet.
 
-  MESSAGE             an integer, or empty, or bytes:N for N zero bytes
+  MESSAGE             an integer, or empty, or bytes:N for N zero bytes. JSON if the actor takes typed messages, and
+                      init:[...] for the actor's arguments, which come first
   --kind N            which actor, in source order from 0 (0); the program's main comes after its actors
   --deadline-ms N     CPU time for one message (1000)
   --lower-guest FILE  the build tool from atto-source.llvm, tools/tenant-vm/lower-guest (atto-lower-guest)
@@ -22,20 +23,43 @@ Exit status: 0 every message was answered, 1 one was not, 2 wrong arguments, 3 t
 
 struct Options {
     file: String,
-    messages: Vec<Vec<u8>>,
+    messages: Vec<String>,
     kind: u32,
     deadline: Duration,
     lower_guest: String,
     lower_options: Vec<String>,
 }
 
-fn message(text: &str) -> Result<Vec<u8>, String> {
-    let bad = || format!("not a message: {text}");
-    match text.strip_prefix("bytes:") {
-        Some(length) => Ok(vec![0; length.parse::<u16>().map_err(|_| bad())?.into()]),
-        None if text == "empty" => Ok(Vec::new()),
-        None => Ok(text.parse::<i64>().map_err(|_| bad())?.to_le_bytes().into()),
+enum Failure {
+    /// Exit status 2.
+    Arguments(String),
+    /// Exit status 3.
+    Refused(String),
+}
+fn refused(why: impl ToString) -> Failure {
+    Failure::Refused(why.to_string())
+}
+
+fn message(types: Option<&ActorTypes>, kind: u32, text: &str) -> Result<Vec<u8>, Failure> {
+    let bad = |why: &str| Failure::Arguments(format!("not a message: {text}{why}"));
+    if text == "empty" {
+        return Ok(Vec::new());
     }
+    if let Some(length) = text.strip_prefix("bytes:") {
+        return Ok(vec![0; length.parse::<u16>().map_err(|_| bad(""))?.into()]);
+    }
+    let Some(types) = types else {
+        return Ok(text
+            .parse::<i64>()
+            .map_err(|_| bad(""))?
+            .to_le_bytes()
+            .into());
+    };
+    match text.strip_prefix("init:") {
+        Some(arguments) => types.arguments(kind, arguments),
+        None => types.message(kind, text),
+    }
+    .map_err(|why| bad(&format!("\n{why}")))
 }
 
 impl Options {
@@ -57,7 +81,7 @@ impl Options {
             if !argument.starts_with("--") {
                 match file {
                     None => file = Some(argument),
-                    Some(_) => options.messages.push(message(&argument)?),
+                    Some(_) => options.messages.push(argument),
                 }
                 continue;
             }
@@ -108,8 +132,8 @@ impl Drop for Folder {
     }
 }
 
-/// Builds the guest and returns its library and SHA-256.
-fn build(options: &Options, out: &Path) -> Result<(String, String), String> {
+/// Builds the guest and returns its library and SHA-256, and its types if it has typed messages.
+fn build(options: &Options, out: &Path) -> Result<(String, String, Option<ActorTypes>), String> {
     let tool = &options.lower_guest;
     let status = Command::new(tool)
         .arg(&options.file)
@@ -137,37 +161,53 @@ fn build(options: &Options, out: &Path) -> Result<(String, String), String> {
     let library = library
         .to_str()
         .ok_or("the temporary folder is not UTF-8")?;
-    Ok((library.into(), sha256))
+    let types = match std::fs::read_to_string(out.join("actors.json")) {
+        Ok(actors) => Some(ActorTypes::read(&actors, &sha256).map_err(|why| why.to_string())?),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("cannot read actors.json: {error}")),
+    };
+    Ok((library.into(), sha256, types))
 }
 
-fn describe(outcome: Result<Vec<u8>, CallError>) -> String {
-    match outcome {
-        Ok(reply) => match <[u8; 8]>::try_from(reply.as_slice()) {
+fn describe(types: Option<&ActorTypes>, kind: u32, outcome: Result<Vec<u8>, CallError>) -> String {
+    match (outcome, types) {
+        (Err(error), _) => error.status.to_string(),
+        (Ok(reply), Some(_)) if reply.is_empty() => "empty".into(),
+        (Ok(reply), Some(types)) => types
+            .reply(kind, &reply)
+            .unwrap_or_else(|why| format!("{} bytes: {why}", reply.len())),
+        (Ok(reply), None) => match <[u8; 8]>::try_from(reply.as_slice()) {
             Ok(bytes) => i64::from_le_bytes(bytes).to_string(),
             Err(_) => format!("{} bytes", reply.len()),
         },
-        Err(error) => error.status.to_string(),
     }
 }
 
 /// Returns whether every message was answered.
-fn run(options: &Options) -> Result<bool, String> {
-    let folder = Folder::new().map_err(|error| format!("no temporary folder: {error}"))?;
-    let (library, sha256) = build(options, &folder.0)?;
-    let text = |error: atto_tenancy::Error| error.to_string();
-    let host = TenantVmHost::new(1, 1).map_err(text)?;
+fn run(options: &Options) -> Result<bool, Failure> {
+    let folder = Folder::new().map_err(|why| refused(format!("no temporary folder: {why}")))?;
+    let (library, sha256, types) = build(options, &folder.0).map_err(refused)?;
+    let (kind, types) = (options.kind, types.as_ref());
+    let host = TenantVmHost::new(1, 1).map_err(refused)?;
     let guest = host
         .load_guest(&library, &sha256, GuestTrust::Reviewed)
-        .map_err(text)?;
-    let vm = host.open("run", &guest, options.deadline).map_err(text)?;
+        .map_err(refused)?;
+    let vm = host
+        .open("run", &guest, options.deadline)
+        .map_err(refused)?;
     let actor = vm
-        .spawn(options.kind)
-        .map_err(|error| format!("no actor {}: {error}", options.kind))?;
+        .spawn(kind)
+        .map_err(|error| refused(format!("no actor {kind}: {error}")))?;
+    let messages = options
+        .messages
+        .iter()
+        .map(|text| message(types, kind, text))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut answered = true;
-    for message in &options.messages {
+    for message in &messages {
         let outcome = actor.start(message).wait();
         answered &= outcome.is_ok();
-        println!("{}", describe(outcome));
+        println!("{}", describe(types, kind, outcome));
     }
     vm.begin_shutdown();
     let end = vm.wait_closed();
@@ -176,17 +216,15 @@ fn run(options: &Options) -> Result<bool, String> {
 }
 
 fn main() -> ExitCode {
-    let options = match Options::read(std::env::args().skip(1)) {
-        Ok(options) => options,
-        Err(why) => {
-            eprintln!("{why}\n{USAGE}");
-            return ExitCode::from(2);
-        }
-    };
-    match run(&options) {
+    let options = Options::read(std::env::args().skip(1)).map_err(Failure::Arguments);
+    match options.and_then(|options| run(&options)) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
-        Err(why) => {
+        Err(Failure::Arguments(why)) => {
+            eprintln!("{why}\n{USAGE}");
+            ExitCode::from(2)
+        }
+        Err(Failure::Refused(why)) => {
             eprintln!("REFUSED: {why}");
             ExitCode::from(3)
         }
