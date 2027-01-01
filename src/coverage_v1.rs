@@ -189,6 +189,37 @@ pub(crate) fn emit_calls(source: &str, unit: &str) -> Result<(Vec<u8>, String), 
     Ok((object, map))
 }
 
+/// The object of `emit-debug-nominal-object-v1`: spawns and sends tell the runtime
+/// which row of the map they are, for the actor events of atto-debugger.
+pub(crate) fn emit_actor_sites(source: &str, unit: &str) -> Result<(Vec<u8>, String), String> {
+    let (program, sites) = instrument_nominal(source, unit)?;
+    let used = nominal_frontend::actor_sites(&program)?;
+    if used.is_empty() {
+        return Err("E_DEBUG_UNSUPPORTED: no spawn or send of a general actor".into());
+    }
+    let mut order: Vec<usize> = used.iter().map(|&site| site as usize).collect();
+    order.sort_unstable_by(|&a, &b| sites[a].key.cmp(&sites[b].key));
+    if order.windows(2).any(|w| sites[w[0]].key == sites[w[1]].key) {
+        return Err("E_DEBUG_UNSUPPORTED: two functions share a name and arity".into());
+    }
+    let mut rows = vec![None; sites.len()];
+    let mut list = format!("atto-actor-sites-v1\n{}\n", hex_digest(source.as_bytes()));
+    for (row, &at) in order.iter().enumerate() {
+        rows[at] = Some(row as u32);
+        let (site, unit) = (&sites[at], unit);
+        list += &format!("{unit}::{}\t{}\t{}\n", site.key, site.line, site.column);
+    }
+    let digest = orescranelift::sha256::sha256(list.as_bytes());
+    let object = nominal_native::emit_actor_sites(&program, digest, &rows)?;
+    let sites = order.iter().map(|&at| {
+        let site = &sites[at];
+        let (key, function) = (site.key.as_str(), site.function.as_str());
+        (key, site.kind, function, site.line, site.column)
+    });
+    let map = map(source, unit, &object, DEBUG_CONFIG, "nominal", sites)?;
+    Ok((object, map))
+}
+
 /// As `emit`, for the nominal lane (`emit-hosted-nominal-object-v1`).
 pub(crate) fn emit_nominal(source: &str, unit: &str) -> Result<(Vec<u8>, String), String> {
     let (program, sites) = instrument_nominal(source, unit)?;
@@ -223,6 +254,10 @@ type Config = (&'static str, &'static str);
 const COVERAGE_CONFIG: Config = (
     "atto-coverage-config-v1;mode=full",
     "counter-abi=atto_cov_counters_v1",
+);
+const DEBUG_CONFIG: Config = (
+    "atto-debug-config-v1;mode=actor-sites",
+    "site-abi=atto_source_mail_site_v1",
 );
 const PROFILE_CONFIG: Config = (
     "atto-profile-config-v1;mode=calls",
@@ -311,7 +346,7 @@ pub(crate) fn capabilities() -> String {
   "backend": "atto-source.cranelift",
   "compiler_version": "{}",
   "contract": "atto.tool-hooks.v1",
-  "scope": "native scalar and nominal objects; index facts of closed scalar programs (--index-facts-v1) hold declarations and calls without positions; those of nominal programs (--index-nominal-facts-v1) hold functions and actor members, parameters, guards, statement sites and resolved calls, spawns and sends with positions, but no locals, references or builtin calls; coverage compiles counters into the AOT object of one closed source: int/bool programs (emit-coverage-object-v1), and nominal programs with classes, actors, enums, options, loops and match (emit-coverage-nominal-object-v1); it refuses imports, tasks, channels, try, generic declarations and match inside an expression with E_COVERAGE_UNSUPPORTED; the profiler counts calls, normal exits and failing exits of nominal programs without actors or other hosted parts (emit-profile-nominal-object-v1), without telling a throw from a checked failure; no debugger or tracer probes are emitted",
+  "scope": "native scalar and nominal objects; index facts of closed scalar programs (--index-facts-v1) hold declarations and calls without positions; those of nominal programs (--index-nominal-facts-v1) hold functions and actor members, parameters, guards, statement sites and resolved calls, spawns and sends with positions, but no locals, references or builtin calls; coverage compiles counters into the AOT object of one closed source: int/bool programs (emit-coverage-object-v1), and nominal programs with classes, actors, enums, options, loops and match (emit-coverage-nominal-object-v1); it refuses imports, tasks, channels, try, generic declarations and match inside an expression with E_COVERAGE_UNSUPPORTED; the profiler counts calls, normal exits and failing exits of nominal programs without actors or other hosted parts (emit-profile-nominal-object-v1), without telling a throw from a checked failure; an object for debugging (emit-debug-nominal-object-v1) names the statement of each spawn and send in the actor events of the native runtime, which carry no build identity yet, so the debugger stays at L0; no tracer probes are emitted",
   "flags": {{"index": "--index-facts-v1 SOURCE.atto UNIT", "coverage": "emit-coverage-object-v1 SOURCE.atto UNIT MAP.json", "profiler": "emit-profile-nominal-object-v1 SOURCE.atto UNIT MAP.json"}},
   "tools": {{
     "index": {{"modes": ["aot"], "level": "L1"}},

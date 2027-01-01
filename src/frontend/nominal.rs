@@ -19,7 +19,8 @@ mod cli;
 #[path = "nominal_coverage.rs"]
 mod coverage;
 pub(crate) use coverage::{
-    CallTarget, CoverGuard, CoverSite, Inventory, entry_sites, parse_covered, resolved_calls,
+    CallTarget, CoverGuard, CoverSite, Inventory, actor_sites, entry_sites, parse_covered,
+    resolved_calls,
 };
 #[path = "nominal_nio.rs"]
 mod nio;
@@ -795,6 +796,20 @@ impl Parser {
             lifetime: None,
         })
     }
+    /// `Type name` or `name: Type`. Both declare the same parameter. An owned
+    /// one may also be written `Type mut name`.
+    fn typed_name(&mut self, owned: bool) -> Result<(TypeSyntax, String), String> {
+        if self.tokens.get(self.at + 1).is_some_and(|next| next == ":") {
+            let name = self.name()?;
+            self.need(":")?;
+            return Ok((self.ty(0)?, name));
+        }
+        let ty = self.ty(0)?;
+        if self.eat("mut") && !owned {
+            return Err(error("post-type mut requires explicit owned formal"));
+        }
+        Ok((ty, self.name()?))
+    }
     /// The receiver may have its own list, `(mut this)(int n)`, where it can
     /// take any name, or lead the argument list as `(mut self, int n)`. There
     /// only `self` is a receiver, because another name would be a parameter
@@ -827,9 +842,11 @@ impl Parser {
         let mut params = Vec::new();
         if self.peek() != ")" {
             loop {
-                // `rebind` is a type name when only a parameter name follows it.
-                let rebind =
-                    self.peek() == "rebind" && !matches!(token(self, 2), Some("," | ")") | None);
+                // `rebind` is a type name when only a parameter name follows it,
+                // and a parameter name when a `:` does.
+                let rebind = self.peek() == "rebind"
+                    && token(self, 1) != Some(":")
+                    && !matches!(token(self, 2), Some("," | ")") | None);
                 self.at += usize::from(rebind);
                 let loan = if self.eat("borrow!") {
                     if self.eat("mut") {
@@ -849,11 +866,7 @@ impl Parser {
                         "an ownership operator belongs at the call, not in a rebind parameter",
                     ));
                 }
-                let ty = self.ty(0)?;
-                if self.eat("mut") && loan != Loan::Take {
-                    return Err(error("post-type mut requires explicit owned formal"));
-                }
-                let name = self.name()?;
+                let (ty, name) = self.typed_name(loan == Loan::Take)?;
                 params.push(Parameter {
                     name,
                     ty,
@@ -5688,6 +5701,8 @@ struct Checker<'a> {
     /// Parameters to read as owned, only while `infer_kept_parameters` reads
     /// the body.
     owned_parameters: HashSet<usize>,
+    /// The statement being checked, if the source has a plan.
+    site: Option<u32>,
 }
 impl<'d> Checker<'d> {
     fn new(declarations: &'d Declarations, signature: &'d Signature) -> Self {
@@ -5745,6 +5760,7 @@ impl<'d> Checker<'d> {
             checked_rows: HashSet::new(),
             receiver_effects: None,
             owned_parameters: HashSet::new(),
+            site: None,
         }
     }
     /// Check one callable from its formals to its last statement.
@@ -8095,6 +8111,7 @@ impl<'d> Checker<'d> {
             prefix.push(Instruction::Let(slot, value));
         }
         self.actor_member_stack.push(name.to_owned());
+        let enclosing = self.site;
         let previous_effects = self.member_effects.replace(effects);
         let previous_suspend = self.member_suspends.replace(member.suspends);
         let lowered = (|| {
@@ -8113,6 +8130,12 @@ impl<'d> Checker<'d> {
                 ));
             }
             prefix.append(&mut instructions);
+            // The result is part of the last statement.
+            let last = body.iter().rev().find_map(|statement| match statement {
+                Stmt::Cover(site) => Some(*site),
+                _ => None,
+            });
+            self.site = last.or(self.site);
             let result = result.map(|value| Self::returned(&member_scope, &value));
             let value = match result {
                 Some(value) => self
@@ -8128,6 +8151,7 @@ impl<'d> Checker<'d> {
                 TypedValue::plain(result_ty, value)
             })
         })();
+        self.site = enclosing;
         self.member_effects = previous_effects;
         self.member_suspends = previous_suspend;
         self.actor_member_stack.pop();
@@ -8837,9 +8861,6 @@ impl<'d> Checker<'d> {
                 "E_BORROW_SUSP_CALL_REQUIRES_IMMEDIATE_AWAIT: suspending call with borrowed arguments must be directly awaited",
             ));
         }
-        if signature.routine && !self.signature.routine {
-            return Err(error("fnc cannot call blocking routine"));
-        }
         if actuals.len() + args.len() != signature.params.len() {
             return Err(error("call arity mismatch"));
         }
@@ -9417,6 +9438,16 @@ impl<'d> Checker<'d> {
         scope: &mut Scope,
         body: &[Stmt],
     ) -> Result<(Vec<Instruction>, bool), String> {
+        let enclosing = self.site;
+        let checked = self.statements_in(scope, body);
+        self.site = enclosing;
+        checked
+    }
+    fn statements_in(
+        &mut self,
+        scope: &mut Scope,
+        body: &[Stmt],
+    ) -> Result<(Vec<Instruction>, bool), String> {
         let block_local_start = self.locals;
         let mut result = Vec::new();
         let mut returned = false;
@@ -9459,7 +9490,11 @@ impl<'d> Checker<'d> {
                 next => (None, next),
             };
             let start = result.len();
-            if self.exchange_field(scope, statement, next, &mut result)? {
+            // An exchange belongs to the second statement, as its counter does.
+            let enclosing = self.site;
+            self.site = counter.or(enclosing);
+            let exchange = self.exchange_field(scope, statement, next, &mut result)?;
+            if exchange {
                 exchanged = if let Some(site) = counter {
                     result.insert(start, Instruction::Cover(site));
                     2
@@ -9468,8 +9503,12 @@ impl<'d> Checker<'d> {
                 };
                 continue;
             }
+            self.site = enclosing;
             match statement {
-                Stmt::Cover(site) => result.push(Instruction::Cover(*site)),
+                Stmt::Cover(site) => {
+                    self.site = Some(*site);
+                    result.push(Instruction::Cover(*site));
+                }
                 Stmt::TupleLet(names, value, flavor) => {
                     result.extend(self.destructure(scope, names, value, *flavor)?)
                 }
@@ -10276,6 +10315,7 @@ impl<'d> Checker<'d> {
         for (at, stmt) in self.signature.body.iter().enumerate() {
             // A counter must not decide when the object is allocated.
             if let Stmt::Cover(site) = stmt {
+                self.site = Some(*site);
                 body.push(Instruction::Cover(*site));
                 continue;
             }

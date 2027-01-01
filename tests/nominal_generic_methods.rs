@@ -224,3 +224,29 @@ fn wrong_declarations_are_rejected() {
         assert!(message.contains(reason), "{declaration}: {message}");
     }
 }
+
+/// `name: Type` and `Type name` declare the same parameter, in every list.
+#[test]
+fn the_parameter_order_does_not_change_inference() {
+    let source = "
+define enum Poll<T> { Ready { value: T }, Pending }
+define class Box<T> as
+  pub val T value;
+  pub constructor(value: T) { self.value = value; }
+  pub map<U>(change: (fnc(T) => U)): Box<U> { return new Box<U>(change(self.value)); }
+  pub poll<U>(other: Poll<U>, U spare): U {
+    return match other over on Ready { value } -> value, on Pending -> spare end;
+  }
+end
+pub fnc pick<A, B = A>(left: A, B right): A { return left; }
+pub fnc main(): int {
+  val box = new Box<int>(3);
+  val big = box.map(|n| -> n > 2);
+  val p = Poll.Ready { value: 7 };
+  val first = big.value ? box.poll(p, 1) : 0;
+  return first * 10 + pick(4, \"a\");
+}";
+    if let Some(result) = run(source) {
+        assert_eq!(result, 74);
+    }
+}
