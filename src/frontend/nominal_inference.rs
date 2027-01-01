@@ -12,6 +12,8 @@ use generics::{TypeParameter, UNIT, placed};
 /// The declaration a call is in, and its place among the open calls there.
 pub(super) type Site = (usize, String, usize);
 pub(super) type Answers = HashMap<Site, Vec<TypeSyntax>>;
+/// A unit and the name of a declaration in it.
+type Named = (usize, String);
 /// A chain of calls that each wait for the one before needs one pass per link.
 pub(super) const MAX_PASSES: usize = 64;
 
@@ -45,7 +47,7 @@ const SIMPLE: &[&str] = &[
 pub(super) struct Templates {
     pub(super) functions: HashMap<(usize, String, usize), RawFunction>,
     /// The generic class or interface behind each copy, and its arguments.
-    pub(super) origins: HashMap<(usize, String), ((usize, String), Vec<TypeSyntax>)>,
+    pub(super) origins: HashMap<Named, (Named, Vec<TypeSyntax>)>,
     pub(super) sites: Vec<(Site, (usize, String, usize))>,
     /// Arguments of `T: Eq` parameters, with the declaration that asks.
     pub(super) equalities: Vec<(String, TypeSyntax)>,
