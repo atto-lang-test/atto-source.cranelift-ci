@@ -14,7 +14,7 @@ pub(crate) const COVERAGE_COUNTERS: &str = "atto_cov_counters_v1";
 
 /// Defines exported 64-bit counters, all zero.
 pub(crate) fn counter_block(
-    module: &mut ObjectModule,
+    module: &mut impl Module,
     name: &str,
     sites: usize,
 ) -> Result<cranelift_module::DataId, String> {
