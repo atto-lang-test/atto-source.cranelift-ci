@@ -209,7 +209,11 @@ fn capabilities_name_the_coverage_hooks() {
     let dir = dir("capabilities", "");
     let manifest = String::from_utf8(ok(compiler(&dir, &["--instrument-capabilities"]))).unwrap();
     assert!(manifest.contains(r#""coverage": {"modes": ["aot"], "level": "L1"}"#));
-    assert!(manifest.contains(r#""stmt": {"coverage": "supported", "*": "unsupported"}"#));
+    assert!(
+        manifest.contains(
+            r#""stmt": {"index": "partial", "coverage": "supported", "*": "unsupported"}"#
+        )
+    );
     assert!(manifest.contains(r#""error.throw": "unsupported""#));
     assert!(manifest.contains("emit-coverage-nominal-object-v1"));
     assert!(manifest.contains(r#""profiler": {"modes": ["aot"], "level": "L1"}"#));
