@@ -21,6 +21,7 @@ const OPEN: &str = "$infer";
 /// The name of each type without parts, as a type argument spells it.
 const SIMPLE: &[&str] = &[
     "int",
+    "double",
     "bool",
     "String",
     "Bytes",
@@ -261,7 +262,7 @@ impl Declarations {
             let equal = ty.args.is_empty()
                 && matches!(
                     self.resolve_type(0, ty)?,
-                    Ty::Int | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_)
+                    Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_)
                 );
             if !equal {
                 return Err(error(format!(
