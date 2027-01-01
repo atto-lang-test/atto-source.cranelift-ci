@@ -206,3 +206,24 @@ fn type_names_are_not_value_names() {
         assert_eq!(accepted(&source, "run", &["41"]), b"42\n");
     }
 }
+
+#[test]
+fn a_type_alias_cannot_take_a_built_in_name() {
+    let mode = "check-nominal-source-v1";
+    let source = "type Count = INT; type Flag = BOOL;\n\
+        fnc pick(Flag up, Count a): INT { if up do return a; fi return 0; }\n\
+        pub fnc main(): Count { return pick(true, 42); }\n";
+    let plain = compiled(&spell(source, "int", "bool"), mode);
+    assert_eq!(compiled(&spell(source, "int64", "boolean"), mode), plain);
+    for name in ["int", "i64", "int64", "int32", "uint8", "uint", "boolean"] {
+        for alias in [
+            format!("type {name} = u8;"),
+            format!("define type {name} as u8;"),
+        ] {
+            refused(
+                &format!("{alias} pub fnc main(): int {{ return 1; }}"),
+                mode,
+            );
+        }
+    }
+}
