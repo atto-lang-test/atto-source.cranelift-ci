@@ -114,7 +114,8 @@ fn emit_entry(
     let room = b.ins().iadd_imm_s(stack, -RESERVED_BYTES);
     let calls = b.ins().ushr_imm_u(room, CALL_BYTES_LOG2);
     let limit = constant(&mut b, MAX_NATIVE_CALL_DEPTH);
-    let calls = b.ins().umin(calls, limit);
+    let fits = b.ins().icmp(IntCC::UnsignedLessThan, calls, limit);
+    let calls = b.ins().select(fits, calls, limit);
     let depth = b.ins().isub(limit, calls);
 
     let panicked = b.ins().iconst(I32, PANICKED);
