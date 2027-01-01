@@ -1,5 +1,13 @@
 {"kind":"binding","id":"pick/1#n@0","fn":"pick/1","name":"n","type":"int","mutable":false,"role":"param","param_index":0,"line":1,"col":5}
 {"kind":"binding","id":"two/1#n@0","fn":"two/1","name":"n","type":"int","mutable":false,"role":"param","param_index":0,"line":10,"col":5}
+{"kind":"call","fn":"main/0","callee":"pick/1","call_kind":"call","certainty":"EXACT","line":18,"col":30,"guard":null}
+{"kind":"call","fn":"main/0","callee":"pick/1","call_kind":"call","certainty":"EXACT","line":18,"col":40,"guard":null}
+{"kind":"call","fn":"main/0","callee":"pick/1","call_kind":"call","certainty":"EXACT","line":18,"col":50,"guard":null}
+{"kind":"call","fn":"main/0","callee":"pick/1","call_kind":"call","certainty":"EXACT","line":18,"col":60,"guard":null}
+{"kind":"call","fn":"main/0","callee":"two/1","call_kind":"call","certainty":"EXACT","line":18,"col":70,"guard":null}
+{"kind":"call","fn":"main/0","callee":"two/1","call_kind":"call","certainty":"EXACT","line":18,"col":79,"guard":null}
+{"kind":"call","fn":"main/0","callee":"two/1","call_kind":"call","certainty":"EXACT","line":18,"col":88,"guard":null}
+{"kind":"call","fn":"main/0","callee":"two/1","call_kind":"call","certainty":"EXACT","line":18,"col":97,"guard":null}
 {"kind":"function","id":"main/0","qname":"main","arity":0,"owner":"top","ret":"int","suspends":false,"line":18,"col":9,"end_line":18}
 {"kind":"function","id":"pick/1","qname":"pick","arity":1,"owner":"top","ret":"int","suspends":false,"line":1,"col":5,"end_line":7}
 {"kind":"function","id":"two/1","qname":"two","arity":1,"owner":"top","ret":"int","suspends":false,"line":10,"col":5,"end_line":16}

@@ -2,6 +2,8 @@
 {"kind":"binding","id":"Parcel.constructor/1#v@0","fn":"Parcel.constructor/1","name":"v","type":"int","mutable":false,"role":"param","param_index":0,"line":3,"col":3}
 {"kind":"binding","id":"Parcel.get/0#self@0","fn":"Parcel.get/0","name":"self","type":"Parcel","mutable":false,"role":"self","param_index":null,"line":4,"col":11}
 {"kind":"binding","id":"Parcel.twice/1#v@0","fn":"Parcel.twice/1","name":"v","type":"int","mutable":false,"role":"param","param_index":0,"line":5,"col":18}
+{"kind":"call","fn":"main/0","callee":"Parcel.get/0","call_kind":"call","certainty":"EXACT","line":10,"col":11,"guard":null}
+{"kind":"call","fn":"main/0","callee":"Parcel.twice/1","call_kind":"call","certainty":"EXACT","line":10,"col":26,"guard":null}
 {"kind":"function","id":"Parcel.constructor/1","qname":"Parcel.constructor","arity":1,"owner":"class:Parcel","ret":"void","suspends":false,"line":3,"col":3,"end_line":3}
 {"kind":"function","id":"Parcel.get/0","qname":"Parcel.get","arity":0,"owner":"class:Parcel","ret":"int","suspends":false,"line":4,"col":11,"end_line":4}
 {"kind":"function","id":"Parcel.twice/1","qname":"Parcel.twice","arity":1,"owner":"class:Parcel","ret":"int","suspends":false,"line":5,"col":18,"end_line":5}

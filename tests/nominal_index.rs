@@ -38,10 +38,12 @@ fn of_kind<'a>(facts: &'a [String], kind: &str) -> Vec<&'a String> {
     let start = format!("{{\"kind\":\"{kind}\"");
     facts.iter().filter(|row| row.starts_with(&start)).collect()
 }
-/// A record without the text and reads of a guard, and without the gaps.
+/// A record without the text and reads of a guard or call, and without the gaps.
 fn shared(row: &str) -> String {
-    if let Some((row, _)) = row.split_once(",\"coverage\":") {
-        return format!("{row}}}");
+    for last in [",\"coverage\":", ",\"args\":"] {
+        if let Some((row, _)) = row.split_once(last) {
+            return format!("{row}}}");
+        }
     }
     match (row.find(",\"text\":"), row.rfind(",\"negates\":")) {
         (Some(from), Some(to)) => format!("{}{}", &row[..from], &row[to..]),
@@ -63,7 +65,10 @@ fn functions_guards_and_sites_are_those_of_the_reference_compiler() {
         assert!(
             facts[0].contains(r#""outcome":"accepted","diagnostic":null,"precision":"start-pos""#)
         );
-        let mut rows: Vec<_> = facts[1..].iter().map(|row| shared(row)).collect();
+        // atto-source.rs does not resolve constructor calls.
+        let known = |row: &&String| !(row.contains("\"callee\":") && row.contains(".constructor/"));
+        let rows = facts[1..].iter().filter(known);
+        let mut rows: Vec<_> = rows.map(|row| shared(row)).collect();
         rows.sort_unstable();
         let expected = fs::read_to_string(path.with_extension("index")).unwrap();
         assert_eq!(rows.join("\n") + "\n", expected, "{name}");
@@ -144,7 +149,7 @@ pub fnc main(): int { return f(\"b\", 2); }
 
 #[test]
 fn every_function_says_what_is_missing() {
-    let source = "fnc plain(): int { return 1; }
+    let source = "fnc plain(): int { stdio.println(\"p\"); return 1; }
 fnc pick(Option<int> o): int {
   match o over
     on Some(v) -> { return v; }
@@ -158,12 +163,106 @@ pub fnc main(): int { return plain() + pick(None); }
         .into_iter()
         .map(|row| row.split_once("\"coverage\":").unwrap().1)
         .collect();
-    let always = r#""calls-not-exported","locals-and-references-not-exported""#;
-    let plain = format!(r#""partial","gaps":[{always}],"rejected":null}}"#);
-    let matched = format!(
-        r#""partial","gaps":[{always},"guard-reads-not-exported","match arms are guarded by the subject only"],"rejected":null}}"#
-    );
-    assert_eq!(gaps, [plain.as_str(), matched.as_str(), plain.as_str()]);
+    let expected = [
+        r#""builtin-or-unresolved-calls-not-exported""#,
+        r#""guard-reads-not-exported","match arms are guarded by the subject only""#,
+        r#""call-argument-reads-not-exported""#,
+    ]
+    .map(|gaps| {
+        format!(
+            r#""partial","gaps":["locals-and-references-not-exported",{gaps}],"rejected":null}}"#
+        )
+    });
+    assert_eq!(gaps, expected);
+}
+
+/// `caller callee certainty line:column guard` for every call.
+fn calls(facts: &[String]) -> Vec<String> {
+    let value = |row: &str, name: &str| {
+        let (_, rest) = row.split_once(&format!("\"{name}\":")).unwrap();
+        let end = rest.find(",\"").unwrap();
+        rest[..end].trim_matches('"').to_owned()
+    };
+    let text = |row: &&String| {
+        let [caller, callee, certainty, line, column, guard] =
+            ["fn", "callee", "certainty", "line", "col", "guard"].map(|name| value(row, name));
+        format!("{caller} {callee} {certainty} {line}:{column} {guard}")
+    };
+    of_kind(facts, "call").iter().map(text).collect()
+}
+
+#[test]
+fn calls_are_those_the_checker_resolved() {
+    let source = "define class Box2 as
+  pub let int v = 0;
+  pub constructor(int v) { self.v = inc(v); }
+  pub fnc get(): int { return self.v; }
+end
+define class Cup as
+  pub let int v = 1;
+  pub fnc get(): int { return self.v; }
+end
+fnc inc(int n): int { return n + 1; }
+fnc twice(int n): int -> inc(inc(n));
+pub fnc main(): int {
+  val b = new Box2(3);
+  val c = new Cup();
+  if inc(1) > 5 do
+    return 0;
+  elif twice(2) > 100 do
+    return inc(7);
+  fi
+  for (let int i = inc(0); i < inc(2); i++) do stdio.println(to_string(inc(i))); done
+  val int k = c.get();
+  return b.get() + c.get() + k;
+}
+";
+    let facts = facts("calls", source);
+    let expected = [
+        "Box2.constructor/1 inc/1 EXACT 3:37 null",
+        "twice/1 inc/1 EXACT 11:30 null",
+        "twice/1 inc/1 EXACT 11:26 null",
+        "main/0 Box2.constructor/1 EXACT 13:11 null",
+        "main/0 inc/1 EXACT 15:6 null",
+        "main/0 twice/1 EXACT 17:8 null",
+        "main/0 inc/1 EXACT 18:12 main/0/g1",
+        "main/0 inc/1 EXACT 20:20 null",
+        "main/0 inc/1 EXACT 20:32 null",
+        "main/0 inc/1 EXACT 20:72 main/0/g2",
+        "main/0 Cup.get/0 EXACT 21:16 null",
+    ];
+    assert_eq!(calls(&facts), expected);
+    // `b.get() + c.get()` names two methods, and the output call is a builtin.
+    let main = of_kind(&facts, "function").pop().unwrap();
+    assert!(main.contains("builtin-or-unresolved-calls-not-exported"));
+}
+
+#[test]
+fn an_interface_call_names_every_implementation() {
+    let source = "define interface Shape as
+  size(): int;
+end
+define class Dot implements Shape as
+  pub fnc size(): int { return 1; }
+end
+define class Bar implements Shape as
+  pub fnc size(): int { return 5; }
+end
+fnc measure(Shape s): int { return s.size(); }
+pub fnc main(): int {
+  val d = new Dot();
+  val b = new Bar();
+  return measure(d) + measure(b);
+}
+";
+    let facts = facts("interface", source);
+    let expected = [
+        "measure/1 Bar.size/0 MAY 10:37 null",
+        "measure/1 Dot.size/0 MAY 10:37 null",
+        "main/0 measure/1 EXACT 14:10 null",
+        "main/0 measure/1 EXACT 14:23 null",
+    ];
+    assert_eq!(calls(&facts), expected);
 }
 
 #[test]

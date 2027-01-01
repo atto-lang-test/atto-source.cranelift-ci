@@ -1,4 +1,7 @@
 {"kind":"binding","id":"look/1#o@0","fn":"look/1","name":"o","type":"Option<int>","mutable":false,"role":"param","param_index":0,"line":1,"col":5}
+{"kind":"call","fn":"main/0","callee":"look/1","call_kind":"call","certainty":"EXACT","line":11,"col":15,"guard":null}
+{"kind":"call","fn":"main/0","callee":"look/1","call_kind":"call","certainty":"EXACT","line":11,"col":25,"guard":null}
+{"kind":"call","fn":"main/0","callee":"look/1","call_kind":"call","certainty":"EXACT","line":11,"col":35,"guard":null}
 {"kind":"function","id":"look/1","qname":"look","arity":1,"owner":"top","ret":"int","suspends":false,"line":1,"col":5,"end_line":4}
 {"kind":"function","id":"main/0","qname":"main","arity":0,"owner":"top","ret":"int","suspends":false,"line":7,"col":9,"end_line":18}
 {"kind":"guard","id":"look/1/g0","fn":"look/1","parent":null,"form":"match","arm":0,"line":2,"col":3,"negates":[]}

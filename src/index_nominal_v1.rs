@@ -40,12 +40,18 @@ pub(crate) fn emit(source: &str, unit: &str) -> Result<String, String> {
     }
     // Facts never accept more than the ordinary compiler does.
     nominal::parse(source, &[])?;
-    let (_, inventory) = nominal::parse_covered(source)
+    let (program, inventory) = nominal::parse_covered(source)
         .map_err(|e| e.replace("E_COVERAGE_UNSUPPORTED", "E_INDEX_UNSUPPORTED"))?;
-    facts(source, unit, &inventory)
+    let calls = nominal::resolved_calls(&program, &inventory);
+    facts(source, unit, &inventory, &calls)
 }
 
-fn facts(source: &str, unit: &str, inventory: &nominal::Inventory) -> Result<String, String> {
+fn facts(
+    source: &str,
+    unit: &str,
+    inventory: &nominal::Inventory,
+    reached: &[Option<Vec<String>>],
+) -> Result<String, String> {
     let mut sites: BTreeMap<&str, Vec<&nominal::CoverSite>> = BTreeMap::new();
     for site in &inventory.sites {
         sites.entry(&site.function).or_default().push(site);
@@ -53,6 +59,13 @@ fn facts(source: &str, unit: &str, inventory: &nominal::Inventory) -> Result<Str
     let mut guards: BTreeMap<&str, Vec<&nominal::CoverGuard>> = BTreeMap::new();
     for guard in &inventory.guards {
         guards.entry(&guard.function).or_default().push(guard);
+    }
+    let mut calls: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+    for (call, reached) in inventory.calls.iter().zip(reached) {
+        calls
+            .entry(&call.function)
+            .or_default()
+            .push((call, reached));
     }
     let mut out = String::new();
     macro_rules! record {
@@ -81,7 +94,17 @@ fn facts(source: &str, unit: &str, inventory: &nominal::Inventory) -> Result<Str
             ));
         };
         let statements: Vec<_> = sites.iter().filter(|site| site.kind != "branch").collect();
-        let mut gaps = vec!["calls-not-exported", "locals-and-references-not-exported"];
+        let calls = calls.get(id).map_or(&[][..], Vec::as_slice);
+        let mut gaps = vec!["locals-and-references-not-exported"];
+        if calls.iter().any(|(_, reached)| reached.is_none()) {
+            gaps.push("builtin-or-unresolved-calls-not-exported");
+        }
+        if calls
+            .iter()
+            .any(|(call, reached)| reached.is_some() && call.arity > 0)
+        {
+            gaps.push("call-argument-reads-not-exported");
+        }
         if !guards.is_empty() {
             gaps.push("guard-reads-not-exported");
         }
@@ -129,6 +152,21 @@ fn facts(source: &str, unit: &str, inventory: &nominal::Inventory) -> Result<Str
                 quoted(&guard.text),
                 list(guard.negates.iter().map(|n| format!("{id}/g{n}"))),
             );
+        }
+        for (call, targets) in calls {
+            let targets = targets.as_deref().unwrap_or(&[]);
+            let args = vec![r#"{"reads":[],"direct":false}"#; call.arity].join(",");
+            for target in targets {
+                record!(
+                    r#"{{"kind":"call","fn":{},"callee":{},"call_kind":"call","certainty":"{}","line":{},"col":{},"guard":{},"args":[{args}]}}"#,
+                    quoted(id),
+                    quoted(target),
+                    if targets.len() == 1 { "EXACT" } else { "MAY" },
+                    call.line,
+                    call.column,
+                    guard_key(id, call.guard),
+                );
+            }
         }
         for site in statements {
             record!(

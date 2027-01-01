@@ -42,12 +42,26 @@ pub(crate) struct Signature {
     pub(crate) result: String,
 }
 
+/// A call as it is written. What it reaches is only known after checking.
+pub(crate) struct CoverCall {
+    pub(crate) function: String,
+    /// `<name>/<arity>`, or `<Class>.constructor/<arity>`.
+    pub(crate) written: String,
+    /// The statement that it belongs to, as an index of the sites.
+    site: Option<usize>,
+    pub(crate) arity: usize,
+    pub(crate) line: usize,
+    pub(crate) column: usize,
+    pub(crate) guard: Option<usize>,
+}
+
 /// What the plan of one source knows. A function's entry site comes before its
 /// other sites.
 pub(crate) struct Inventory {
     pub(crate) sites: Vec<CoverSite>,
     pub(crate) guards: Vec<CoverGuard>,
     pub(crate) signatures: Vec<Signature>,
+    pub(crate) calls: Vec<CoverCall>,
 }
 
 /// Words with no coverage lowering yet. A source that uses one is refused.
@@ -101,6 +115,9 @@ pub(super) struct Plan {
     sites: Vec<CoverSite>,
     guards: Vec<CoverGuard>,
     signatures: Vec<Signature>,
+    calls: Vec<CoverCall>,
+    /// The statement that is being parsed, as an index of `sites`.
+    current: Option<usize>,
     /// The guards around the current token, as indexes of `guards`.
     open: Vec<usize>,
     pub(super) class: Option<String>,
@@ -115,6 +132,8 @@ pub(super) struct Plan {
 pub(super) struct Mark {
     sites: usize,
     guards: usize,
+    calls: usize,
+    current: Option<usize>,
     open: usize,
     next: Ordinals,
     refused: bool,
@@ -162,6 +181,8 @@ impl Plan {
             sites: Vec::new(),
             guards: Vec::new(),
             signatures: Vec::new(),
+            calls: Vec::new(),
+            current: None,
             open: Vec::new(),
             class: None,
             function: String::new(),
@@ -216,7 +237,36 @@ impl Parser {
         let key = format!("/site/{}", plan.next.statement);
         plan.next.statement += 1;
         let throws = self.tokens.get(token).is_some_and(|word| word == "throw!");
-        Some(plan.hit(if throws { "error" } else { "region" }, key, token))
+        let hit = plan.hit(if throws { "error" } else { "region" }, key, token);
+        plan.current = Some(plan.sites.len() - 1);
+        Some(hit)
+    }
+    pub(super) fn cover_current(&self) -> Option<usize> {
+        self.cover.as_ref().and_then(|plan| plan.current)
+    }
+    /// The statements of a block have ended.
+    pub(super) fn cover_resume(&mut self, enclosing: Option<usize>) {
+        if let Some(plan) = self.cover.as_mut() {
+            plan.current = enclosing;
+        }
+    }
+    pub(super) fn cover_call(&mut self, token: usize, name: &str, new: bool, arity: usize) {
+        // A field initializer is in no function.
+        if let Some(plan) = self.cover.as_mut()
+            && plan.current.is_some()
+        {
+            let (line, column) = plan.positions.get(token).copied().unwrap_or((0, 0));
+            let member = if new { ".constructor" } else { "" };
+            plan.calls.push(CoverCall {
+                function: plan.function.clone(),
+                written: format!("{name}{member}/{arity}"),
+                site: plan.current,
+                arity,
+                line,
+                column,
+                guard: plan.open.last().map(|&open| plan.guards[open].number),
+            });
+        }
     }
     /// An expression statement is reported where its value is, but output at
     /// its `stdio`.
@@ -259,8 +309,10 @@ impl Parser {
         token: usize,
         parse: impl FnOnce(&mut Self) -> Result<Expr, String>,
     ) -> Result<Expr, String> {
+        let enclosing = self.cover_current();
         let site = self.cover_statement(token);
         let value = parse(self)?;
+        self.cover_resume(enclosing);
         Ok(match site {
             Some(Stmt::Cover(site)) => Expr::Cover(site, Box::new(value)),
             _ => value,
@@ -384,6 +436,8 @@ impl Parser {
         Some(Mark {
             sites: plan.sites.len(),
             guards: plan.guards.len(),
+            calls: plan.calls.len(),
+            current: plan.current,
             open: plan.open.len(),
             next: plan.next,
             refused: plan.refused.is_some(),
@@ -393,6 +447,8 @@ impl Parser {
         if let (Some(plan), Some(mark)) = (self.cover.as_mut(), mark) {
             plan.sites.truncate(mark.sites);
             plan.guards.truncate(mark.guards);
+            plan.calls.truncate(mark.calls);
+            plan.current = mark.current;
             plan.open.truncate(mark.open);
             plan.next = mark.next;
             if !mark.refused {
@@ -424,6 +480,7 @@ pub(crate) fn parse_covered(source: &str) -> Result<(Program, Inventory), String
         sites: plan.sites,
         guards: plan.guards,
         signatures: plan.signatures,
+        calls: plan.calls,
     };
     Ok((program, inventory))
 }
@@ -466,6 +523,50 @@ pub(crate) fn entry_sites(program: &Program, sites: &[CoverSite]) -> Vec<Option<
     functions
         .map(|function| function.body.iter().find_map(entry))
         .collect()
+}
+/// What each written call reaches, as indexes of the functions with a counted
+/// entry; `None` for a builtin and for a call that cannot be told apart. The
+/// checked program has the targets but no positions, so a written call is known
+/// only when all calls of its name in the statement reach the same functions.
+pub(crate) fn resolved_calls(program: &Program, inventory: &Inventory) -> Vec<Option<Vec<String>>> {
+    let names: Vec<Option<String>> = entry_sites(program, &inventory.sites)
+        .into_iter()
+        .map(|entry| entry.map(|site| inventory.sites[site].function.clone()))
+        .collect();
+    let mut reached: HashMap<(usize, String), Vec<Vec<String>>> = HashMap::new();
+    for function in &program.functions {
+        for (site, targets) in purity::calls(&function.body) {
+            let targets: Option<Vec<String>> = targets
+                .iter()
+                .map(|&target| names.get(target).cloned().flatten())
+                .collect();
+            let (Some(site), Some(mut targets)) = (site, targets) else {
+                continue;
+            };
+            let Some(first) = targets.first() else {
+                continue;
+            };
+            let written = match first.split_once('.') {
+                Some((_, method)) if !method.starts_with("constructor/") => method.to_owned(),
+                _ => first.clone(),
+            };
+            targets.sort_unstable();
+            let calls = reached.entry((site as usize, written)).or_default();
+            calls.push(targets);
+        }
+    }
+    let key = |call: &CoverCall| Some((call.site?, call.written.clone()));
+    let mut written: HashMap<(usize, String), usize> = HashMap::new();
+    for key in inventory.calls.iter().filter_map(key) {
+        *written.entry(key).or_default() += 1;
+    }
+    let calls = inventory.calls.iter().map(|call| {
+        let key = key(call)?;
+        let targets = reached.get(&key)?;
+        let same = targets.iter().all(|other| *other == targets[0]);
+        (same && targets.len() == written[&key]).then(|| targets[0].clone())
+    });
+    calls.collect()
 }
 fn mark(code: &[Instruction], placed: &mut [bool]) {
     for instruction in code {

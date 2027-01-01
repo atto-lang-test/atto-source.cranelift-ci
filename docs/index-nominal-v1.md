@@ -11,16 +11,23 @@ is generated.
 | `function` | name, arity, owner, result type and position |
 | `binding` | parameters, and `self` in constructors and methods |
 | `guard` | each condition, its text, the guard around it and the earlier arms it rules out |
+| `call` | calls of functions, methods and constructors in the file, as the checker resolved them |
 | `site` | each statement, with the innermost guard around it |
 
 The keys and positions are those of atto-source.rs, and the ones that
 [coverage objects](coverage-object-v1.md) count. So the statements and arms of a
 coverage map can be looked up in the index.
 
-Every function is `partial`. Its `gaps` say what is missing: calls, local
-bindings and references, and the names that a guard reads. The arms of a `match`
-are guarded by its subject only.
+A call is `EXACT`, or `MAY` once for each implementation that an interface call can
+choose. A call of a builtin has no record. Neither has one that cannot be told
+apart, such as `a.get() + b.get()` on two classes. A call in the subject of a
+`match` runs before the match, so it is not under that guard; atto-source.rs puts
+it there.
+
+Every function is `partial`. Its `gaps` say what is missing: local bindings and
+references, calls without a record, and the names that an argument or a guard
+reads. The arms of a `match` are guarded by its subject only.
 
 Programs that coverage refuses are refused here too, with
 `E_INDEX_UNSUPPORTED`. `--index-facts-v1` is unchanged: it covers closed `int` and
-`bool` programs, with calls but without positions.
+`bool` programs, without positions.

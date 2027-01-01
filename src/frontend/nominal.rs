@@ -17,7 +17,9 @@ pub(crate) use http::HttpOp;
 mod cli;
 #[path = "nominal_coverage.rs"]
 mod coverage;
-pub(crate) use coverage::{CoverGuard, CoverSite, Inventory, entry_sites, parse_covered};
+pub(crate) use coverage::{
+    CoverGuard, CoverSite, Inventory, entry_sites, parse_covered, resolved_calls,
+};
 #[path = "nominal_nio.rs"]
 mod nio;
 pub(crate) use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
@@ -1120,8 +1122,11 @@ impl Parser {
         } else if let Some(negated) = self.conditional_head() {
             self.value_if(negated, depth)?
         } else if self.eat("new") {
+            let token = self.at - 1;
             let ty = self.ty(0)?;
-            Expr::New(ty, self.arguments(depth + 1)?)
+            let args = self.arguments(depth + 1)?;
+            self.cover_call(token, &ty.name.join("."), true, args.len());
+            Expr::New(ty, args)
         } else if self.peek() == "-"
             && self
                 .tokens
@@ -1200,7 +1205,15 @@ impl Parser {
                 value = Expr::Generic(Box::new(value), arguments);
             }
             if self.peek() == "(" {
-                value = Expr::Call(Box::new(value), self.arguments(depth + 1)?);
+                let open = self.at;
+                let args = self.arguments(depth + 1)?;
+                match &value {
+                    Expr::Name(name) => self.cover_call(open - 1, name, false, args.len()),
+                    // A method is reported at its dot.
+                    Expr::Member(_, name) => self.cover_call(open - 2, name, false, args.len()),
+                    _ => self.cover_call(open, "", false, args.len()),
+                }
+                value = Expr::Call(Box::new(value), args);
                 continue;
             }
             value = match self.variant_fields(value, depth)? {
@@ -1521,6 +1534,7 @@ impl Parser {
             return Err(error("statement nesting limit"));
         }
         let mut body = Vec::new();
+        let enclosing = self.cover_current();
         // A counter can precede each statement, and a `for` has two.
         let limit = if self.cover.is_some() {
             3 * MAX_LOCALS
@@ -1681,6 +1695,7 @@ impl Parser {
             };
             body.push(statement);
         }
+        self.cover_resume(enclosing);
         Ok(body)
     }
     /// The arms of a channel write outcome or a `Result`.
@@ -1906,6 +1921,7 @@ impl Parser {
                 .chain([Stmt::Return(Some(value))])
                 .collect()
         };
+        self.cover_resume(None);
         body.splice(0..0, entry);
         if !type_parameters.is_empty() {
             self.no_targets_since(targets)?;
