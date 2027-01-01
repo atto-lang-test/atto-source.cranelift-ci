@@ -123,6 +123,14 @@ therefore emits a native object and fails on its real guest bounds operation.
 binds its elements to names. All elements have one type: `int`, `bool` or
 `String`.
 
+A parameter is written `int a` or `a: int`, in any callable and in any mix. Both
+declare the same parameter and compile to the same object, so two declarations
+that differ only in this order are duplicates. `mut` and `rebind` stay in front:
+`rebind a: int`.
+
+Any callable may call a `routine`. A routine cannot recurse, suspend or be used
+as a value.
+
 `type Name = T;` and `define type Name as T;` give a type a second name. The
 two names mean the same type. An alias has no type parameters and can be used
 only in the file that declares it.
