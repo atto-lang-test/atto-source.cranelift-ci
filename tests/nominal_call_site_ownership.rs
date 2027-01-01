@@ -198,7 +198,10 @@ fn an_interface_parameter_says_what_the_call_must_do() {
     // Nothing shows whether an implementation keeps a `rebind` parameter.
     assert_eq!(run(&source("rebind Item", keeps, "take! item")), Some(7));
     assert_eq!(run(&source("rebind Item", reads, "take! item")), Some(8));
-    refuses(&source("rebind Item", reads, "item"), "E_OWNERSHIP");
+    refuses(
+        &source("rebind Item", reads, "item"),
+        "E_OWNERSHIP: through an interface, rebind parameter item always receives the value; pass it with take!",
+    );
     // `mut` can be lent, so no implementation may keep it.
     assert_eq!(run(&source("mut Item", reads, "borrow! item")), Some(8));
     assert_eq!(run(&source("mut Item", reads, "take! item")), Some(8));
