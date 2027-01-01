@@ -233,8 +233,8 @@ impl Origins {
             },
             Value::InterfaceCall(targets, _, _) => {
                 let mut all = Origin::default();
-                for (_, function) in targets {
-                    all.add(&self.results[*function]);
+                for (_, function) in targets.list() {
+                    all.add(&self.results[function]);
                 }
                 all
             }
@@ -297,8 +297,8 @@ impl Origins {
                     .chain(all)
                     .enumerate()
                     .collect::<Vec<_>>();
-                for (_, function) in targets {
-                    changed |= self.pass(body, *function, &all);
+                for (_, function) in targets.list() {
+                    changed |= self.pass(body, function, &all);
                 }
             }
             Value::New(_, _, all) => {
