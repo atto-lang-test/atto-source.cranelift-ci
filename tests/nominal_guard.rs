@@ -40,7 +40,7 @@ fn tests_run_in_order_until_one_fails() {
     // The division would fail if the second test ran.
     returns(
         8,
-        "pub fnc main(): int { let int zero = 0; guard zero > 0, 1 / zero > 0 << return 8; >> return 1; }",
+        "pub fnc main(): int { let int zero = 0; guard zero > 0, Integer.div_trunc(1, zero) > 0 << return 8; >> return 1; }",
     );
     returns(
         9,

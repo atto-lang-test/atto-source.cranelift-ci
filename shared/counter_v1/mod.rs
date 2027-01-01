@@ -474,6 +474,19 @@ impl<'a, 'p> Parser<'a, 'p> {
             return Ok(self.constant(Int, digits.parse().map_err(|_| "invalid integer")?));
         }
         let id = self.name()?;
+        if id == "Integer"
+            && self.peek() == "."
+            && self.tokens.get(self.pos + 1) == Some(&"div_trunc")
+        {
+            self.pos += 2;
+            self.need("(")?;
+            let x = self.expr(d + 1, 0)?;
+            self.need(",")?;
+            let y = self.expr(d + 1, 0)?;
+            self.need(")")?;
+            require(x.0 == Int && y.0 == Int, "expected integer operands")?;
+            return Ok(self.host(Int, Host::Div, x.1, y.1));
+        }
         if self.peek() == "." {
             self.call(id, d)
         } else {
@@ -497,6 +510,11 @@ impl<'a, 'p> Parser<'a, 'p> {
             if prec < min {
                 break;
             }
+            // int / int is a double, and this lane has no floating-point division.
+            require(
+                op != "/",
+                "E_INT_DIVISION: '/' on two ints gives a double, which is not supported here; use Integer.div_trunc(a, b)",
+            )?;
             self.pos += 1;
             if prec <= 2 {
                 require(x.0 == Bool, "expected bool")?;
@@ -531,8 +549,7 @@ impl<'a, 'p> Parser<'a, 'p> {
                 let kind = match op {
                     "+" => Host::Plus,
                     "-" => Host::Minus,
-                    "*" => Host::Mul,
-                    _ => Host::Div,
+                    _ => Host::Mul,
                 };
                 x = self.host(Int, kind, x.1, y.1);
             } else {
