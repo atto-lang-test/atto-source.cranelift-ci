@@ -796,6 +796,20 @@ impl Parser {
             lifetime: None,
         })
     }
+    /// `Type name` or `name: Type`. Both declare the same parameter. An owned
+    /// one may also be written `Type mut name`.
+    fn typed_name(&mut self, owned: bool) -> Result<(TypeSyntax, String), String> {
+        if self.tokens.get(self.at + 1).is_some_and(|next| next == ":") {
+            let name = self.name()?;
+            self.need(":")?;
+            return Ok((self.ty(0)?, name));
+        }
+        let ty = self.ty(0)?;
+        if self.eat("mut") && !owned {
+            return Err(error("post-type mut requires explicit owned formal"));
+        }
+        Ok((ty, self.name()?))
+    }
     /// The receiver may have its own list, `(mut this)(int n)`, where it can
     /// take any name, or lead the argument list as `(mut self, int n)`. There
     /// only `self` is a receiver, because another name would be a parameter
@@ -828,9 +842,11 @@ impl Parser {
         let mut params = Vec::new();
         if self.peek() != ")" {
             loop {
-                // `rebind` is a type name when only a parameter name follows it.
-                let rebind =
-                    self.peek() == "rebind" && !matches!(token(self, 2), Some("," | ")") | None);
+                // `rebind` is a type name when only a parameter name follows it,
+                // and a parameter name when a `:` does.
+                let rebind = self.peek() == "rebind"
+                    && token(self, 1) != Some(":")
+                    && !matches!(token(self, 2), Some("," | ")") | None);
                 self.at += usize::from(rebind);
                 let loan = if self.eat("borrow!") {
                     if self.eat("mut") {
@@ -850,11 +866,7 @@ impl Parser {
                         "an ownership operator belongs at the call, not in a rebind parameter",
                     ));
                 }
-                let ty = self.ty(0)?;
-                if self.eat("mut") && loan != Loan::Take {
-                    return Err(error("post-type mut requires explicit owned formal"));
-                }
-                let name = self.name()?;
+                let (ty, name) = self.typed_name(loan == Loan::Take)?;
                 params.push(Parameter {
                     name,
                     ty,
@@ -8831,9 +8843,6 @@ impl<'d> Checker<'d> {
             return Err(error(
                 "E_BORROW_SUSP_CALL_REQUIRES_IMMEDIATE_AWAIT: suspending call with borrowed arguments must be directly awaited",
             ));
-        }
-        if signature.routine && !self.signature.routine {
-            return Err(error("fnc cannot call blocking routine"));
         }
         if actuals.len() + args.len() != signature.params.len() {
             return Err(error("call arity mismatch"));
