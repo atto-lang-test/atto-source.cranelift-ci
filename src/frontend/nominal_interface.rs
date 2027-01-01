@@ -73,7 +73,7 @@ impl Declarations {
     ) -> Vec<Vec<Option<ActorValueLayout>>> {
         let layouts = |function: &Function| {
             let locals = function.local_types.iter();
-            locals.map(|ty| self.actor_value_layout(*ty).ok()).collect()
+            locals.map(|ty| self.value_layout(*ty, true).ok()).collect()
         };
         (functions.iter())
             .map(|function| {

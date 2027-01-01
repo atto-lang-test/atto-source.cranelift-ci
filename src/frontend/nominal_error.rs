@@ -341,6 +341,12 @@ impl Declarations {
                     .any(|class| self.errors[*class].capabilities.contains(&capability))
             })
     }
+    /// The fields of every error class, as in `Program::error_layouts`.
+    pub(super) fn error_layouts(&self) -> Vec<Option<Vec<ActorValueLayout>>> {
+        let layout = |field: &ErrorField| self.value_layout(field.ty, true).ok();
+        let fields = |class: &ErrorClass| class.fields.iter().map(layout).collect();
+        self.errors.iter().map(fields).collect()
+    }
     fn error_identity(&self, class: usize) -> i64 {
         let fields = if self.errors[class].fields.is_empty() {
             0
