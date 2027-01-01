@@ -291,6 +291,8 @@ pub(super) enum Node<'a> {
     Expr(&'a mut Expr),
     /// The target of an assignment, before its parts.
     Place(&'a mut Expr),
+    /// An assignment, before its target.
+    Store(&'a Expr, &'a Expr),
 }
 pub(super) type Visit<'a> = dyn FnMut(Node<'_>) -> Result<(), String> + 'a;
 
@@ -321,7 +323,7 @@ pub(super) fn walk_fields(fields: &mut [RawField], visit: &mut Visit<'_>) -> Res
     }
     Ok(())
 }
-fn walk_class(class: &mut RawClass, visit: &mut Visit<'_>) -> Result<(), String> {
+pub(super) fn walk_class(class: &mut RawClass, visit: &mut Visit<'_>) -> Result<(), String> {
     walk_defaults(&mut class.type_parameters, visit)?;
     walk_fields(&mut class.fields, visit)?;
     for method in &mut class.methods {
@@ -411,6 +413,7 @@ fn walk_statement(statement: &mut Stmt, visit: &mut Visit<'_>) -> Result<(), Str
         | Stmt::Raise(value)
         | Stmt::Eval(value) => walk_expr(value, visit),
         Stmt::Set(place, value) => {
+            visit(Node::Store(place, value))?;
             visit(Node::Place(place))?;
             walk_expr(place, visit)?;
             walk_expr(value, visit)
@@ -480,6 +483,7 @@ pub(super) fn walk_expr(expr: &mut Expr, visit: &mut Visit<'_>) -> Result<(), St
     visit(Node::Expr(expr))?;
     match expr {
         Expr::Int(_)
+        | Expr::Double(_)
         | Expr::Bool(_)
         | Expr::Text(_)
         | Expr::Name(_)
@@ -595,6 +599,10 @@ enum Copy {
 struct Expander {
     /// Imports of each unit, by local name.
     imports: Vec<HashMap<String, usize>>,
+    named: Vec<namespace::Named>,
+    /// Copies of functions of other files, by the unit that calls each: the name
+    /// used there, and the unit and name of the copy.
+    called: Vec<(usize, String, (usize, String))>,
     reach: Vec<Reach>,
     /// Classes, interfaces and enums that are not generic, and whether each is
     /// public.
@@ -610,6 +618,8 @@ struct Expander {
     methods: HashMap<MethodKey, RawFunction>,
     /// The names and parameter counts of all generic methods.
     method_names: HashSet<(String, usize)>,
+    /// The functions that are not generic.
+    plain: HashSet<(usize, String, usize)>,
     made: HashSet<(usize, String, Option<usize>)>,
     templates: Templates,
     /// What the checker found for calls without type arguments.
@@ -682,6 +692,11 @@ pub(super) fn expand(units: &mut [RawUnit], answers: &Answers) -> Result<Templat
             }
         }
     }
+    for (unit, local, copy) in std::mem::take(&mut expander.called) {
+        units[unit].named.functions.insert(local, copy);
+    }
+    expander.remember_signatures()?;
+    expander.remember_enums();
     let mut templates = expander.templates;
     templates.functions = expander.functions;
     templates.enums = expander.enums;
@@ -693,6 +708,7 @@ impl Expander {
     /// Moves the generic declarations out of `unit` and records its types.
     fn declare(&mut self, index: usize, unit: &mut RawUnit) -> Result<(), String> {
         self.imports.push(unit.imports.clone());
+        self.named.push(unit.named.clone());
         self.reach.push(unit.reach.clone());
         let key = |name: &str| (index, name.to_owned());
         let (generic_interfaces, plain): (Vec<_>, Vec<_>) = std::mem::take(&mut unit.interfaces)
@@ -736,6 +752,8 @@ impl Expander {
                 return Err(error(format!("E_DUPLICATE: generic class {}", class.name)));
             }
             parameters.extend(class.type_parameters.iter().cloned());
+            let mut class = class;
+            arrow::check_generic_stores(&mut class)?;
             self.classes.insert(key, class);
         }
         for interface in generic_interfaces {
@@ -785,6 +803,10 @@ impl Expander {
             }
             parameters.extend(function.type_parameters.iter().cloned());
             self.functions.insert(key, function);
+        }
+        for function in &plain {
+            self.plain
+                .insert((index, function.name.clone(), function.params.len()));
         }
         unit.functions = plain;
         for TypeParameter { name, .. } in parameters {
@@ -938,7 +960,7 @@ impl Expander {
             Node::Type(ty) => self.ty(unit, ty),
             Node::Expr(Expr::Call(callee, arguments)) => self.callee(unit, callee, arguments.len()),
             Node::Expr(Expr::Member(owner, _)) => self.variant(unit, owner),
-            Node::Expr(_) | Node::Place(_) => Ok(()),
+            Node::Expr(_) | Node::Place(_) | Node::Store(..) => Ok(()),
         }
     }
     /// `Poll.Some<int>(7)` means `Poll<int>.Some(7)`.
@@ -998,17 +1020,49 @@ impl Expander {
     /// The unit and name of `name` or `import.name`, as written in `unit`.
     fn place(&self, unit: usize, path: &[String]) -> Option<(usize, String)> {
         match path {
-            [name] => Some((unit, name.clone())),
+            [name] => {
+                let named = self.named[unit].types.get(name);
+                Some(self.home(unit, name, named, |unit| {
+                    let key = (unit, name.clone());
+                    self.types.contains_key(&key)
+                        || self.actors.contains(&key)
+                        || self.classes.contains_key(&key)
+                        || self.interfaces.contains_key(&key)
+                        || self.enums.contains_key(&key)
+                }))
+            }
             [module, name] => Some((*self.imports[unit].get(module)?, name.clone())),
-            _ => None,
+            path => placed_name(path).ok()?,
         }
+    }
+    /// The unit and name of the declaration that `name` means in `unit`, where
+    /// `named` is an import of that one declaration.
+    fn home(
+        &self,
+        unit: usize,
+        name: &str,
+        named: Option<&(usize, String)>,
+        declares: impl Fn(usize) -> bool,
+    ) -> (usize, String) {
+        let own = declares(unit);
+        if let (false, Some(target)) = (own, named) {
+            return target.clone();
+        }
+        let mut owner = unit;
+        if !own && !self.imports[unit].contains_key(name) {
+            owner = (0..self.reach.len())
+                .find(|owner| declares(*owner) && self.reaches(*owner, name, unit))
+                .unwrap_or(unit);
+        }
+        (owner, name.to_owned())
     }
     fn reaches(&self, owner: usize, name: &str, unit: usize) -> bool {
         owner == unit || self.reach[owner].shares(name, &self.reach[unit])
     }
     /// Replaces the generic classes and interfaces named in `ty` by their copies.
     fn ty(&mut self, unit: usize, ty: &mut TypeSyntax) -> Result<(), String> {
-        if ty.name.first().is_some_and(|name| name == UNIT) {
+        let marked = ty.name.first().is_some_and(|name| name == UNIT);
+        if marked && ty.args.is_empty() {
             return Ok(());
         }
         for argument in &mut ty.args {
@@ -1027,6 +1081,8 @@ impl Expander {
                 ty.name.join(".")
             )));
         }
+        // Like in `resolve_type`, this name was checked where it was written.
+        let unit = if marked { key.0 } else { unit };
         if let Some(interface) = self.interfaces.get(&key) {
             if !self.reaches(key.0, &key.1, unit) && !interface.public {
                 return Err(error(format!("private interface {}", interface.name)));
@@ -1113,13 +1169,22 @@ impl Expander {
             _ => return Ok(()),
         };
         let name = path.last().expect("a name");
-        let function = self
-            .place(unit, &path)
+        let place = match path.as_slice() {
+            [name] => {
+                let named = self.named[unit].functions.get(name);
+                Some(self.home(unit, name, named, |unit| {
+                    let key = (unit, name.clone(), arity);
+                    self.functions.contains_key(&key) || self.plain.contains(&key)
+                }))
+            }
+            path => self.place(unit, path),
+        };
+        let function = place
             .and_then(|(owner, name)| Some((owner, self.functions.get(&(owner, name, arity))?)));
         let Some((owner, function)) = function else {
             return self.method(unit, callee, written, arity);
         };
-        if !self.reaches(owner, name, unit) && !function.public {
+        if !self.reaches(owner, &function.name, unit) && !function.public {
             return Err(error("private imported function"));
         }
         // What is left out follows from the arguments of the call.
@@ -1130,7 +1195,7 @@ impl Expander {
         {
             let site = self.site.clone();
             self.site.2 += 1;
-            let key = (owner, name.clone(), arity);
+            let key = (owner, function.name.clone(), arity);
             let Some(Answer::Types(found)) = self.answers.get(&site) else {
                 let mut written = written;
                 if let Some(written) = &mut written {
@@ -1158,6 +1223,12 @@ impl Expander {
             &function.type_parameters,
             &arguments,
         )?;
+        // `f<int>` of another file, under the name it has here.
+        let local = format!("{name}{}", &copy[function.name.len()..]);
+        if owner != unit && path.len() == 1 {
+            let copy = (owner, copy.clone());
+            self.called.push((unit, local.clone(), copy));
+        }
         if self.is_new((owner, copy.clone(), Some(arity)))? {
             function.name.clone_from(&copy);
             function.type_parameters.clear();
@@ -1171,9 +1242,64 @@ impl Expander {
             self.queue.push_back((owner, Copy::Function(function)));
         }
         if let Expr::Name(name) | Expr::Member(_, name) = callee {
-            *name = copy;
+            *name = local;
         }
         Ok(())
+    }
+    /// Inference reads the signatures of generic functions and methods and the
+    /// fields of generic enums once the generics are gone from the units.
+    fn remember_signatures(&mut self) -> Result<(), String> {
+        let mut types = Vec::new();
+        let functions = self.functions.iter_mut().map(|(key, item)| (key.0, item));
+        let methods = self.methods.iter_mut().map(|(key, item)| (key.0, item));
+        for (unit, function) in functions.chain(methods) {
+            walk_function(function, &mut |node| {
+                if let Node::Type(ty) = node {
+                    types.push((unit, ty.clone()));
+                }
+                Ok(())
+            })?;
+        }
+        for (key, item) in &mut self.enums {
+            types.extend(item.types_mut().map(|ty| (key.0, ty.clone())));
+        }
+        for (unit, ty) in types {
+            self.remember_heads(unit, &ty);
+        }
+        Ok(())
+    }
+    /// A pattern may name a generic enum without type arguments, in every way
+    /// that its file can name it.
+    fn remember_enums(&mut self) {
+        for unit in 0..self.imports.len() {
+            let own = self.enums.keys().map(|(_, name)| vec![name.clone()]);
+            let named = self.named[unit].types.keys().map(|name| vec![name.clone()]);
+            let modules = self.imports[unit].iter().flat_map(|(module, owner)| {
+                let names = self.enums.keys().filter(move |(unit, _)| unit == owner);
+                names.map(move |(_, name)| vec![module.clone(), name.clone()])
+            });
+            for path in own.chain(named).chain(modules).collect::<Vec<_>>() {
+                if let Some(key) = self.place(unit, &path)
+                    && self.enums.contains_key(&key)
+                {
+                    self.templates.heads.insert((unit, path), key);
+                }
+            }
+        }
+    }
+    /// Records what a generic type names in `unit`.
+    fn remember_heads(&mut self, unit: usize, ty: &TypeSyntax) {
+        if !ty.args.is_empty()
+            && let Some(key) = self.place(unit, &ty.name)
+            && (self.classes.contains_key(&key)
+                || self.interfaces.contains_key(&key)
+                || self.enums.contains_key(&key))
+        {
+            self.templates.heads.insert((unit, ty.name.clone()), key);
+        }
+        for argument in &ty.args {
+            self.remember_heads(unit, argument);
+        }
     }
     fn remember(
         &mut self,
@@ -1255,6 +1381,7 @@ impl Expander {
             let name = match name.as_str() {
                 "string" => "String",
                 "boolean" => "bool",
+                "f64" => "double",
                 name => name,
             };
             if RESERVED.contains(&name) || name.starts_with('$') || primitive_type(name).is_some() {
@@ -1274,7 +1401,9 @@ impl Expander {
             return Err(error("E_GENERIC: an actor cannot be a type argument yet"));
         }
         match self.types.get(&key) {
-            Some(false) if key.0 != unit => Err(error(format!("private type {written}"))),
+            Some(false) if !self.reaches(key.0, &key.1, unit) => {
+                Err(error(format!("private type {written}")))
+            }
             Some(_) if ty.args.is_empty() => Ok(placed(key.0, key.1)),
             _ => Err(error(format!("unknown type {written}"))),
         }
@@ -1288,6 +1417,16 @@ fn copy_name(name: &str, arguments: &[TypeSyntax]) -> String {
     format!("{name}<{}>", shown.join(", "))
 }
 
+/// The unit and name in a type made by `placed`.
+pub(super) fn placed_name(path: &[String]) -> Result<Option<(usize, String)>, String> {
+    match path {
+        [marker, unit, name] if marker == UNIT => {
+            let unit = unit.parse().map_err(|_| error("type argument unit"))?;
+            Ok(Some((unit, name.clone())))
+        }
+        _ => Ok(None),
+    }
+}
 pub(super) fn placed(unit: usize, name: String) -> TypeSyntax {
     TypeSyntax {
         name: vec![UNIT.into(), unit.to_string(), name],

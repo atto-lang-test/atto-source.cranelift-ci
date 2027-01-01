@@ -353,6 +353,7 @@ impl Declarations {
                 });
             }
         }
+        self.share_types();
         for unit in 0..self.units.len() {
             for raw in self.units[unit].enums.clone() {
                 let id = self.enum_names[&(unit, raw.name.clone())];
@@ -389,26 +390,21 @@ impl Declarations {
             let mut fields = Vec::new();
             let mut used = HashSet::from([0]);
             for (field, syntax) in raw_fields {
-                let place = match syntax.name.as_slice() {
+                let key = match syntax.name.as_slice() {
                     [name] => Some((unit, name.clone())),
-                    // A copy names its types by the unit that declares them.
-                    [marker, owner, name] if marker == generics::UNIT => {
-                        owner.parse().ok().map(|owner| (owner, name.clone()))
-                    }
-                    _ => None,
+                    path => generics::placed_name(path)?,
                 };
-                let nested = place.and_then(|key| Some((*self.enum_names.get(&key)?, key)));
-                if let Some((nested, (owner, name))) = nested {
-                    let raw = self.units[owner]
-                        .enums
-                        .iter()
-                        .find(|raw| raw.name == name)
-                        .cloned()
-                        .expect("registered enum");
-                    self.define_enum(owner, nested, &raw, depth + 1)?;
+                if let Some((from, name)) = key
+                    && let Some(nested) = self.enum_names.get(&(from, name.clone())).copied()
+                {
+                    let (home, name) = namespace::type_home(&self.units, from, &name);
+                    let raw = self.units[home].enums.iter().find(|raw| raw.name == name);
+                    let raw = raw.cloned().ok_or_else(|| error("missing enum"))?;
+                    self.define_enum(home, nested, &raw, depth + 1)?;
                 }
                 let ty = self.resolve_member(unit, syntax)?;
                 let kinds = match ty {
+                    Ty::Double => vec![Ty::Double],
                     Ty::Int | Ty::Bool | Ty::Enum(_) => vec![Ty::Int],
                     Ty::Text => vec![Ty::Text],
                     Ty::Data(nested) if !self.enums[nested].cells.is_empty() => {
@@ -416,7 +412,7 @@ impl Declarations {
                     }
                     _ => {
                         return Err(error(
-                            "E_TYPE: enum fields are int, bool, String or another enum",
+                            "E_TYPE: enum fields are int, double, bool, String or another enum",
                         ));
                     }
                 };
@@ -482,7 +478,7 @@ impl Declarations {
         let Some(id) = self.enum_names.get(&(unit, name.to_owned())).copied() else {
             return Ok(self.target_enum(name));
         };
-        if !self.reaches(unit, name, from) && !self.enums[id].public {
+        if !self.admits((unit, name, None), from, self.enums[id].public) {
             return Err(error(format!("private enum {name}")));
         }
         Ok(Some(self.enum_type(id)))
@@ -713,10 +709,10 @@ impl Checker<'_> {
             let [left, right] =
                 sides.map(|side| Box::new(cell(id, cells.len(), Value::Local(side), at)));
             let test = Value::Binary(
-                if *kind == Ty::Text {
-                    Binary::TextEq
-                } else {
-                    Binary::Eq
+                match kind {
+                    Ty::Text => Binary::TextEq,
+                    Ty::Double => Binary::Double(DoubleOp::Eq),
+                    _ => Binary::Eq,
                 },
                 left,
                 right,

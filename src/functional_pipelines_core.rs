@@ -1596,6 +1596,9 @@ pub(crate) enum LinkedImportKind {
     Module,
     /// The public declarations of a file that declares no module.
     Namespace,
+    /// One type of a file, with the keyword that declares it.
+    #[allow(dead_code)] // Constructed by the CLI, like `Function`.
+    Type(&'static str),
 }
 
 pub(crate) struct LinkedUnit {
@@ -1722,6 +1725,9 @@ impl ScalarGraph {
             }
             if *kind == LinkedImportKind::Namespace {
                 return Err("E_LINK_UNSUPPORTED_IMPORT_KIND: importing a file as a namespace needs the nominal front end".into());
+            }
+            if let LinkedImportKind::Type(keyword) = kind {
+                return Err(format!("E_LINK_UNSUPPORTED_IMPORT_KIND: importing one {keyword} needs the nominal front end"));
             }
             validate_source_envelope(text)?;
             let prefix = format!("$module_{}", self.next_id);

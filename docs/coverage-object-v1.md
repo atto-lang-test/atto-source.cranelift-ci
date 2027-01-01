@@ -75,3 +75,5 @@ atto-source.llvm stores with the event (its `docs/ACTOR_EVENTS_V1.md`).
 
 `orescranelift --instrument-capabilities` prints the capability manifest.
 Coverage is level L1: the backend has no error or cleanup hooks, which L2 needs.
+So is the debugger: only spawns and sends name their statement, and there are no
+events for throw, raise, suspend or resume.

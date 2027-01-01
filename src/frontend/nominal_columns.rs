@@ -58,7 +58,7 @@ fn of_local(local: usize) -> std::ops::Range<Column> {
 }
 /// Elements that hold no reference.
 fn scalar(ty: Ty) -> bool {
-    matches!(ty, Ty::Int | Ty::Bool | Ty::Enum(_))
+    matches!(ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Enum(_))
 }
 /// The row class when `class` is a store. What a function value captures also has
 /// a class number, which is beyond the declared ones.
@@ -384,6 +384,7 @@ impl Collector<'_> {
                 | Instruction::Throw(value)
                 | Instruction::Raise(value)
                 | Instruction::Eval(value)
+                | Instruction::DropArray(value)
                 | Instruction::Return(Some(value)) => self.value(value)?,
                 Instruction::Try(body, _, catch) => {
                     self.inner(0, false, body)?;
@@ -626,6 +627,7 @@ impl Rewriter<'_> {
                 | Instruction::Throw(value)
                 | Instruction::Raise(value)
                 | Instruction::Eval(value)
+                | Instruction::DropArray(value)
                 | Instruction::Return(Some(value)) => self.value(value),
                 Instruction::Try(body, failure, catch) => {
                     *failure = self.moved(*failure);
@@ -965,6 +967,7 @@ mod tests {
                 Instruction::Let(_, read)
                 | Instruction::Set(_, read)
                 | Instruction::Eval(read)
+                | Instruction::DropArray(read)
                 | Instruction::Return(Some(read)) => value(read, inside),
                 _ => 0,
             };
