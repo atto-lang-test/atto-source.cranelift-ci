@@ -541,18 +541,17 @@ impl Checker<'_> {
                     .expect(*ty, ty.owner())?,
             );
         }
+        // Its place among the unary actors, which have a table of their own.
+        let descriptor = self.declarations.actors[..id]
+            .iter()
+            .filter(|a| a.generic.is_some())
+            .count();
         Ok(self.cli_value(
             Ty::SpawnFuture(id),
             if contract.v2 {
-                CliOp::ActorSpawnV2(
-                    self.declarations.actors[..id]
-                        .iter()
-                        .filter(|a| a.generic.is_some())
-                        .count(),
-                    selection,
-                )
+                CliOp::ActorSpawnV2(descriptor, selection)
             } else {
-                CliOp::ActorSpawn(id, selection)
+                CliOp::ActorSpawn(descriptor, selection)
             },
             operands,
         ))

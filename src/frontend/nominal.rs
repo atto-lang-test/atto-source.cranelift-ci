@@ -2789,6 +2789,10 @@ impl Parser {
                     enums.push(self.enumeration(public)?);
                 } else if self.eat("interface") {
                     interfaces.push(self.interface(public)?);
+                } else if self.peek() == "untrusted" {
+                    return Err(error(
+                        "an untrusted actor runs only inside a tenant VM, which this program is not",
+                    ));
                 } else if matches!(
                     self.peek(),
                     "actor" | "isolated" | "serial" | "unary" | "shared"
@@ -5329,19 +5333,22 @@ impl Declarations {
                         "actor {qualified}: only a general actor, whose receive takes ActorMail<T>, can migrate its state yet"
                     )));
                 }
+                if actor.isolated {
+                    // Never run it on the shared carriers instead.
+                    return Err(error(format!(
+                        "actor {qualified}: only a general actor, whose receive takes ActorMail<T>, can be isolated yet"
+                    )));
+                }
                 if actor.on_start.is_some() {
                     return Err(error("actor declares both init and on_start"));
                 }
                 let id = result.actors.len();
                 let index = result.functions.len();
                 let generic = if let Some((request, reply)) = actor.contract {
-                    if actor.isolated
-                        || actor.members.iter().any(|(member, _)| member.suspends)
+                    if actor.members.iter().any(|(member, _)| member.suspends)
                         || actor.receive.suspends
                     {
-                        return Err(error(
-                            "generic actor isolation/member suspension profile unavailable",
-                        ));
+                        return Err(error("generic actor member suspension profile unavailable"));
                     }
                     let message = result.resolve_member(unit, &request)?;
                     let reply = result.resolve_member(unit, &reply)?;
