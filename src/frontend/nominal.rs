@@ -5980,7 +5980,14 @@ impl<'d> Checker<'d> {
                 subject.clone(),
                 arms.iter()
                     .map(|(pattern, arm)| {
-                        let arm = Expr::Prefix("return".into(), Box::new(arm.clone()));
+                        let returned = |value: &Expr| {
+                            Box::new(Expr::Prefix("return".into(), Box::new(value.clone())))
+                        };
+                        // The counter of an arm stays outermost.
+                        let arm = match arm {
+                            Expr::Cover(site, value) => Expr::Cover(*site, returned(value)),
+                            value => *returned(value),
+                        };
                         (pattern.clone(), arm)
                     })
                     .collect(),
