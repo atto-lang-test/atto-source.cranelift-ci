@@ -17,6 +17,7 @@ pub susp fnc main(): int {
     } finally { stdio.println("cleanup"); }
     return 1;
   };
+  await process.sleep_async(20);
   val endless = task<int> {
     loop { await process.sleep_async(0); }
     return 1;
