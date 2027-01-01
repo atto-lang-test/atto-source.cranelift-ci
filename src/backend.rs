@@ -1191,6 +1191,40 @@ fn emit_scalar_object(source: &Program, unsigned: bool) -> Result<Vec<u8>, Strin
 pub(crate) fn emit_qualified_provider(source: &Program, export: &str) -> Result<Vec<u8>, String> {
     emit_scalar_object_named(source, false, Some(export))
 }
+/// Add one scalar program to `module` as a private function with the internal
+/// entry ABI: four i64 values and an output pointer, returning a status.
+#[allow(dead_code)] // library only: the binaries compile this file too
+pub(crate) fn define_local_scalar(
+    module: &mut ObjectModule,
+    source: &Program,
+    name: &str,
+) -> Result<cranelift_module::FuncId, String> {
+    let (mut ctx, id) = prepare_ir_named(
+        source,
+        module,
+        Linkage::Local,
+        false,
+        None,
+        false,
+        Some(name),
+    )?;
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+/// Verify generated IR, then compile it into `module`.
+#[allow(dead_code)] // library only: the binaries compile this file too
+pub(crate) fn define_checked(
+    module: &mut ObjectModule,
+    id: cranelift_module::FuncId,
+    ctx: &mut cranelift_codegen::Context,
+) -> Result<(), String> {
+    validate_ir(&ctx.func, module.isa())?;
+    module.define_function(id, ctx).map_err(|e| e.to_string())
+}
+
 fn emit_scalar_object_named(
     source: &Program,
     unsigned: bool,

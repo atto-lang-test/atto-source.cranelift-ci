@@ -204,6 +204,15 @@ pub fn output(source: &str) -> String {
 fn print(source: &str, others: &[(&str, &str)]) -> Option<String> {
     let object =
         compile_package(source, others).unwrap_or_else(|error| panic!("{source}\n{error}"));
+    print_object(object)
+}
+
+/// `None` is a checked guest failure.
+pub fn run_object(object: Vec<u8>) -> Option<i64> {
+    Some(print_object(object)?.trim().parse().unwrap())
+}
+
+fn print_object(object: Vec<u8>) -> Option<String> {
     let directory = scratch();
     let file = |name: &str| directory.join(name);
     fs::write(file("host.c"), HOST).unwrap();
@@ -224,6 +233,6 @@ fn print(source: &str, others: &[(&str, &str)]) -> Option<String> {
     if out.status.code() == Some(9) {
         return None;
     }
-    assert!(out.status.success(), "{source}\n{out:?}");
+    assert!(out.status.success(), "{out:?}");
     Some(String::from_utf8(out.stdout).unwrap())
 }
