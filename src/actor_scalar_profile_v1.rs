@@ -62,8 +62,10 @@ use crate::frontend;
 /// Shared cross-backend upgrade status codes, defined once with the arena.
 pub use crate::actor_arena::upgrade_v1::UpgradeStatus;
 
+mod interface;
 mod migration;
 mod native_image;
+pub use interface::{ABI_PROFILE, ActorInterface, INTERFACE_FORMAT, native_actor_interface};
 use migration::{Block, BlockStep};
 pub use native_image::{IMAGE_MAGIC, IMAGE_VERSION, emit_native_image, native_image_manifest};
 type MigrationDecl = Block<Vec<Tok>>;

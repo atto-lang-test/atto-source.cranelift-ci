@@ -142,14 +142,14 @@ pub fn native_image_manifest(source: &str) -> Result<String, String> {
 
 /// The value an upgraded actor may give a field it did not have. An upgrade
 /// does not run on_start, so a field that assigns has none.
-fn upgrade_constant(decl: &ActorDecl, at: usize) -> Option<i64> {
+pub(super) fn upgrade_constant(decl: &ActorDecl, at: usize) -> Option<i64> {
     decl.fields[at]
         .constant_init
         .filter(|_| !decl.start.iter().any(|(field, _)| *field == at))
 }
 
 /// Refuse a source that can only run as an upgrade of another image.
-fn check_restartable(decl: &ActorDecl) -> Result<(), String> {
+pub(super) fn check_restartable(decl: &ActorDecl) -> Result<(), String> {
     // A supervisor restart runs this image's own init, whatever it replaced.
     let mut ready: Vec<bool> = decl
         .fields
