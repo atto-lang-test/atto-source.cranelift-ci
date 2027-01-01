@@ -1,4 +1,5 @@
 // flags: --carriers 1 --threads 4
+// scheduled: yes
 // flags: --carriers 4 --threads 4
 // order: shared 30 | own 30 | 90
 // threads: own:Own=1

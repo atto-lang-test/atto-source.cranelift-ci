@@ -12,6 +12,8 @@
 #   // threads: own:Busy=2     while it runs, so many of its threads have this
 #                              name (on Linux, where others can see the names)
 #   // stop: text              it gets SIGTERM once it has printed this line
+#   // scheduled: yes          it also runs in chosen orders, like in atto test --race:
+#                              the same order twice gives the same record
 # and its reject/ programs start with the error that the compiler must give:
 #   // expect: text
 #
@@ -104,6 +106,28 @@ run_once() { # run_once NAME FILE BINARY RUN FLAGS
     done <<< "$(said never "$file")"
 }
 
+# The orders that `atto test --race` tries. There every actor is on one carrier.
+run_scheduled() { # run_scheduled NAME DIR
+    local name="$1" at="$2/scheduled" seed turn status pid end
+    ATTO_SCHEDULE_CONTROL=1 bash "$llvm/scripts/build-native-source-cli.sh" "$2.o" "$at" > "$2/scheduled.log" 2>&1 ||
+        { fail "$name" 'it did not link for chosen orders' "$2/scheduled.log"; return 0; }
+    for seed in 1 2 3; do
+        printf 'random %s\n' "$seed" > "$at/plan-$seed"
+        for turn in 1 2; do
+            status=0
+            rm -f "$at/trace-$seed-$turn"
+            "$at/native-cli" --threads 8 --schedule-plan "$at/plan-$seed" --schedule-trace "$at/trace-$seed-$turn" > "$at/run.log" 2>&1 &
+            pid=$!
+            end=$((SECONDS + 120))
+            while alive "$pid" && ((SECONDS < end)); do sleep 0.05; done
+            kill -KILL "$pid" 2>/dev/null || true
+            wait "$pid" || status=$?
+            if ((status != 42)); then fail "$name" "order $seed: exit $status, expected 42" "$at/run.log"; return 0; fi
+        done
+        if ! cmp -s "$at/trace-$seed-1" "$at/trace-$seed-2"; then fail "$name" "order $seed gave two different records"; return 0; fi
+    done
+}
+
 one() { # one SUITE KIND NAME
     local name="$1/$3" file="$root/tests/fixtures/$1/$2/$3.atto" at="$output/$1/$3" expected flags run=0
     mkdir -p "$at"
@@ -126,6 +150,7 @@ one() { # one SUITE KIND NAME
         run=$((run + 1))
         run_once "$name" "$file" "$at" "$run" "$flags"
     done <<< "$(said flags "$file")"
+    if [[ -n "$(said scheduled "$file")" ]]; then run_scheduled "$name" "$at"; fi
     if [[ ! -e "$output/results/${name//\//-}.failed" ]]; then printf 'ok   %s (%s runs)\n' "$name" "$run"; fi
 }
 

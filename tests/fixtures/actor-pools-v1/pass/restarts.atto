@@ -1,4 +1,5 @@
 // flags: --carriers 1
+// scheduled: yes
 // flags: --carriers 4
 // order: started | actor Worker restarted after a failure | started | kept 142
 // An isolated actor under the workers supervisor restarts with its state, on

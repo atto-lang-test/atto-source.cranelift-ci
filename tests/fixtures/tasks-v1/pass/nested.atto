@@ -1,4 +1,5 @@
 // flags: --carriers 1
+// scheduled: yes
 // flags: --carriers 4
 // order: inner | outer | 55
 // A task can start tasks and wait for them, and so can what it calls.

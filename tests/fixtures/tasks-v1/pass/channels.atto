@@ -1,4 +1,5 @@
 // flags: --carriers 1
+// scheduled: yes
 // flags: --carriers 4
 // order: 5050 | withdrawn | 8 | 9
 // Tasks hand values to each other. A full channel makes the writer wait, and a

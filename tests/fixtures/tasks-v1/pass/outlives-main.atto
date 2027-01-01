@@ -1,4 +1,5 @@
 // flags: --carriers 1
+// scheduled: yes
 // flags: --carriers 4
 // order: main is done | got 1 | got 2
 // Main has returned. Its task still sends, and the actor still receives.
