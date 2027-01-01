@@ -5,6 +5,7 @@
 //! handle, so they can be dropped in any order.
 mod ffi;
 mod turn;
+mod types;
 
 use ffi::Raw;
 use std::ffi::CString;
@@ -13,8 +14,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use turn::Queue;
 pub use turn::TenantTurn;
+pub use types::{ActorTypes, ValueRefused};
 
-const REQUIRED_API_VERSION: u32 = 3;
+const REQUIRED_API_VERSION: u32 = 4;
 
 macro_rules! codes {
     ($(#[$doc:meta])* $name:ident { $($variant:ident = $code:literal),+ $(,)? }) => {

@@ -1,4 +1,4 @@
-//! `TenantVmCApi.h`, version 3.
+//! `TenantVmCApi.h`, version 4.
 use crate::{TenantLimits, TenantUsage};
 use std::ffi::{c_char, c_void};
 
@@ -49,6 +49,35 @@ unsafe extern "C" {
     ) -> i32;
     pub fn ores_vm_c_queue_take(queue: Raw, ends: *mut TurnEnd, capacity: u32) -> u32;
     pub fn ores_vm_c_turn_end_free(end: *const TurnEnd);
+    pub fn ores_vm_c_types_read(
+        actors_json: *const u8,
+        actors_json_length: u64,
+        sha256: *const c_char,
+        types: *mut Raw,
+        output: *mut u8,
+        output_capacity: u64,
+        output_length: *mut u64,
+    ) -> i32;
+    pub fn ores_vm_c_types_free(types: Raw);
+    pub fn ores_vm_c_to_frame(
+        types: Raw,
+        kind: u32,
+        type_name: *const c_char,
+        json: *const u8,
+        json_length: u64,
+        output: *mut u8,
+        output_capacity: u64,
+        output_length: *mut u64,
+    ) -> i32;
+    pub fn ores_vm_c_from_frame(
+        types: Raw,
+        kind: u32,
+        frame: *const u8,
+        frame_length: u64,
+        output: *mut u8,
+        output_capacity: u64,
+        output_length: *mut u64,
+    ) -> i32;
 }
 
 /// `OresVmCTurnEnd`
