@@ -1,0 +1,33 @@
+// A function value that throws runs its own cleanup, then its caller's.
+// out: inner 1
+// out: outer
+// out: inner 9
+// out: outer
+// out: caught big
+// out: trapped big
+// exit: 0
+fnc use((fnc(int) => int) f, int n): int {
+  defer { stdio.println("outer"); };
+  return f(n);
+}
+fnc safe((fnc(int) => int) f, int n): int {
+  try { return use(f, n); } catch (e) { stdio.println("caught " + e.message); return -1; }
+}
+pub fnc main(): int {
+  val fnc(int) => int f = |n| -> {
+    defer { stdio.println("inner " + to_string(n)); };
+    if n > 5 do throw! new Error("big"); fi
+    return n + 1;
+  };
+  if safe(f, 1) != 2 || safe(f, 9) != -1 do return 1; fi
+  val fnc(int) => int g = |n| -> {
+    if n > 5 do throw! new Error("big"); fi
+    return n;
+  };
+  val one = trap! g(7);
+  do match one over
+    on Ok(v) -> { return 2; }
+    on Err(e) -> { stdio.println("trapped " + e.message); }
+  end
+  return 0;
+}
