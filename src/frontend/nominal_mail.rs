@@ -170,10 +170,13 @@ impl Parser {
         params: Vec<Parameter>,
     ) -> Result<OutsideMethod, String> {
         let targets = self.targets.len();
+        let entry = self.cover_outside(&owner, &name, params.len());
         if !self.eat(":") {
             self.need("->")?;
         }
         let result = self.ty(0)?;
+        self.cover_signature(Some(&receiver), &params, Some(&result));
+        self.cover_type(None);
         // Without a clause the receiver decides: `mut self` may write.
         let effects = if self.peek() == "using" {
             Some(self.actor_effects()?)
@@ -184,8 +187,10 @@ impl Parser {
             return Err(error("E_STATE: `using state.write` requires `mut self`"));
         }
         self.need("{")?;
-        let body = self.statements(&["}"], 0)?;
+        let mut body = self.statements(&["}"], 0)?;
         self.need("}")?;
+        self.cover_end();
+        body.splice(0..0, entry);
         if !(type_parameters.is_empty() && own_parameters.is_empty()) {
             self.no_targets_since(targets)?;
         }

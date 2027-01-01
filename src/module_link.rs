@@ -619,7 +619,7 @@ fn manifest_has_package_name(source: &str) -> bool {
     saw_schema && saw_package && saw_name
 }
 
-fn absolute_entry(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn absolute_entry(path: &Path) -> Result<PathBuf, String> {
     // Do not normalize a lexical .. that the CLI's no-follow policy rejected.
     if path
         .components()
@@ -1379,7 +1379,7 @@ pub(crate) fn load_linked_units(
     entry_path: &Path,
     source: ImportHeader<'_>,
 ) -> Result<(String, Vec<LinkedUnit>), String> {
-    let (body, units, _) = load_source_graph(entry_path, source, MAX_MODULE_BYTES, false)?;
+    let (body, units, _) = load_source_graph(entry_path, source, MAX_MODULE_BYTES, false, None)?;
     Ok((body, units))
 }
 
@@ -1387,8 +1387,44 @@ pub(crate) fn load_nominal_linked_units(
     entry_path: &Path,
     source: ImportHeader<'_>,
 ) -> Result<(String, Vec<LinkedUnit>), String> {
-    let (body, units, _) = load_source_graph(entry_path, source, MAX_NOMINAL_MODULE_BYTES, false)?;
+    let max = MAX_NOMINAL_MODULE_BYTES;
+    let (body, units, _) = load_source_graph(entry_path, source, max, false, None)?;
     Ok((body, units))
+}
+
+/// The files that a program was read from besides its own, each with the SHA-256
+/// of what was read, or `None` when it could not be read.
+pub(crate) type Reads = std::collections::BTreeMap<PathBuf, Option<String>>;
+
+/// As the ordinary loaders, for the index: notes in `reads` what was read, also
+/// when loading fails. With `siblings`, as `load_with_namespaces`.
+pub(crate) fn load_for_index(
+    entry_path: &Path,
+    source: &str,
+    siblings: bool,
+    reads: &mut Reads,
+) -> Result<WholeProgram, String> {
+    let header = source_with_import_header(source)?;
+    if header.is_none() && !siblings {
+        return Ok(WholeProgram {
+            body: source.to_owned(),
+            units: Vec::new(),
+            siblings: Vec::new(),
+        });
+    }
+    let header = header.unwrap_or(ImportHeader {
+        source: Cow::Borrowed(source),
+        offsets: Vec::new(),
+        reexports: Vec::new(),
+    });
+    let max = MAX_NOMINAL_MODULE_BYTES;
+    let (body, units, siblings) =
+        load_source_graph(entry_path, header, max, siblings, Some(reads))?;
+    Ok(WholeProgram {
+        body,
+        units,
+        siblings,
+    })
 }
 
 /// A program with the files of its namespaces that no import names.
@@ -1414,7 +1450,7 @@ pub(crate) fn load_with_namespaces(
         reexports: Vec::new(),
     });
     let (body, units, siblings) =
-        load_source_graph(entry_path, header, MAX_NOMINAL_MODULE_BYTES, true)?;
+        load_source_graph(entry_path, header, MAX_NOMINAL_MODULE_BYTES, true, None)?;
     Ok((!siblings.is_empty()).then_some(WholeProgram {
         body,
         units,
@@ -1427,6 +1463,7 @@ fn load_source_graph(
     source: ImportHeader<'_>,
     module_bytes: u64,
     whole_namespaces: bool,
+    reads: Option<&mut Reads>,
 ) -> Result<(String, Vec<LinkedUnit>, Vec<PathBuf>), String> {
     // Modern cross-file semantics must not be silently enabled for the
     // historical .ores compatibility profile.
@@ -1462,6 +1499,7 @@ fn load_source_graph(
         expanded_edges: 0,
         modules: HashMap::new(),
         module_bytes,
+        reads,
     };
     let scope = match &root {
         Some(root) => graph.admit_module_names(root, &entry, &body)?,
@@ -1610,9 +1648,16 @@ struct SourceGraph<'a> {
     /// The file that defines each full module name of a package.
     modules: HashMap<(PathBuf, String), PathBuf>,
     module_bytes: u64,
+    reads: Option<&'a mut Reads>,
 }
 
 impl SourceGraph<'_> {
+    fn note_read(&mut self, path: &Path, source: Option<&str>) {
+        if let Some(reads) = &mut self.reads {
+            let hash = source.map(|text| orescranelift::sha256::hex_digest(text.as_bytes()));
+            reads.insert(path.to_path_buf(), hash);
+        }
+    }
     /// A namespace holds at most one module of a given name, whichever files of
     /// the package add to it. Returns the namespace, named with its package.
     fn admit_module_names(
@@ -1717,6 +1762,7 @@ impl SourceGraph<'_> {
                 if self.edges.len() > MAX_SOURCE_GRAPH_EDGES {
                     return Err("E_LINK_SOURCE_GRAPH_LIMIT".into());
                 }
+                self.note_read(&file.path, Some(&file.source));
                 self.admit_module_names(package, &file.path, &file.source)?;
                 self.visiting.insert(file.path.clone());
                 let imports =
@@ -1905,7 +1951,9 @@ impl SourceGraph<'_> {
             if !self.visiting.insert(path.clone()) {
                 return Err("E_LINK_CYCLIC_IMPORT_UNSUPPORTED".into());
             }
-            let source = load_bounded(&path, self.module_bytes)?;
+            let source = load_bounded(&path, self.module_bytes);
+            self.note_read(&path, source.as_deref().ok());
+            let source = source?;
             let scope = self.admit_module_names(owner, &path, &source)?;
             let namespace = key
                 .map(|key| published_header(owner, &path, &source, key))
