@@ -13,7 +13,7 @@ fnc use((fnc(int) => int) f, int n): int {
 fnc safe((fnc(int) => int) f, int n): int {
   try { return use(f, n); } catch (e) { stdio.println("caught " + e.message); return -1; }
 }
-pub fnc main(): int {
+pub susp fnc main(): int {
   val fnc(int) => int f = |n| -> {
     defer { stdio.println("inner " + to_string(n)); };
     if n > 5 do throw! new Error("big"); fi

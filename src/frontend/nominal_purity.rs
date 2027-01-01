@@ -267,6 +267,12 @@ impl<'a> Effects<'a> {
                 self.values(args);
             }
             Value::TrapCall(_, _, value) | Value::TrapFlat(_, value) => self.value(value),
+            Value::HeldAwait(future, _, calls) => {
+                self.mark("await");
+                self.calls
+                    .extend(calls.iter().map(|(_, function, _)| *function));
+                self.value(future);
+            }
             Value::Await(_, future) | Value::TrapAwait(_, future) => {
                 self.mark("await");
                 self.value(future);
