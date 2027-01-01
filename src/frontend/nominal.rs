@@ -578,7 +578,7 @@ impl Reach {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct RawUnit {
     reach: Reach,
     namespace: Option<String>,
@@ -602,6 +602,8 @@ struct RawUnit {
     imports: HashMap<String, usize>,
     /// Imports of one declaration.
     named: namespace::Named,
+    /// What the file publishes from other files.
+    reexports: Vec<export::Reexport>,
     provider: Option<cli::Provider>,
     uses_http: bool,
 }
@@ -2755,6 +2757,7 @@ impl Parser {
         let mut file_modules: Vec<RawUnit> = Vec::new();
         let mut internal = HashSet::new();
         let mut exports = Vec::new();
+        let mut reexports = Vec::new();
         let terminator = if module.is_some() { "end" } else { "<eof>" };
         while self.peek() != terminator {
             let internal_module = self.peek() == "internal" && {
@@ -2777,10 +2780,10 @@ impl Parser {
                 continue;
             }
             if module.is_none() && self.eat("export") {
-                if exports.len() == MAX_FUNCTIONS {
+                if exports.len() + reexports.len() >= MAX_FUNCTIONS {
                     return Err(error("declaration limit"));
                 }
-                exports.push(self.export()?);
+                self.export(&mut exports, &mut reexports)?;
                 continue;
             }
             if module.is_none() && self.eat("internal") {
@@ -2943,6 +2946,7 @@ impl Parser {
             aliases,
             imports: HashMap::new(),
             named: namespace::Named::default(),
+            reexports,
             provider: None,
         };
         unit.apply(&exports)?;
@@ -2956,6 +2960,7 @@ impl Parser {
             && unit.interfaces.is_empty()
             && unit.actors.is_empty()
             && unit.functions.is_empty()
+            && unit.reexports.is_empty()
         {
             let mut library = unit.file_modules.remove(0);
             library.namespace = unit.namespace;
@@ -3016,6 +3021,9 @@ impl ModuleGraph {
             let found = self.modules.get(&module).copied();
             let exported = found.map(|index| &self.units[index]);
             let parsed = &self.units[file];
+            if let Some(module) = parsed.forwarded_module(unit)? {
+                return Ok(module);
+            }
             let modules = self.modules.keys().any(|(other, _)| other == path);
             let modules = modules || parsed.module.is_some();
             Self::validate_export(parsed, (modules, exported), unit)?;
@@ -3030,7 +3038,10 @@ impl ModuleGraph {
         let mut modules = parsed.file_modules.iter();
         let exported = modules.find(|inner| inner.is_module(&module.1));
         let modules = parsed.module.is_some() || !parsed.file_modules.is_empty();
-        Self::validate_export(&parsed, (modules, exported), unit)?;
+        let forwards = parsed.forwards_module(unit);
+        if !forwards {
+            Self::validate_export(&parsed, (modules, exported), unit)?;
+        }
         self.bind_imports(&mut parsed, &unit.imports)?;
         parsed.reach.scope.clone_from(&unit.scope);
         parsed.reach.package.clone_from(&unit.package);
@@ -3045,6 +3056,9 @@ impl ModuleGraph {
         let index = self.units.len();
         self.units.push(parsed);
         self.paths.insert(path.clone(), index);
+        if let Some(module) = self.units[index].forwarded_module(unit)? {
+            return Ok(module);
+        }
         Ok(self
             .modules
             .get(&module)
@@ -3230,6 +3244,14 @@ impl ModuleGraph {
         for unit in imports {
             let index = self.imported(unit)?;
             let local = unit.local_name.clone();
+            if let Some(line) = local.strip_prefix("$export") {
+                let line = line.parse().map_err(|_| error("invalid re-export"))?;
+                user.bind_reexport(line, &self.units[index], index)?;
+                continue;
+            }
+            if let Some(path) = &unit.source_identity {
+                user.named.files.extend(self.paths.get(path));
+            }
             if matches!(
                 unit.kind,
                 LinkedImportKind::Function | LinkedImportKind::Type(_)
@@ -3245,6 +3267,7 @@ impl ModuleGraph {
                 return Err(error("duplicate module binding"));
             }
         }
+        user.check_reexports()?;
         Ok(())
     }
 }
@@ -5155,6 +5178,15 @@ impl Declarations {
                 });
             }
         }
+        // References may name later actors, so classify every actor first.
+        let http_graph = result.units.iter().any(|unit| unit.uses_http);
+        for (unit, raw) in result.units.iter().enumerate() {
+            for actor in raw.actors.iter().filter(|actor| actor.is_mail(http_graph)) {
+                result
+                    .mail_actors
+                    .insert(result.actor_names[&(unit, actor.name.clone())]);
+            }
+        }
         result.register_errors()?;
         result.register_enums()?;
         result.check_equalities()?;
@@ -5336,15 +5368,6 @@ impl Declarations {
             }
         }
         result.share_functions();
-        // References may name later actors, so classify every actor first.
-        let http_graph = result.units.iter().any(|unit| unit.uses_http);
-        for (unit, raw) in result.units.iter().enumerate() {
-            for actor in raw.actors.iter().filter(|actor| actor.is_mail(http_graph)) {
-                result
-                    .mail_actors
-                    .insert(result.actor_names[&(unit, actor.name.clone())]);
-            }
-        }
         let mut actor_names = HashSet::new();
         for unit in 0..result.units.len() {
             for actor in result.units[unit].actors.clone() {
@@ -8780,7 +8803,7 @@ impl<'d> Checker<'d> {
                         .declarations
                         .function_names
                         .get(&(*imported, name.clone(), args.len()))
-                        .ok_or_else(|| error("unknown imported member or arity"))?;
+                        .ok_or_else(|| self.declarations.units[*imported].no_member(alias, name))?;
                     let public = self.declarations.functions[index].public;
                     let target = (*imported, name.as_str(), Some(args.len()));
                     if !self.declarations.admits(target, unit, public) {
@@ -10882,6 +10905,7 @@ fn checked_root(
         && root.actors.is_empty()
         && root.functions.is_empty()
         && root.file_modules.is_empty()
+        && root.reexports.is_empty()
     {
         return Err(error("source library has no declarations"));
     }
@@ -10902,6 +10926,10 @@ fn checked_root(
     let root_id = graph.add_root(root)?;
     graph.check_whole_namespaces(root_id)?;
     graph.check_shared_names()?;
+    // A check of a library reads all that it publishes.
+    if require_entry {
+        graph.leave_out_unused(root_id);
+    }
     graph.share_modules();
     let mut pass = |units, answers: &_, found| {
         checked_units(
