@@ -175,6 +175,9 @@ pub(super) fn begin_array_scratch(builder: &mut FunctionBuilder<'_>, context: Va
     builder
         .ins()
         .store(MemFlagsData::new(), next, context, ARRAY_GENERATION);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), next, context, ARRAY_SCRATCH_GENERATION);
     let one = constant(builder, 1);
     builder
         .ins()
@@ -2310,6 +2313,7 @@ fn emit_root(
         texts: text,
         locals: LocalStorage::Root(storage, 0),
         array_context,
+        array_frame: None,
         actor_heap: None,
         counters: Counters::Refused,
         depth,
@@ -2529,6 +2533,7 @@ fn emit_serve_lane(
         texts: text,
         locals: LocalStorage::Root(storage, 0),
         array_context,
+        array_frame: None,
         actor_heap: None,
         counters: Counters::Refused,
         depth,
@@ -3897,6 +3902,7 @@ fn emit_actor<'a>(
             LocalStorage::Ssa(locals)
         },
         array_context,
+        array_frame: None,
         actor_heap: Some([heap, domain, epoch]),
         counters: Counters::Refused,
         depth,
@@ -4034,6 +4040,7 @@ fn emit_actor<'a>(
             texts: text,
             locals: LocalStorage::Ssa(locals),
             array_context: None,
+            array_frame: None,
             actor_heap: Some(heap),
             counters: Counters::Refused,
             depth,
@@ -4524,6 +4531,7 @@ fn emit_task(
         texts,
         locals: LocalStorage::Root(storage, 0),
         array_context,
+        array_frame: None,
         actor_heap: None,
         counters: Counters::Refused,
         depth,
@@ -4781,6 +4789,7 @@ pub(super) fn emit_pipe_receive(
         texts,
         locals: LocalStorage::Root(storage, 0),
         array_context: Some(arrays),
+        array_frame: None,
         actor_heap: None,
         counters: Counters::Refused,
         depth,

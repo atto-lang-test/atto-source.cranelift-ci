@@ -532,8 +532,12 @@ impl<'a, 'b: 'a> Control<'a, 'b> for Lower<'a, 'b> {
     }
     fn complete(&mut self, value: Option<Value>) -> Result<(), String> {
         let value = value.unwrap_or_else(|| constant(self.builder, 0));
-        let success = self.builder.ins().iconst(I32, 0);
         self.counters.call(self.builder, CallEvent::Normal);
+        if let Some(exit) = self.array_frame.and_then(|frame| frame.exit) {
+            self.builder.ins().jump(exit, &[BlockArg::Value(value)]);
+            return Ok(());
+        }
+        let success = self.builder.ins().iconst(I32, 0);
         self.builder.ins().return_(&[value, success]);
         Ok(())
     }
