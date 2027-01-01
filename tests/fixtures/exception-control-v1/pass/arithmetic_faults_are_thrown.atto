@@ -8,7 +8,7 @@ fnc plus(int n): int { return n + 9223372036854775807; }
 fnc shift(int n): int { return n >>> 64; }
 fnc negate(int n): int { return -n; }
 fnc times(int n): int { return n * n; }
-fnc over(int n): int { return 10 / n; }
+fnc over(int n): int { return Integer.div_trunc(10, n); }
 pub susp fnc main(): int {
   try { val int x = plus(1); } catch (err) { stdio.println(err.message); }
   try { val int x = over(0); } catch (err) { stdio.println(err.message); }
