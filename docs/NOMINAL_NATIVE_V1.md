@@ -204,5 +204,6 @@ These limits are checked and give `E_CAPTURE`, `E_BORROW` or `E_FUNCTION_TYPE`:
 - A call of a suspending function is awaited where it is written.
 - A parameter of a class type inside a function type is a read loan.
 
-Coverage and index facts refuse a program with a lambda. Passing a named function
-is fine.
+Coverage and `--index-nominal-facts-v1` refuse a program with a lambda. `--check
+--index` gives its functions and calls, without statements. Passing a named
+function is fine.
