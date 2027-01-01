@@ -83,7 +83,7 @@ jobs:
       - name: Run the thread programs on real threads
         env:
           # A commit of atto-source.llvm, which holds the runtime.
-          RUNTIME_COMMIT: db0c12cedf5b9e54ed8108d762da7c99bbe2f638
+          RUNTIME_COMMIT: 9753011236a2f91283fcb90ebe1a3724ade02605
           SANITIZE: ${{ matrix.sanitize }}
         run: |
           set -euo pipefail
