@@ -137,7 +137,7 @@ jobs:
       - name: Compare what ended actors release with the recorded results
         env:
           # A commit of atto-source.llvm, which holds the runtime, the test and the results.
-          RUNTIME_COMMIT: efe1bb2619ef68dfcea6710ca3f311564e917f75
+          RUNTIME_COMMIT: af1ab541307245d9e16393eea518263ce8307a96
         run: |
           set -euo pipefail
           git init -q "$RUNNER_TEMP/native"
