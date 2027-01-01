@@ -31,3 +31,12 @@ cd native/tenancy && TENANT_VM_LIB_DIR=CORE cargo run --release --bin atto-tenan
 ```
 
 `check-run-command.sh` in `tests/tenant-vm/atto-suite` of `atto-source.llvm` runs all shared cases through it.
+
+If the actor takes typed messages, they are JSON. `init:` comes before the actor's arguments. These guests need
+`atto-nominal-wasm` from `atto-source.rs`:
+
+```sh
+atto-tenant-run shop.atto 'init:[10]' '{"item":"tea","count":2}' -- --typed-compiler atto-nominal-wasm
+```
+
+`atto-suite` runs `typed-cases.tsv` in the same way as `cases.tsv`.

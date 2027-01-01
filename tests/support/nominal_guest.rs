@@ -24,6 +24,13 @@ static Record *find(int64_t handle, int64_t schema) {
 }
 int64_t ores_record_region_begin(void) { return 0; }
 int64_t ores_record_region_end(void) { return 0; }
+/* Handles are never used again, so a released one stays refused. */
+int64_t ores_record_region_mark(void) { return count; }
+int32_t ores_record_region_release(int64_t mark) {
+    if (mark < 0 || mark > count) abort();
+    for (int64_t i = mark; i < count; ++i) records[i].schema = INT64_MIN;
+    return 1;
+}
 int64_t ores_record_new_mutable(int64_t schema, int64_t fields, const int64_t *values, uint64_t writable) {
     if (count == 4096 || fields < 0 || fields > 32) abort();
     Record *record = &records[count++];
@@ -58,10 +65,24 @@ int64_t ores_string_region_begin(int64_t console) { (void)console; return 0; }
 int64_t ores_string_region_end(void) { return 0; }
 int32_t ores_string_region_is_healthy(void) { return 1; }
 static struct { const char *data; int64_t size; } texts[256];
+static int64_t texts_used;
 int64_t ores_string_literal(const char *data, int64_t size) {
-    static int64_t used;
-    if (used == 256) abort();
-    texts[used].data = data; texts[used].size = size; return ++used;
+    if (texts_used == 256) abort();
+    texts[texts_used].data = data; texts[texts_used].size = size; return ++texts_used;
+}
+int64_t ores_string_region_mark(void) { return texts_used; }
+/* Kept text gets a new handle. Reading a released one stops the program. */
+int32_t ores_string_region_release(int64_t mark, int64_t *kept, int64_t kept_count) {
+    int64_t end = texts_used;
+    if (mark < 0 || mark > end) abort();
+    for (int64_t i = 0; i < kept_count; ++i) {
+        int64_t old = kept[i];
+        if (old <= mark || old > end) continue;
+        int64_t moved = ores_string_literal(texts[old - 1].data, texts[old - 1].size);
+        for (int64_t j = i; j < kept_count; ++j) if (kept[j] == old) kept[j] = moved;
+    }
+    for (int64_t i = mark; i < end; ++i) { texts[i].data = NULL; texts[i].size = INT32_MAX; }
+    return 1;
 }
 /* ASCII only, so bytes and scalars agree. */
 int64_t ores_string_scalar_length(int64_t text) { return texts[text - 1].size; }
@@ -77,6 +98,7 @@ int32_t ores_string_region_view(int64_t text, const char **data, int64_t *size) 
 int64_t ores_string_contains_literal(int64_t text, int64_t part) { return find_text(text, part, 0) >= 0; }
 int64_t ores_string_from_i64(void) { abort(); }
 int64_t ores_string_from_bool(void) { abort(); }
+int64_t atto_string_from_double(void) { abort(); }
 int64_t ores_string_concat(void) { abort(); }
 int64_t ores_string_equal(int64_t left, int64_t right) {
     return texts[left - 1].size == texts[right - 1].size && find_text(left, right, 0) == 0;

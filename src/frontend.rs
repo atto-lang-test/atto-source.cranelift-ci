@@ -2401,7 +2401,7 @@ impl<'a> Parser<'a> {
                 let operation = self.name()?;
                 if !matches!(
                     operation.as_str(),
-                    "bitXor" | "bitAnd" | "bitOr" | "rem" | "mod" | "div_trunc" | "pow"
+                    "bit_xor" | "bit_and" | "bit_or" | "rem" | "mod" | "div_trunc" | "pow"
                 ) {
                     return Err(format!("unsupported Integer operation: {operation}"));
                 }
@@ -2413,9 +2413,9 @@ impl<'a> Parser<'a> {
                 let lhs = Box::new(lhs);
                 let rhs = Box::new(rhs);
                 self.node(match operation.as_str() {
-                    "bitXor" => Expr::BitXor(lhs, rhs),
-                    "bitAnd" => Expr::BitAnd(lhs, rhs),
-                    "bitOr" => Expr::BitOr(lhs, rhs),
+                    "bit_xor" => Expr::BitXor(lhs, rhs),
+                    "bit_and" => Expr::BitAnd(lhs, rhs),
+                    "bit_or" => Expr::BitOr(lhs, rhs),
                     "rem" => Expr::NamedRem(lhs, rhs),
                     "mod" => Expr::NamedMod(lhs, rhs),
                     "div_trunc" => Expr::Div(lhs, rhs),
@@ -6613,7 +6613,7 @@ end"#;
 
     #[test]
     fn native_bitand_bitor_depth_is_checked_like_all_other_expr_variants() {
-        for (op, expected) in [("bitAnd", 2_i64), ("bitOr", 47_i64)] {
+        for (op, expected) in [("bit_and", 2_i64), ("bit_or", 47_i64)] {
             let valid = format!("fnc main(a:int):int{{return Integer.{op}(a,42);}}");
             let parsed = parse(&valid).expect("named bitwise scalar must remain admitted");
             assert_eq!(eval(&parsed.result, &[7]), Ok(expected));
@@ -7097,10 +7097,10 @@ end"#;
     #[test]
     fn native_bitwise_and_or_parser_and_reference_edges() {
         for (operation, left, right, expected) in [
-            ("bitAnd", "7", "3", 3),
-            ("bitOr", "4", "3", 7),
-            ("bitAnd", "-1", "-9223372036854775808", i64::MIN),
-            ("bitOr", "-9223372036854775808", "1", i64::MIN + 1),
+            ("bit_and", "7", "3", 3),
+            ("bit_or", "4", "3", 7),
+            ("bit_and", "-1", "-9223372036854775808", i64::MIN),
+            ("bit_or", "-9223372036854775808", "1", i64::MIN + 1),
         ] {
             let source = format!("fnc main():int{{return Integer.{operation}({left},{right});}}");
             let program = parse(&source).unwrap();
@@ -7108,9 +7108,9 @@ end"#;
         }
         for invalid in [
             "Integer.bitand(1,2)",
-            "Integer.bitOr(1)",
-            "Integer.bitAnd(1,2,3)",
-            "Integer.bitOr(1 || 2,3)",
+            "Integer.bit_or(1)",
+            "Integer.bit_and(1,2,3)",
+            "Integer.bit_or(1 || 2,3)",
         ] {
             let source = format!("fnc main():int{{return {invalid};}}");
             assert!(parse(&source).is_err(), "{source}");
@@ -7125,7 +7125,7 @@ end"#;
             ("1 | 2+4", 7),
             ("6 & 1+2", 2),
             ("8 ^^ 256 ashr 8", 9),
-            ("Integer.bitOr(1 | 2, 4)", 7),
+            ("Integer.bit_or(1 | 2, 4)", 7),
             ("-9223372036854775808 | 1", i64::MIN + 1),
             ("-1 & -9223372036854775808", i64::MIN),
         ] {
@@ -7143,10 +7143,10 @@ end"#;
 
     #[test]
     fn guest_bitxor_parsing_and_eager_eval() {
-        let program = parse("fnc main(x:int,y:int):int{return Integer.bitXor(x+1,y*2);}").unwrap();
+        let program = parse("fnc main(x:int,y:int):int{return Integer.bit_xor(x+1,y*2);}").unwrap();
         assert_eq!(eval(&program.result, &[4, 3]), Ok(3));
         let edge = parse(
-            "fnc main():int{return Integer.bitXor(-9223372036854775808,9223372036854775807);}",
+            "fnc main():int{return Integer.bit_xor(-9223372036854775808,9223372036854775807);}",
         )
         .unwrap();
         assert_eq!(eval(&edge.result, &[]), Ok(-1));
@@ -7426,8 +7426,8 @@ end"#;
         for source in [
             "fnc main():int{return 5 ^ 3;}",
             "fnc main():int{return Integer.div(5,3);}",
-            "fnc main():int{return Integer.bitXor(5);}",
-            "fnc main():int{return Integer.bitXor(5,3,1);}",
+            "fnc main():int{return Integer.bit_xor(5);}",
+            "fnc main():int{return Integer.bit_xor(5,3,1);}",
             "fnc main(Integer:int):int{return Integer;}",
             "fnc main():float{return 1;}",
             "fnc main():int{return x;}",
@@ -7786,7 +7786,7 @@ end"#;
             "seq! (1,seq! (2,42))",
             "seq! (1,(> 2,42))",
             "seq! (1,2)+40",
-            "seq! (1,Integer.bitAnd(3,1),42)",
+            "seq! (1,Integer.bit_and(3,1),42)",
         ] {
             let source = format!("fnc main():int{{return {expression};}}");
             let parsed = parse(&source).expect("scoped scalar seq must parse");
