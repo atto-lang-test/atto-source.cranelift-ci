@@ -45,6 +45,9 @@ mod control;
 use control::{Control, Reason};
 #[path = "nominal_actor_code.rs"]
 mod actor_code;
+#[cfg(test)]
+#[path = "nominal_actor_code_test.rs"]
+mod actor_code_test;
 #[path = "nominal_mail_native.rs"]
 mod mail;
 #[path = "nominal_mail_schema_native.rs"]

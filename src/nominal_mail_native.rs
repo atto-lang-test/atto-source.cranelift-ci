@@ -341,10 +341,7 @@ pub(super) fn export(
 
 /// AttoSourceMailCodeV1: what the code of each actor type is. Written last,
 /// because it covers everything else.
-pub(super) fn emit_code(
-    module: &mut ObjectModule,
-    program: &Program,
-) -> Result<ActorCode, String> {
+pub(super) fn emit_code(module: &mut ObjectModule, program: &Program) -> Result<ActorCode, String> {
     let actors = program.mail_actors.iter();
     let names: Vec<_> = actors.map(|actor| actor.name.clone()).collect();
     let code = module.recorded().finish(module.declarations(), &names)?;
