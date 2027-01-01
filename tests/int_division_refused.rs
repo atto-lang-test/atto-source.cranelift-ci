@@ -1,5 +1,6 @@
-//! int / int gives a double (atto-spec decisions/2026-12-31-int-division.md). This
-//! compiler has no double, so it must refuse the operator and never truncate.
+//! int / int gives a double (atto-spec decisions/2026-12-31-int-division.md). Only
+//! the nominal front end has a double. The others must refuse the operator and
+//! never truncate.
 #[path = "support/nominal_guest.rs"]
 mod nominal_guest;
 use std::{fs, path::PathBuf, process::Command};
@@ -76,12 +77,16 @@ fn quantities_keep_their_own_division() {
 }
 
 #[test]
-fn the_nominal_front_end_refuses_it_too() {
+fn the_nominal_front_end_never_truncates() {
     let source = |value: &str| format!("pub fnc main(): int {{ let int n = 84; return {value}; }}");
     assert_eq!(
         nominal_guest::run(&source("Integer.div_trunc(n, 2)")),
         Some(42)
     );
+    assert_eq!(
+        nominal_guest::run(&source("n / 8 == 10.5 ? 1 : 2")),
+        Some(1)
+    );
     let error = nominal_guest::compile(&source("n / 2")).unwrap_err();
-    assert!(error.contains("E_INT_DIVISION"), "{error}");
+    assert!(error.contains("Integer.div_trunc"), "{error}");
 }

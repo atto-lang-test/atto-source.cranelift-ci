@@ -2,12 +2,14 @@
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
-    Binary, FlatShape, Function, HttpOp, Instruction, LoopScratch, ProcessOp, Program, Ty, Unary,
-    Value as Guest, loop_can_exit,
+    Binary, DoubleOp, FlatShape, Function, HttpOp, Instruction, LoopScratch, ProcessOp, Program,
+    Ty, Unary, Value as Guest, loop_can_exit,
 };
 use cranelift_codegen::ir::{
     AbiParam, AliasRegionData, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData, StackSlotData,
-    StackSlotKind, Value, condcodes::IntCC, types,
+    StackSlotKind, Value,
+    condcodes::{FloatCC, IntCC},
+    types,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -44,6 +46,7 @@ use actor_v2::{AccessIds, ChannelProbeImports, LayoutData, PipeImports, V2Import
 use mail::MailImports;
 
 const I64: cranelift_codegen::ir::Type = types::I64;
+const F64: cranelift_codegen::ir::Type = types::F64;
 const I32: cranelift_codegen::ir::Type = types::I32;
 // Each shared ABI region admits 64 live array owners. The invocation
 // owns a bounded table of regions and nonrecycled logical array indices.
@@ -195,6 +198,8 @@ struct Imports<T> {
     text: Option<TextImports<T>>,
     arrays: Option<ArrayImports<T>>,
     stdout: Option<PrintImports<T>>,
+    /// The text of a `double`, when the program makes one.
+    from_double: Option<T>,
     process: Option<ProcessImports<T>>,
     http: Option<HttpImports<T>>,
     cli: Option<CliImports<T>>,
@@ -223,6 +228,7 @@ impl Imports<FuncId> {
             uses_dispatch,
             uses_array_set,
             uses_array_view,
+            uses_double_text,
             uses_cli,
             ..
         } = *program;
@@ -333,6 +339,9 @@ impl Imports<FuncId> {
         } else {
             None
         };
+        let from_double = uses_double_text
+            .then(|| import("atto_string_from_double", 1, I64))
+            .transpose()?;
         let process = if uses_process {
             Some(ProcessImports {
                 unique_id: import("ores_source_process_unique_id", 1, I32)?,
@@ -388,6 +397,7 @@ impl Imports<FuncId> {
             None
         };
         Ok(Self {
+            from_double,
             begin: import("ores_record_region_begin", 0, I64)?,
             end: import("ores_record_region_end", 0, I64)?,
             new: import("ores_record_new", 3, I64)?,
@@ -453,6 +463,7 @@ impl Imports<FuncId> {
             schema: self.schema.map(&mut reference),
             get: reference(self.get),
             set: reference(self.set),
+            from_double: self.from_double.map(&mut reference),
             process: self.process.as_ref().map(|process| ProcessImports {
                 unique_id: reference(process.unique_id),
                 monotonic_ns: reference(process.monotonic_ns),
@@ -1074,6 +1085,7 @@ impl Lower<'_, '_> {
             Ty::Text => value,
             Ty::Int => call(self.builder, stdout.from_int, &[value]),
             Ty::Bool => call(self.builder, stdout.from_bool, &[value]),
+            Ty::Double => self.double_text(value)?,
             _ => return Err("E_NOMINAL_STDOUT_TYPE".into()),
         };
         one_guard(self.builder, handle, self.fail);
@@ -1150,6 +1162,38 @@ impl Lower<'_, '_> {
         self.checked_call_status(status);
         Ok(value)
     }
+    fn double_text(&mut self, value: Value) -> Result<Value, String> {
+        let function = self.imports.from_double.ok_or("E_NOMINAL_DOUBLE_TEXT")?;
+        Ok(call(self.builder, function, &[value]))
+    }
+    /// The bits of a number, which is how a `double` is kept.
+    fn bits(&mut self, number: Value) -> Value {
+        self.builder.ins().bitcast(I64, MemFlagsData::new(), number)
+    }
+    fn double(&mut self, op: DoubleOp, lhs: Value, rhs: Value) -> Value {
+        let [lhs, rhs] =
+            [lhs, rhs].map(|bits| self.builder.ins().bitcast(F64, MemFlagsData::new(), bits));
+        let code = match op {
+            DoubleOp::Add | DoubleOp::Sub | DoubleOp::Mul | DoubleOp::Div => {
+                let ins = self.builder.ins();
+                let number = match op {
+                    DoubleOp::Add => ins.fadd(lhs, rhs),
+                    DoubleOp::Sub => ins.fsub(lhs, rhs),
+                    DoubleOp::Mul => ins.fmul(lhs, rhs),
+                    _ => ins.fdiv(lhs, rhs),
+                };
+                return self.bits(number);
+            }
+            DoubleOp::Eq => FloatCC::Equal,
+            DoubleOp::Ne => FloatCC::NotEqual,
+            DoubleOp::Lt => FloatCC::LessThan,
+            DoubleOp::Le => FloatCC::LessThanOrEqual,
+            DoubleOp::Gt => FloatCC::GreaterThan,
+            DoubleOp::Ge => FloatCC::GreaterThanOrEqual,
+        };
+        let test = self.builder.ins().fcmp(code, lhs, rhs);
+        self.builder.ins().uextend(I64, test)
+    }
     fn expression(&mut self, expr: &Guest) -> Result<Value, String> {
         let result = match expr {
             Guest::Int(value) => constant(self.builder, *value),
@@ -1178,6 +1222,11 @@ impl Lower<'_, '_> {
                         zero_guard(self.builder, overflow, self.fail);
                         result
                     }
+                    Unary::ToDouble => {
+                        let number = self.builder.ins().fcvt_from_sint(F64, value);
+                        self.bits(number)
+                    }
+                    Unary::NegateDouble => self.builder.ins().bxor_imm_s(value, i64::MIN),
                 }
             }
             Guest::Binary(Binary::And, lhs, rhs) => {
@@ -1201,6 +1250,7 @@ impl Lower<'_, '_> {
                         zero_guard(self.builder, overflow, self.fail);
                         value
                     }
+                    Binary::Double(op) => self.double(*op, lhs, rhs),
                     Binary::BitAnd => self.builder.ins().band(lhs, rhs),
                     Binary::BitXor => self.builder.ins().bxor(lhs, rhs),
                     Binary::Rem | Binary::Mod => {
@@ -1660,10 +1710,10 @@ impl Lower<'_, '_> {
             Guest::ToText(ty, expression) => {
                 let value = self.expression(expression)?;
                 let text = self.imports.text.as_ref().ok_or("E_NOMINAL_TEXT_RUNTIME")?;
-                let function = if *ty == Ty::Bool {
-                    text.from_bool
-                } else {
-                    text.from_int
+                let function = match ty {
+                    Ty::Bool => text.from_bool,
+                    Ty::Double => self.imports.from_double.ok_or("E_NOMINAL_DOUBLE_TEXT")?,
+                    _ => text.from_int,
                 };
                 let result = call(self.builder, function, &[value]);
                 let valid = self.builder.ins().icmp_imm_s(IntCC::NotEqual, result, 0);
@@ -2048,7 +2098,7 @@ impl Lower<'_, '_> {
                     } else {
                         None
                     };
-                    let setter = if matches!(ty, Ty::Int | Ty::Bool | Ty::Enum(_)) {
+                    let setter = if matches!(ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Enum(_)) {
                         self.imports
                             .cli
                             .as_ref()
