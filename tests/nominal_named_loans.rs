@@ -125,6 +125,32 @@ fn a_handler_and_a_cleanup_keep_the_loans_that_they_use() {
     );
 }
 
+/// A cleanup runs after several exits. A loan that is over on one of them is still
+/// open on another, and the code after the cleanup continues only that one.
+#[test]
+fn a_cleanup_cannot_touch_an_owner_that_is_lent_on_one_way_into_it() {
+    let body = |cleanup: &str, last: &str| {
+        format!(
+            "let mut Box a = new Box(3); val v = borrow! a; let int n = 0; \
+             try {{ set n <- 1; }} catch (e) {{ }} finally {{ {cleanup} }} {last}"
+        )
+    };
+    accept(&body("a.grow();", "return n * 10 + show(a);"), 14);
+    refuse(&body("a.grow();", "return show(v);"));
+    refuse(&body("set a <- new Box(7);", "return show(v);"));
+    refuse(&body("set n <- eat(take! a);", "return n + show(v);"));
+    // On the way out of the throw, v borrows a local that is gone.
+    let left = |last: &str| {
+        format!(
+            "val a = new Box(3); let Box v <- a; let int n = 0; \
+             try {{ if n > 5 do val t = new Box(1); set v <- t; throw! new Error(\"x\"); fi }} \
+             finally {{ set n <- eat(take! a); }} {last}"
+        )
+    };
+    accept(&left("return n;"), 3);
+    refuse(&left("return n + show(v);"));
+}
+
 #[test]
 fn a_loan_lent_to_an_awaited_call_ends_after_it() {
     // Only compiled: the small test host cannot wait for a call.

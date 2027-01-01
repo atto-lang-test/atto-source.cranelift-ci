@@ -124,26 +124,26 @@ impl Binding {
         self.loan_root = None;
         self.lenders.clear();
     }
-    /// This local holds what it holds on either of two paths.
+    /// This local holds what it holds on either of two paths. A loan that is
+    /// over on one of them cannot be used, but its lender stays lent as long as
+    /// the loan is open on the other.
     pub(super) fn join_loans(&mut self, other: &Binding) {
         self.lender_gone |= other.lender_gone;
-        if other.loan_expired {
-            self.loan_expired = true;
-        }
+        self.loan_expired |= other.loan_expired;
         self.loan_ended |= other.loan_ended;
-        if self.loan_expired || self.lender_gone || self.loan_ended {
-            self.end_loans();
-            if self.access != other.access {
-                self.access = Access::Read;
-            }
-        } else if self.access != other.access
+        self.named_loan |= other.named_loan;
+        if self.access != other.access
             || self.loan_root != other.loan_root
             || self.lenders != other.lenders
         {
             self.lenders = self.lent_by().chain(other.lent_by()).collect();
-            self.loan_root = Some(self.index);
+            self.loan_root = (!self.lenders.is_empty()).then_some(self.index);
             self.access = Access::Read;
         }
+    }
+    /// Whether this keeps a local lent, on some path at least.
+    pub(super) fn lends(&self) -> bool {
+        self.loan_root.is_some() || !self.lenders.is_empty()
     }
     /// The same for code that may turn `before` into `after` on the way.
     pub(super) fn join_change(&mut self, before: &Binding, after: &Binding) {

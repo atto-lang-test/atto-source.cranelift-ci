@@ -320,7 +320,7 @@ fn statement_names(statement: &Stmt, name: &str) -> bool {
 
 impl Binding {
     fn open_loan(&self) -> bool {
-        self.named_loan && !self.loan_ended && !self.loan_expired
+        self.named_loan && self.lends()
     }
     fn borrows_from(&self, index: usize) -> bool {
         self.index != index && self.borrows(index)
