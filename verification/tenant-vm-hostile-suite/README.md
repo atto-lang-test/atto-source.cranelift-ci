@@ -72,3 +72,15 @@ atto-tenant-run --kind 1 --http 0 --allow-net=example.com,localhost relay.atto '
 ```sh
 TENANT_VM_LIB_DIR=$PWD/core cargo run --release --bin http-suite -- GUESTS
 ```
+
+## New code for a tenant that runs
+
+`TenantVm::upgrade` gives the actors of a running tenant the code of another guest. They keep their references, their
+waiting messages and their state. Both guests have to be built with an `atto-nominal-wasm` that names the state of each
+actor, and the core refuses a guest whose messages or state have another form.
+
+`upgrade-suite` checks it with versions of `shop.atto` that the core's own tests build:
+
+```sh
+TENANT_VM_LIB_DIR=$PWD/core cargo run --release --bin upgrade-suite -- GUESTS
+```
