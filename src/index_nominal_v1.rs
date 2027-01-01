@@ -40,7 +40,7 @@ pub(crate) fn emit(source: &str, unit: &str) -> Result<String, String> {
     }
     // Facts never accept more than the ordinary compiler does.
     nominal::parse(source, &[])?;
-    let (program, inventory) = nominal::parse_covered(source)
+    let (program, inventory) = nominal::parse_covered(source, false)
         .map_err(|e| e.replace("E_COVERAGE_UNSUPPORTED", "E_INDEX_UNSUPPORTED"))?;
     let calls = nominal::resolved_calls(&program, &inventory);
     facts(source, unit, &inventory, &calls)
@@ -50,7 +50,7 @@ fn facts(
     source: &str,
     unit: &str,
     inventory: &nominal::Inventory,
-    reached: &[Option<Vec<String>>],
+    reached: &[Option<nominal::CallTarget>],
 ) -> Result<String, String> {
     let mut sites: BTreeMap<&str, Vec<&nominal::CoverSite>> = BTreeMap::new();
     for site in &inventory.sites {
@@ -117,18 +117,26 @@ fn facts(
             quoted(id),
             quoted(id.rsplit_once('/').map_or(id, |(name, _)| name)),
             signature.params.len(),
-            signature
-                .class
-                .as_ref()
-                .map_or_else(|| quoted("top"), |class| quoted(&format!("class:{class}"))),
+            signature.owner.as_ref().map_or_else(
+                || quoted("top"),
+                |(kind, name)| quoted(&format!("{kind}:{name}"))
+            ),
             quoted(&signature.result),
             statements.last().map_or(line, |site| site.line),
             list(gaps.into_iter().map(String::from)),
         );
-        let receiver = signature.receiver.as_ref().zip(signature.class.as_ref());
-        let receiver = receiver.map(|(name, class)| (name, class, "self", "null".to_owned()));
+        let receiver = signature.receiver.as_ref().zip(signature.owner.as_ref());
+        let receiver =
+            receiver.map(|(name, (_, ty))| (name, ty.as_str(), "self", "null".to_owned()));
         let params = signature.params.iter().enumerate();
-        let params = params.map(|(i, (name, ty))| (name, ty, "param", i.to_string()));
+        // The mail of an actor's `receive` is reported as its payload.
+        let params = params.map(|(i, (name, ty))| {
+            let payload = ty.strip_prefix("ActorMail<");
+            match payload.and_then(|ty| ty.strip_suffix('>')) {
+                Some(payload) if signature.receives() => (name, payload, "mail", i.to_string()),
+                _ => (name, ty.as_str(), "param", i.to_string()),
+            }
+        });
         // `mutable` is about assigning the name again, which no formal allows.
         for (name, ty, role, index) in receiver.into_iter().chain(params) {
             record!(
@@ -154,14 +162,26 @@ fn facts(
             );
         }
         for (call, targets) in calls {
-            let targets = targets.as_deref().unwrap_or(&[]);
+            let Some(targets) = targets else {
+                continue;
+            };
             let args = vec![r#"{"reads":[],"direct":false}"#; call.arity].join(",");
-            for target in targets {
+            for target in &targets.reached {
+                let actor = if targets.kind == "spawn" {
+                    "actor:"
+                } else {
+                    ""
+                };
                 record!(
-                    r#"{{"kind":"call","fn":{},"callee":{},"call_kind":"call","certainty":"{}","line":{},"col":{},"guard":{},"args":[{args}]}}"#,
+                    r#"{{"kind":"call","fn":{},"callee":{},"call_kind":"{}","certainty":"{}","line":{},"col":{},"guard":{},"args":[{args}]}}"#,
                     quoted(id),
-                    quoted(target),
-                    if targets.len() == 1 { "EXACT" } else { "MAY" },
+                    quoted(&format!("{actor}{target}")),
+                    targets.kind,
+                    if targets.reached.len() == 1 {
+                        "EXACT"
+                    } else {
+                        "MAY"
+                    },
                     call.line,
                     call.column,
                     guard_key(id, call.guard),

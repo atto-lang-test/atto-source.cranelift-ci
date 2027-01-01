@@ -1,0 +1,27 @@
+define actor Worker as
+    private bump(int x): int {
+        stdio.println(x);
+        return x + 1;
+    }
+    private fnc twice(int x): int { return x * 2; }
+    fnc both(int x): int {
+        val b = self.bump(x);
+        return self.twice(b);
+    }
+    receive(ActorMail<int> mail): void {
+        if mail.value > 1 {
+            stdio.println(self.bump(mail.value));
+        } else {
+            stdio.println(self.twice(mail.value));
+        }
+        stdio.println(self.both(mail.value));
+    }
+end
+pub fnc main(): int {
+    val w = spawn Worker();
+    w.send(1);
+    for (let int i = 0; i < 3; i = i + 1) {
+        w.send(i);
+    }
+    return 0;
+}
