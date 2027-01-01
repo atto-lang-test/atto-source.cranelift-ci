@@ -119,6 +119,14 @@ dynamic indexing checks the actual index against product extent before
 publishing the copied element. The deliberate hot-deploy broken fixture
 therefore emits a native object and fails on its real guest bounds operation.
 
+`(a, b)` makes such a tuple, like `tuple(a, b)`, and `val (a, b) = value;`
+binds its elements to names. All elements have one type: `int`, `bool` or
+`String`.
+
+`type Name = T;` and `define type Name as T;` give a type a second name. The
+two names mean the same type. An alias has no type parameters and can be used
+only in the file that declares it.
+
 The standalone hosted HTTP actor verifier also admits canonical sealed
 scalar state with declared state.write and a synchronous scoped
 critical-write block, alongside its retained historical fixture profile.
@@ -150,7 +158,8 @@ can be called. Every spelling of a function type in the spec is accepted:
 A function value is one immutable record. Its schema names the compiled body, and
 its fields are the captured values. A call selects the body by schema, as an
 interface call does, so there are no function pointers and no run-time code. A
-function value never changes, so a function may return one that it only borrows.
+function value never changes, so a function may return one that it only borrows,
+and `val b = a;` gives a function a second name.
 
 These limits are checked and give `E_CAPTURE` or `E_FUNCTION_TYPE`:
 
