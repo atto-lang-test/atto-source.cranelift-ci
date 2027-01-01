@@ -180,3 +180,23 @@ fn an_actor_with_its_own_send_keeps_it() {
     );
     assert!(!outputs(&source));
 }
+
+#[test]
+fn a_durable_actor_has_no_protocol() {
+    // The host calls its receive with one message at a time; no client holds a step.
+    let source = "define protocol Counting as initial Idle
+  state Idle as on Add -> Done replies int end
+  terminal state Done
+end
+define class Add implements UnaryRequest<int> as pub val int n; end
+define durable actor Counter implements Counting as
+  state { let int count = 0; }
+  receive(ActorMail<Add> mail): void using state.write {
+    self.handle_state(critical-write |s| -> { set s.count <- mail.value.n; });
+    mail.respond_with(1).unwrap();
+  }
+end
+pub fnc main(): int { return 0; }";
+    rejects(source, "an actor with a protocol is");
+    compile(&source.replace("durable ", "")).expect("without durable");
+}
