@@ -3,7 +3,7 @@ use crate::{
     ActorOwner, ActorTypes, Error, HostOwner, Status, TenantActor, TenantVm, TenantVmHost,
 };
 use std::ffi::{CString, c_char};
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::null;
 use std::sync::Arc;
@@ -53,6 +53,30 @@ impl FileGrant {
     }
 }
 
+/// C would cut a text at a NUL, and then it would allow something else.
+pub(crate) fn c_text(text: &[u8]) -> Result<CString, Error> {
+    CString::new(text).map_err(|_| Error::GrantRefused("a text holds a NUL".into()))
+}
+/// What the core says in its buffer, if anything.
+pub(crate) fn reason(why: &[u8]) -> Option<String> {
+    let length = why.iter().position(|&byte| byte == 0)?;
+    (length > 0).then(|| String::from_utf8_lossy(&why[..length]).into_owned())
+}
+/// The actor that `open` starts. It gets the places for a status and for a reason, and the length of the latter.
+pub(crate) fn granted(
+    vm: &TenantVm,
+    open: impl FnOnce(*mut i32, *mut c_char, u32) -> Raw,
+) -> Result<TenantActor, Error> {
+    let (mut status, mut why) = (0, [0u8; 512]);
+    let raw = open(&mut status, why.as_mut_ptr().cast(), why.len() as u32);
+    if raw.is_null() {
+        let refused = Error::Refused(Status::from_code(status));
+        return Err(reason(&why).map_or(refused, Error::GrantRefused));
+    }
+    let vm = vm.0.clone();
+    Ok(TenantActor(ActorOwner { raw, vm }))
+}
+
 struct FilesOwner {
     raw: Raw,
     _host: Arc<HostOwner>, // freed after this
@@ -93,11 +117,7 @@ impl TenantFiles {
         types: &ActorTypes,
         grant: &FileGrant,
     ) -> Result<TenantActor, Error> {
-        // C would cut a text at a NUL, and then it would allow something else.
-        let c_text = |text: Vec<u8>| {
-            CString::new(text).map_err(|_| Error::GrantRefused("a path holds a NUL".into()))
-        };
-        let root = c_text(grant.root.clone().into_os_string().into_vec())?;
+        let root = c_text(grant.root.as_os_str().as_bytes())?;
         let mut texts = Vec::new(); // what the pointers below point into
         let scopes = [
             &grant.host,
@@ -109,7 +129,7 @@ impl TenantFiles {
         ];
         for s in scopes {
             for scope in [&s.allow_read, &s.allow_write, &s.deny_read, &s.deny_write] {
-                let scope = scope.as_ref().map(|scope| c_text(scope.clone().into()));
+                let scope = scope.as_ref().map(|scope| c_text(scope.as_bytes()));
                 texts.push(scope.transpose()?);
             }
         }
@@ -119,27 +139,17 @@ impl TenantFiles {
             ceilings: std::array::from_fn(|i| std::array::from_fn(|j| at(4 * i + j))),
             max_written_bytes: grant.max_written_bytes,
         };
-        let (mut status, mut why) = (0, [0u8; 512]);
-        let raw = unsafe {
+        granted(vm, |status, why, length| unsafe {
             ffi::ores_vm_c_files_open(
                 self.0.raw,
                 vm.0.raw,
                 kind,
                 types.raw(),
                 &raw_grant,
-                &mut status,
-                why.as_mut_ptr().cast(),
-                why.len() as u32,
+                status,
+                why,
+                length,
             )
-        };
-        if !raw.is_null() {
-            let vm = vm.0.clone();
-            return Ok(TenantActor(ActorOwner { raw, vm }));
-        }
-        let length = why.iter().position(|&byte| byte == 0).unwrap_or(why.len());
-        Err(match length {
-            0 => Error::Refused(Status::from_code(status)),
-            _ => Error::GrantRefused(String::from_utf8_lossy(&why[..length]).into_owned()),
         })
     }
 }

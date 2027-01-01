@@ -1,8 +1,8 @@
 //! Compiles an `.atto` file and runs one of its actors in a tenant VM inside this process.
 //! The .NET and Java compilers have the same command, with the same arguments and the same output.
 use atto_tenancy::{
-    ActorTypes, CallError, End, FileGrant, FileScopes, GuestTrust, TenantActor, TenantFiles,
-    TenantVmHost,
+    ActorTypes, CallError, End, FileGrant, FileScopes, GuestTrust, HttpGrant, HttpScopes,
+    TenantActor, TenantFiles, TenantHttp, TenantVmHost,
 };
 use std::io::ErrorKind;
 use std::os::unix::fs::DirBuilderExt;
@@ -27,7 +27,14 @@ Files, for an actor that asks for them by messages. It can reach none, unless th
                       {\"ActorRef\": 0}. Each message is then sent after all work of the one before it is done
   --files-root FOLDER all paths are relative to it, and cannot leave it (.)
   --allow-read[=PATH], --allow-write[=PATH]   this folder or file, or everything
-  --deny-read=PATH, --deny-write=PATH         wins over what is allowed
+  --deny-read[=PATH], --deny-write[=PATH]     wins over what is allowed
+
+Web servers, in the same way:
+  --http N            this kind of actor calls them. It is {\"ActorRef\": 0}, or 1 if there is --files as well
+  --allow-net[=LIST]  as in example.com,*.example.org:443, or every public server. Those of this machine or a private
+                      network have to be allowed by address as well, or as localhost
+  --deny-net[=LIST]   wins over what is allowed
+  --ca-file FILE      the certificates to trust, in place of the system's
 
 Exit status: 0 every message was answered, 1 one was not, 2 wrong arguments, 3 the program was refused";
 
@@ -41,6 +48,9 @@ struct Options {
     files: Option<u32>,
     files_root: Option<String>,
     scopes: FileScopes,
+    http: Option<u32>,
+    servers: HttpScopes,
+    ca_file: Option<String>,
 }
 
 enum Failure {
@@ -93,6 +103,9 @@ impl Options {
             files: None,
             files_root: None,
             scopes: FileScopes::default(),
+            http: None,
+            servers: HttpScopes::default(),
+            ca_file: None,
         };
         while let Some(argument) = arguments.next() {
             if argument == "--" {
@@ -115,13 +128,14 @@ impl Options {
                 "--allow-write" => Some(&mut options.scopes.allow_write),
                 "--deny-read" => Some(&mut options.scopes.deny_read),
                 "--deny-write" => Some(&mut options.scopes.deny_write),
+                "--allow-net" => Some(&mut options.servers.allow),
+                "--deny-net" => Some(&mut options.servers.deny),
                 _ => None,
             };
             if let Some(permission) = permission {
                 let scope = match scope {
-                    None if name.starts_with("--allow") => "*".into(),
-                    None => return Err(format!("{name} needs =PATH")),
-                    Some(scope) if scope.is_empty() => return Err(format!("{name} has no path")),
+                    None => "*".into(),
+                    Some(scope) if scope.is_empty() => return Err(format!("{name}= is empty")),
                     Some(scope) => scope,
                 };
                 if permission.replace(scope).is_some() {
@@ -143,6 +157,8 @@ impl Options {
                 "--lower-guest" => options.lower_guest = value,
                 "--files" => options.files = Some(number()?),
                 "--files-root" => options.files_root = Some(value),
+                "--http" => options.http = Some(number()?),
+                "--ca-file" => options.ca_file = Some(value),
                 _ => return Err(format!("bad option: {argument}")),
             }
         }
@@ -150,6 +166,10 @@ impl Options {
         let about_files = options.files_root.is_some() || options.scopes != FileScopes::default();
         if options.files.is_none() && about_files {
             return Err("permissions for files need --files".into());
+        }
+        let about_servers = options.ca_file.is_some() || options.servers != HttpScopes::default();
+        if options.http.is_none() && about_servers {
+            return Err("permissions for web servers need --http".into());
         }
         Ok(options)
     }
@@ -264,7 +284,24 @@ fn run(options: &Options) -> Result<bool, Failure> {
             )
         }
     };
-    let actors: Vec<_> = files.iter().collect();
+    let ca_file = options.ca_file.as_deref().map(Path::new);
+    let caller = match options.http {
+        None => None,
+        Some(_) => Some(
+            TenantHttp::new(&host, 1, ca_file)
+                .map_err(|why| Failure::Arguments(why.to_string()))?,
+        ),
+    };
+    let http = match (options.http, types, &caller) {
+        (Some(http), Some(types), Some(caller)) => Some(
+            caller
+                .open(&vm, http, types, &HttpGrant::new(options.servers.clone()))
+                .map_err(|why| Failure::Arguments(why.to_string()))?,
+        ),
+        (Some(_), ..) => return Err(refused("--http needs an actor with typed messages")),
+        (None, ..) => None,
+    };
+    let actors: Vec<_> = files.iter().chain(&http).collect();
     let messages = options
         .messages
         .iter()
@@ -275,8 +312,8 @@ fn run(options: &Options) -> Result<bool, Failure> {
         let outcome = actor.start(message).wait();
         answered &= outcome.is_ok();
         println!("{}", describe(types, kind, outcome));
-        if files.is_some() && !vm.wait_idle(Duration::from_secs(10)) {
-            eprintln!("its work is not done after 10 seconds");
+        if !actors.is_empty() && !vm.wait_idle(Duration::from_secs(30)) {
+            eprintln!("its work is not done after 30 seconds");
             answered = false;
         }
     }

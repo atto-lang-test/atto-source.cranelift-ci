@@ -94,6 +94,25 @@ unsafe extern "C" {
         why: *mut c_char,
         why_capacity: u32,
     ) -> Raw;
+    pub fn ores_vm_c_http_has_tls() -> i32;
+    pub fn ores_vm_c_http_new(
+        host: Raw,
+        lookups: u32,
+        ca_file: *const c_char,
+        why: *mut c_char,
+        why_capacity: u32,
+    ) -> Raw;
+    pub fn ores_vm_c_http_free(http: Raw);
+    pub fn ores_vm_c_http_open(
+        http: Raw,
+        vm: Raw,
+        kind: u32,
+        types: Raw,
+        grant: *const HttpGrant,
+        status: *mut i32,
+        why: *mut c_char,
+        why_capacity: u32,
+    ) -> Raw;
     pub fn ores_vm_c_from_frame(
         types: Raw,
         kind: u32,
@@ -111,6 +130,15 @@ pub struct FileGrant {
     pub root: *const c_char,
     pub ceilings: [[*const c_char; 4]; 6],
     pub max_written_bytes: u64,
+}
+
+/// `OresVmCHttpGrant`. A ceiling is an `OresVmCHttpScopes`: allow and deny.
+#[repr(C)]
+pub struct HttpGrant {
+    pub ceilings: [[*const c_char; 2]; 6],
+    pub max_open: u32,
+    pub timeout_ms: u32,
+    pub max_body_bytes: u64,
 }
 
 /// `OresVmCTurnEnd`
