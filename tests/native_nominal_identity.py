@@ -220,7 +220,7 @@ POSITIVES.update({
         define class Buffer as
             let mut Array<int> contents = new Array<int>();
             pub append(mut self)(int value): void { self.contents.add(value); return; }
-            pub replace(mut self)(take! Array<int> next): bool {
+            pub replace(mut self)(rebind Array<int> next): bool {
                 set self.contents <- take! next;
                 return true;
             }
@@ -241,7 +241,7 @@ POSITIVES.update({
 POSITIVES["array-field-replacement-keeps-other-arrays"] = """
     define class Buffer as
         let mut Array<int> contents = new Array<int>();
-        pub replace(mut self)(take! Array<int> next): void { set self.contents <- take! next; return; }
+        pub replace(mut self)(rebind Array<int> next): void { set self.contents <- take! next; return; }
         pub read(): int { return self.contents.get(0); }
     end
     pub fnc main(): int {
