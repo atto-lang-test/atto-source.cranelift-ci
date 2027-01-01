@@ -13,7 +13,8 @@
 //!   reference to the actor;
 //! - `A$start` spawns the actor and gives the first handle;
 //! - `A$Opened$Read` takes the handle and a message, awaits the answer, and
-//!   gives an `A$Opened$Read$step`: the answer and the next handle;
+//!   gives an `A$Opened$Read$step`: the answer and the next handle. A step
+//!   that fails gives no handle, so it stops the actor;
 //! - `A$Closed$$complete` and `A$Opened$$abort` take the last handle and stop
 //!   the actor.
 use super::*;
@@ -480,7 +481,9 @@ impl Protocol {
                  susp fnc {step} ( rebind {a}${from} $from , rebind {message} $message )
                    : Result < {step}$step , RequestError > {{
                    val $actor = $from . $actor ;
-                   val $answer = ( await $actor . request ( take! $message ) ) ? ;
+                   val $result = await $actor . request ( take! $message ) ;
+                   if $result . is_err ( ) do stop! $actor ; fi
+                   val $answer = ( take! $result ) ? ;
                    return Ok ( new {step}$step ( take! $answer , new {a}${to} ( $actor ) ) ) ; }}\n"
             );
         }
