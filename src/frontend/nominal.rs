@@ -3791,6 +3791,10 @@ pub(crate) struct Program {
     /// The actors another host could run, in source order.
     #[allow(dead_code)]
     pub(crate) actor_interfaces: Vec<ActorInterface>,
+    /// For each function and then each task that suspends, how each local is laid
+    /// out. `None` if another host cannot put its values away and read them back.
+    #[allow(dead_code)]
+    pub(crate) local_layouts: Vec<Vec<Option<ActorValueLayout>>>,
     /// The code word and name of each error class, to report an uncaught one.
     pub(crate) errors: Vec<(i64, String)>,
 }
@@ -11326,11 +11330,13 @@ fn checked_units(
     }
     let mail_actors = declarations.mail_programs(&mail_tasks);
     let actor_interfaces = declarations.actor_interfaces()?;
+    let local_layouts = declarations.local_layouts(&functions, &tasks);
     let array_free = declarations.array_free_types();
     let threads = declarations.thread_entries.take();
     Ok(entry.map(|entry| Program {
         mail_actors,
         actor_interfaces,
+        local_layouts,
         errors: declarations.error_identities(),
         functions,
         array_free,
@@ -11418,6 +11424,47 @@ mod library_checks {
         assert!(matches!(adder.kind, ActorKind::Request));
         assert!(names(&adder.messages).contains("Ask"));
         assert_eq!(names(&adder.replies), "int");
+    }
+
+    #[test]
+    fn suspending_functions_have_layouts_for_their_locals() {
+        let program = parse(
+            r#"
+            fnc plain(String s): int { return 1; }
+            susp fnc waits(String s, Array<int> seen): int { await process.sleep_async(1); return seen.size; }
+            pub susp fnc main(): int {
+              val Future<int> later = task<int> { await process.sleep_async(1); return 2; };
+              val first = await waits("a", [1]);
+              return first + await later;
+            }
+            "#,
+            &[],
+        );
+        let program = match program {
+            Ok(program) => program,
+            Err(error) => panic!("{error}"),
+        };
+        assert_eq!(
+            program.local_layouts.len(),
+            program.functions.len() + program.tasks.len()
+        );
+        let of = |function: usize| &program.local_layouts[function];
+        let waits = (program.functions.iter())
+            .position(|function| function.suspends && function.parameters == 2)
+            .unwrap();
+        let plain = (program.functions.iter())
+            .position(|function| !function.suspends && function.parameters == 1)
+            .unwrap();
+        assert!(of(plain).is_empty());
+        let kinds: Vec<_> = (of(waits)[..2].iter())
+            .map(|layout| {
+                let layout = layout.as_ref().unwrap();
+                layout.nodes[layout.root as usize].kind
+            })
+            .collect();
+        assert_eq!(kinds, [3, 8]);
+        // A future stays on its host.
+        assert!(of(program.entry).iter().any(Option::is_none));
     }
 
     #[test]
