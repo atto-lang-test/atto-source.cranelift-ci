@@ -278,7 +278,7 @@ fn a_lent_payload_cannot_outlive_or_change_its_owner() {
                 on None -> { return 0; }
               end
             }",
-            "set requires a rebindable scalar",
+            "E_BORROW: held cannot be set while a borrows it",
         ),
         (
             "define class Slot as let mut Option<Array<int>> item = None; end
