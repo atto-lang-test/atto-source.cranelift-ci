@@ -5974,6 +5974,8 @@ struct Binding {
     named_loan: bool,
     /// Nothing needs the loan any more, so nothing may use it.
     loan_ended: bool,
+    /// A loop around here changes what this holds; see `liveness::widen_for_rounds`.
+    widened: bool,
     /// It borrowed a local that has gone out of scope.
     lender_gone: bool,
     returned_read_loan: bool,
@@ -6525,6 +6527,7 @@ impl<'d> Checker<'d> {
                 loan_expired: false,
                 named_loan: false,
                 loan_ended: false,
+                widened: false,
                 lender_gone: false,
                 returned_read_loan: false,
             },
@@ -10016,6 +10019,7 @@ impl<'d> Checker<'d> {
             self.needs.clone_from(&needs);
             self.end_unused_loans(scope, &body[statement_index..]);
             self.enter_statement(scope, &body[statement_index..]);
+            self.widen_for_rounds(scope, statement);
             self.temporary_loans.clear();
             self.temporary_field_loans.clear();
             self.temporary_exclusive.clear();

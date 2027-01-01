@@ -31,6 +31,15 @@ fn names_a_place(value: &Expr) -> bool {
         _ => false,
     }
 }
+/// The local that `set name <- value;` borrows from, if the value is a place.
+pub(super) fn lender(value: &Expr) -> Option<&str> {
+    match value {
+        Expr::Name(name) => Some(name),
+        Expr::Member(inner, _) | Expr::Index(inner, _) => lender(inner),
+        Expr::Prefix(op, inner) if op == "borrow!" => lender(inner),
+        _ => None,
+    }
+}
 pub(super) fn refuse_self_move(name: &str, value: &Expr) -> Result<(), String> {
     let mut source = value;
     while let Expr::Prefix(op, inner) = source
@@ -90,6 +99,18 @@ pub(super) fn check_round(
         }
         return Ok(());
     }
+    if next.loan_ended && !original.loan_ended {
+        return Err(error(format!(
+            "E_BORROW: the loan {name} ended in a round of the loop and is needed by the next"
+        )));
+    }
+    // A widened local may hold a loan of each of its lenders, or a value.
+    let covered = original.widened
+        && !next.lender_gone
+        && next.lent_by().all(|root| original.lenders.contains(&root));
+    if covered {
+        return Ok(());
+    }
     if next.access == original.access
         && next.loan_root == original.loan_root
         && next.lenders == original.lenders
@@ -140,6 +161,14 @@ impl Binding {
             self.loan_root = (!self.lenders.is_empty()).then_some(self.index);
             self.access = Access::Read;
         }
+    }
+    /// Before a loop: this may also borrow from `lenders` at the start of a round.
+    pub(super) fn widen(&mut self, lenders: impl Iterator<Item = usize>) {
+        self.lenders = self.lent_by().chain(lenders).collect();
+        self.loan_root = (!self.lenders.is_empty()).then_some(self.index);
+        self.access = Access::Read;
+        self.named_loan = true;
+        self.widened = true;
     }
     /// Whether this keeps a local lent, on some path at least.
     pub(super) fn lends(&self) -> bool {
@@ -294,6 +323,7 @@ impl Checker<'_> {
         binding.loan_expired = false;
         binding.named_loan = root.is_some();
         binding.loan_ended = false;
+        binding.widened = false;
         binding.lender_gone = false;
         binding.returned_read_loan = false;
         // A later failure finds the local in this state.

@@ -104,6 +104,68 @@ fn a_loan_used_in_a_later_round_stays_open() {
     );
 }
 
+/// A let object may borrow in one round of a loop and own its value in the next.
+#[test]
+fn a_loop_can_change_what_a_local_borrows() {
+    let best = |round: &str, last: &str| {
+        format!(
+            "val a = new Box(1); val b = new Box(5); let Box v <- a; let int i = 0; let int n = 0; \
+             while i < 3 do set n <- n + show(v); {round} set i <- i + 1; done {last}"
+        )
+    };
+    accept(
+        &best("if i eq 0 do set v <- b; fi", "return n * 10 + show(v);"),
+        115,
+    );
+    accept(
+        &best("set v <- new Box(2);", "return n * 10 + show(v);"),
+        52,
+    );
+    accept(
+        &best(
+            "set v <- b;",
+            "return n * 10 + eat(take! a) + eat(take! b);",
+        ),
+        116,
+    );
+    // v may hold either loan at the start of a round and after the loop.
+    refuse(&best("set v <- b; set n <- eat(take! b);", "return n;"));
+    refuse(&best(
+        "if i eq 1 do set v <- b; fi",
+        "set n <- eat(take! a); return n + show(v);",
+    ));
+    refuse(&best(
+        "if i eq 1 do set v <- b; fi",
+        "set n <- eat(take! b); return n + show(v);",
+    ));
+    refuse(&best(
+        "set v <- new Box(2);",
+        "set n <- eat(take! a); return n + show(v);",
+    ));
+    // It may borrow, so it cannot be moved.
+    refuse(&best("set v <- new Box(2);", "return n + eat(take! v);"));
+    // A local of the round is gone at the next.
+    refuse(&best("val t = new Box(2); set v <- t;", "return n;"));
+    // The chain a <- v <- w: what w borrows follows v.
+    refuse(
+        "val a = new Box(1); val b = new Box(5); let Box v <- a; let Box w <- a; let int i = 0; let int n = 0; \
+         while i < 3 do set w <- v; set v <- b; set i <- i + 1; done \
+         set n <- eat(take! b); return n + show(w);",
+    );
+}
+
+#[test]
+fn a_match_that_refills_an_owner_in_every_arm_keeps_it_filled() {
+    let body = |last: &str| {
+        format!(
+            "let mut Box a = new Box(1); let int n = eat(take! a); \
+             do match n over on 1 -> {{ set a <- new Box(4); }} on _ -> {{ {last} }} end return show(a);"
+        )
+    };
+    accept(&body("set a <- new Box(5);"), 4);
+    refuse(&body("set n <- 2;"));
+}
+
 #[test]
 fn a_handler_and_a_cleanup_keep_the_loans_that_they_use() {
     accept(

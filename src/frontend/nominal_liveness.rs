@@ -318,6 +318,124 @@ fn statement_names(statement: &Stmt, name: &str) -> bool {
     }
 }
 
+/// The stores whose value a local may hold at some point. `None` is the value
+/// from before the loop.
+#[derive(Clone, Default)]
+struct Held<'s>(Vec<Option<&'s Expr>>);
+impl<'s> Held<'s> {
+    fn join(&mut self, other: Held<'s>) {
+        for value in other.0 {
+            let same = |old: &Option<&Expr>| match (old, value) {
+                (Some(old), Some(value)) => std::ptr::eq(*old, value),
+                (None, None) => true,
+                _ => false,
+            };
+            if !self.0.iter().any(same) {
+                self.0.push(value);
+            }
+        }
+    }
+}
+/// Follows what `name` holds through the statements of a loop.
+struct Stores<'n, 's> {
+    name: &'n str,
+    breaks: Held<'s>,
+    continues: Held<'s>,
+}
+impl<'s> Stores<'_, 's> {
+    /// What `body` leaves in `name`; nothing if it never ends normally.
+    fn block(&mut self, body: &'s [Stmt], mut held: Held<'s>) -> Held<'s> {
+        for statement in body {
+            held = self.statement(statement, held);
+        }
+        held
+    }
+    fn arms(&mut self, arms: impl Iterator<Item = &'s [Stmt]>, held: &Held<'s>) -> Held<'s> {
+        let mut end = Held::default();
+        for arm in arms {
+            let left = self.block(arm, held.clone());
+            end.join(left);
+        }
+        end
+    }
+    fn rounds(&mut self, bodies: [&'s [Stmt]; 2], held: Held<'s>, always: bool) -> Held<'s> {
+        let outer = (
+            std::mem::take(&mut self.breaks),
+            std::mem::take(&mut self.continues),
+        );
+        let mut start = held;
+        // Another pass only if the last one left something new, so that nested
+        // loops do not multiply the work.
+        let mut known = 0;
+        while known != start.0.len() {
+            known = start.0.len();
+            let mut end = self.block(bodies[0], start.clone());
+            end.join(std::mem::take(&mut self.continues));
+            start.join(self.block(bodies[1], end));
+        }
+        let mut exit = std::mem::replace(&mut self.breaks, outer.0);
+        self.continues = outer.1;
+        if !always {
+            exit.join(start);
+        }
+        exit
+    }
+    fn statement(&mut self, statement: &'s Stmt, held: Held<'s>) -> Held<'s> {
+        // Code that cannot run stores nothing.
+        if held.0.is_empty() {
+            return held;
+        }
+        match statement {
+            Stmt::Set(Expr::Name(target), value) if target == self.name => Held(vec![Some(value)]),
+            Stmt::Break => {
+                self.breaks.join(held);
+                Held::default()
+            }
+            Stmt::Continue => {
+                self.continues.join(held);
+                Held::default()
+            }
+            Stmt::Return(_) | Stmt::Throw(_) | Stmt::Raise(_) | Stmt::Panic(_) => Held::default(),
+            Stmt::If(_, yes, no) => self.arms([yes.as_slice(), no].into_iter(), &held),
+            Stmt::EnumMatch(_, arms) => self.arms(arms.iter().map(|arm| arm.1.as_slice()), &held),
+            Stmt::ActorMatch(_, arms) => self.arms(arms.iter().map(|arm| arm.2.as_slice()), &held),
+            Stmt::TryWriteMatch(_, arms) => {
+                self.arms(arms.iter().map(|arm| arm.2.as_slice()), &held)
+            }
+            Stmt::Try(body, _, catch) => {
+                // The body may fail after any of its statements.
+                let (mut end, mut failed) = (held.clone(), held);
+                for statement in body {
+                    end = self.statement(statement, end);
+                    failed.join(end.clone());
+                }
+                end.join(self.block(catch, failed));
+                end
+            }
+            Stmt::Protect(body, cleanup) => {
+                let end = self.block(body, held);
+                self.block(&cleanup.body, end)
+            }
+            Stmt::TaskScope(body) => self.block(body, held),
+            Stmt::Loop(body) => self.rounds([body, &[]], held, true),
+            Stmt::ForEach(_, _, _, body) => self.rounds([body, &[]], held, false),
+            Stmt::For(_, _, step, body) => self.rounds([body, step], held, false),
+            _ => held,
+        }
+    }
+}
+/// The values that one round of a loop may leave in `name` for the next.
+fn stored_for_next_round<'s>(body: &'s [Stmt], step: &'s [Stmt], name: &str) -> Vec<&'s Expr> {
+    let mut stores = Stores {
+        name,
+        breaks: Held::default(),
+        continues: Held::default(),
+    };
+    let mut end = stores.block(body, Held(vec![None]));
+    end.join(std::mem::take(&mut stores.continues));
+    stores.block(step, end).0.into_iter().flatten().collect()
+}
+
 impl Binding {
     fn open_loan(&self) -> bool {
         self.named_loan && self.lends()
@@ -385,6 +503,53 @@ impl Checker<'_> {
                         && statement_names(statement, name)
             })
             .map(|(name, _)| name)
+    }
+    /// A `let` object may own its value in one round and borrow one in the next.
+    /// The body is checked once, so before it starts such a local gets the loans
+    /// that any round may leave in it. This only has to guess well:
+    /// `check_loop_backedge` refuses a round that leaves anything else.
+    pub(super) fn widen_for_rounds(&self, scope: &mut Scope, statement: &Stmt) {
+        let (body, step) = match statement {
+            Stmt::Loop(body) | Stmt::ForEach(_, _, _, body) => (body, &[][..]),
+            Stmt::For(_, _, step, body) => (body, step.as_slice()),
+            _ => return,
+        };
+        loop {
+            let mut changed = None;
+            for (name, binding) in scope.iter() {
+                let fits = matches!(binding.ty, Ty::Class(_))
+                    && binding.flavor.rebinds()
+                    && !binding.moved
+                    && !binding.loan_ended
+                    && !binding.loan_expired
+                    && !binding.lender_gone
+                    && !self.set_in_each_round(name);
+                if !fits {
+                    continue;
+                }
+                // What each store leaves in the local: a loan, or a value of its own.
+                let roots = stored_for_next_round(body, step, name)
+                    .into_iter()
+                    .map(|value| {
+                        let from = scope.get(arrow::lender(value)?)?;
+                        Some(from.loan_root.unwrap_or(from.index))
+                    })
+                    .collect::<BTreeSet<_>>();
+                let holds = BTreeSet::from([binding.loan_root]);
+                let known = |root: &usize| *root == binding.index || binding.borrows(*root);
+                let new = roots.iter().flatten().any(|root| !known(root));
+                if new || !binding.widened && !roots.is_subset(&holds) {
+                    changed = Some((name.clone(), roots));
+                    break;
+                }
+            }
+            let Some((name, roots)) = changed else {
+                return;
+            };
+            let binding = scope.get_mut(&name).expect("widened local");
+            let index = binding.index;
+            binding.widen(roots.into_iter().flatten().filter(|root| *root != index));
+        }
     }
     /// At the end of a loop: whether each round sets `name` before it uses it.
     pub(super) fn set_in_each_round(&self, name: &str) -> bool {
