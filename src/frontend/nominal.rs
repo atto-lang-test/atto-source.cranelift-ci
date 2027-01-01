@@ -68,6 +68,8 @@ mod inverted;
 mod liveness;
 #[path = "nominal_mail.rs"]
 mod mail;
+#[path = "nominal_messages.rs"]
+mod messages;
 #[path = "nominal_migration.rs"]
 mod migration;
 #[path = "nominal_namespace.rs"]
@@ -87,6 +89,8 @@ pub(crate) use generic_actor::{
     PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
 };
 pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
+#[allow(unused_imports)] // used by the CLI, not the library build
+pub(crate) use messages::actor_messages;
 pub(crate) use migration::{MailDefault, MailField};
 pub(crate) use stream::StreamStage;
 
