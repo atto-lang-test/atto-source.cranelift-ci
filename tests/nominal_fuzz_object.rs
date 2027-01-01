@@ -1,5 +1,6 @@
-//! `emit-fuzz-nominal-object-v1`: the hooks of clang's trace-pc-guard and
-//! trace-cmp are called, and the program still does the same.
+//! `emit-fuzz-nominal-object-v1` and `emit-race-nominal-object-v1`: the hooks of
+//! clang's trace-pc-guard, trace-cmp, trace-loads and trace-stores are called,
+//! and the program still does the same.
 #![cfg(all(unix, target_pointer_width = "64"))]
 #[path = "support/nominal_guest.rs"]
 mod nominal_guest;
@@ -50,14 +51,14 @@ fn emit(mode: &str, source: &Path) -> Vec<u8> {
     out.stdout
 }
 
-fn fuzzed(name: &str, source: &str) -> Seen {
+fn linked(name: &str, source: &str, hooks: &str, mode: &str) -> std::process::Output {
     let dir = std::env::temp_dir().join(format!("atto-fuzz-object-{name}-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let file = |name: &str| dir.join(name);
     fs::write(file("p.atto"), source).unwrap();
     fs::write(file("host.c"), nominal_guest::HOST).unwrap();
-    fs::write(file("hooks.c"), HOOKS).unwrap();
-    let object = emit("emit-fuzz-nominal-object-v1", &file("p.atto"));
+    fs::write(file("hooks.c"), hooks).unwrap();
+    let object = emit(mode, &file("p.atto"));
     fs::write(file("guest.o"), object).unwrap();
     let link = Command::new("cc")
         .args([file("host.c"), file("hooks.c"), file("guest.o")])
@@ -72,6 +73,11 @@ fn fuzzed(name: &str, source: &str) -> Seen {
     );
     let out = Command::new(file("guest")).output().unwrap();
     fs::remove_dir_all(&dir).unwrap();
+    out
+}
+
+fn fuzzed(name: &str, source: &str) -> Seen {
+    let out = linked(name, source, HOOKS, "emit-fuzz-nominal-object-v1");
     let text = String::from_utf8(out.stderr).unwrap();
     let words: Vec<u32> = text
         .lines()
@@ -148,6 +154,61 @@ pub fnc main(): int {{
     assert!(near.compared_7_and_41, "the operands of n == 41");
 }
 
+/// Counts the accesses, and looks at the value before each of them.
+const ARRAY_HOOKS: &str = r#"
+#include <stdint.h>
+#include <stdio.h>
+static int loads, stores;
+static int64_t sum;
+void __sanitizer_cov_load8(const int64_t *at) { ++loads; sum += *at; }
+void __sanitizer_cov_store8(const int64_t *at) { ++stores; sum += *at; }
+__attribute__((destructor)) static void tell(void) { fprintf(stderr, "%d %d %lld\n", loads, stores, (long long)sum); }
+"#;
+
+#[test]
+fn every_access_to_an_array_is_told_first() {
+    // The loops use the array without calls. The length and the place of the
+    // elements are loaded for each access.
+    let program = |n: i64| {
+        format!(
+            "pub fnc main(): int {{
+    let mut Array<int> a = [100, 200, 300, 400];
+    let mut int i = 0;
+    while i < {n} do a.set(i, 1000); i++; done
+    let mut int t = 0;
+    set i <- 0;
+    while i < {n} do t = t + a[i]; i++; done
+    return t;
+}}
+"
+        )
+    };
+    let told = |n: i64| -> Vec<i64> {
+        let out = linked(
+            &format!("arrays{n}"),
+            &program(n),
+            ARRAY_HOOKS,
+            "emit-race-nominal-object-v1",
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().trim(),
+            (n * 1000).to_string()
+        );
+        let text = String::from_utf8(out.stderr).unwrap();
+        text.trim()
+            .split(' ')
+            .map(|word| word.parse().unwrap())
+            .collect()
+    };
+    let (two, four) = (told(2), told(4));
+    assert_eq!((two[1], four[1]), (2, 4), "stores");
+    assert_eq!(
+        (two[0], four[0]),
+        (10, 20),
+        "two loads, and one more to read"
+    );
+}
+
 #[test]
 fn an_ordinary_object_has_no_hooks() {
     let path =
@@ -159,4 +220,12 @@ fn an_ordinary_object_has_no_hooks() {
     for name in ["__sanitizer_cov_trace_pc_guard", "atto_fuzz_guards_v1"] {
         assert!(!has(&plain, name) && has(&fuzzed, name), "{name}");
     }
+    let (race, both) = (
+        emit("emit-race-nominal-object-v1", &path),
+        emit("emit-fuzz-race-nominal-object-v1", &path),
+    );
+    let (guard, load) = ("__sanitizer_cov_trace_pc_guard", "__sanitizer_cov_load8");
+    assert!(!has(&plain, load) && !has(&fuzzed, load));
+    assert!(has(&race, load) && !has(&race, guard));
+    assert!(has(&both, load) && has(&both, guard));
 }
