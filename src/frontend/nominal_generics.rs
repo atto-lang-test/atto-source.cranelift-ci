@@ -51,7 +51,9 @@ const RESERVED: &[&str] = &[
 
 /// Whether `name` already means a type everywhere.
 pub(super) fn is_type_word(name: &str) -> bool {
-    RESERVED.contains(&name) || primitive_type(name).is_some()
+    RESERVED.contains(&name)
+        || primitive_type(name).is_some()
+        || crate::frontend::primitive_spelling::is_type_name(name)
 }
 
 impl Parser {

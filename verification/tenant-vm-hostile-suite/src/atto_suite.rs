@@ -119,7 +119,19 @@ impl Suite {
             &Status::Ok.to_string(),
         );
         let end = vm.wait_closed().to_string();
-        ok & self.check(format_args!("{}: the end", c.name), &end, &c.end)
+        ok &= self.check(format_args!("{}: the end", c.name), &end, &c.end);
+        let usage = vm.usage().expect("usage");
+        let count = |answer: &str| c.answers.iter().filter(|a| *a == answer).count();
+        // An actor that no case asks about can have restarted too.
+        let counted = usage.actor_restarts >= count("ActorRestarted") as u64
+            && usage.actors_terminated == count("ActorTerminated").min(1) as u64
+            && usage.live_actors == 0;
+        let got = if counted {
+            "right"
+        } else {
+            &format!("{usage:?}")
+        };
+        ok & self.check(format_args!("{}: the usage", c.name), got, "right")
     }
 }
 
