@@ -119,7 +119,7 @@ fn braced_scalar_guards_preserve_order_and_reject_wrong_types() {
     };
     for (body, input, expected) in [
         (
-            "if x < 0 { return 7; } if 1/0 > x { return 42; } return 0;",
+            "if x < 0 { return 7; } if Integer.div_trunc(1, 0) > x { return 42; } return 0;",
             "-1",
             "7\n",
         ),
@@ -134,7 +134,11 @@ fn braced_scalar_guards_preserve_order_and_reject_wrong_types() {
             "42\n",
         ),
         ("if x > 2 { return 7; } return 42;", "2", "42\n"),
-        ("if x < 0 { return 7; } return 1/0;", "-1", "7\n"),
+        (
+            "if x < 0 { return 7; } return Integer.div_trunc(1, 0);",
+            "-1",
+            "7\n",
+        ),
         ("if true then return 42; else return 7; fi", "0", "42\n"),
     ] {
         let out = run(body, input);
@@ -147,7 +151,7 @@ fn braced_scalar_guards_preserve_order_and_reject_wrong_types() {
         assert!(out.stderr.is_empty());
     }
     let out = run(
-        "if x < 0 { return 7; } if 1/0 > x { return 42; } return 0;",
+        "if x < 0 { return 7; } if Integer.div_trunc(1, 0) > x { return 42; } return 0;",
         "0",
     );
     assert!(!out.status.success() && out.stdout.is_empty());

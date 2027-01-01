@@ -10,7 +10,7 @@ define module core as
       return false;
     fi
     // After guarding the divisor, quotient*divisor cannot overflow.
-    return (sample_key / every_n) * every_n == sample_key;
+    return Integer.div_trunc(sample_key, every_n) * every_n == sample_key;
   }
 
   pub fnc perf_duration_ns(int started_ns, int finished_ns): int {
