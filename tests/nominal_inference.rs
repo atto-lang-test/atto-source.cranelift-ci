@@ -200,3 +200,17 @@ fn a_module_can_have_functions_named_true_and_false() {
     let wrong = linked.replace("check.equal(1, 2)", "check.equal(1, true)");
     assert!(compile_package(&wrong, &files).is_err());
 }
+
+#[test]
+fn a_double_is_found_and_has_one_spelling() {
+    let source = "define class Box<T> as pub val T item; end
+        fnc same<T>(T value): T { return value; }
+        fnc boxed<T>(T value): Box<T> { return new Box<T>(value); }
+        fnc item_of(Box<double> box): double { return box.item; }
+        pub fnc main(): int {
+          val Box<f64> box = boxed(same(1.5));
+          if item_of(box) eq 1.5 do return 1; fi
+          return 0;
+        }";
+    assert_eq!(run(source), Some(1));
+}
