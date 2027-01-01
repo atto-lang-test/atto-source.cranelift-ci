@@ -2202,6 +2202,12 @@ impl<'a> Quantities<'a> {
             {
                 return Err("E_I32_RANGE: literal operand out of range".into());
             }
+            // Quantities and sized integers keep their own division for now
+            // (atto-spec S-71); the rule is about two plain `int` values.
+            let plain = |t: &Typed| t.dim == SCALAR && t.scale == Scale::ONE;
+            if op == b'/' && width == Width::I64 && plain(&lhs) && plain(&rhs) {
+                return Err(crate::frontend::INT_DIVISION.into());
+            }
             let range = lhs.range.binary(rhs.range, op);
             let left = Box::new(lhs.expr);
             let right = Box::new(rhs.expr);

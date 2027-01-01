@@ -241,7 +241,12 @@ mod tests {
                 42,
                 0,
             ),
-            ("if a > 0 { return 1/a; } return 42;", 0, 42, 0),
+            (
+                "if a > 0 { return Integer.div_trunc(1, a); } return 42;",
+                0,
+                42,
+                0,
+            ),
             (
                 "if a > 0 { return 9223372036854775807 + a; } return 42;",
                 1,
@@ -930,16 +935,16 @@ mod tests {
             run(&recovered, 43, 0);
         }
         for (body, expected, status) in [
-            ("true ? 42 : 1/0", 42, 0),
-            ("false ? 42 : 1/0", -99, 2),
+            ("true ? 42 : Integer.div_trunc(1, 0)", 42, 0),
+            ("false ? 42 : Integer.div_trunc(1, 0)", -99, 2),
             ("true ? 42 : 9223372036854775807 + 1", 42, 0),
             ("false ? 42 : 9223372036854775807 + 1", -99, 1),
             ("false ? 1 : true ? 42 : 2", 42, 0),
             ("true ? false ? 1 : 42 : 2", 42, 0),
             ("1+2 eq 3 ? 40+2 : 1", 42, 0),
             ("(true ? 40 : 1) + 2", 42, 0),
-            ("false ? 1/0 : 42", 42, 0),
-            ("true ? 1/0 : 42", -99, 2),
+            ("false ? Integer.div_trunc(1, 0) : 42", 42, 0),
+            ("true ? Integer.div_trunc(1, 0) : 42", -99, 2),
             ("false ? 9223372036854775807 + 1 : 42", 42, 0),
             ("true ? 9223372036854775807 + 1 : 42", -99, 1),
         ] {

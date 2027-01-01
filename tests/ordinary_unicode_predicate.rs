@@ -22,7 +22,7 @@ fn ordinary_unicode_predicate_links_and_executes() {
         "pub fnc main():int{if ¬false && !!true then return 42; else return 0; fi}",
         "pub fnc main():int{val bool β=false; const bool α=¬β; if α then return 42; else return 0; fi}",
         "pub fnc main():int{return (false || true && ¬false) ? 42 : 0;}",
-        "pub fnc main():int{if ¬false then return 42; else return 1/0; fi}",
+        "pub fnc main():int{if ¬false then return 42; else return Integer.div_trunc(1, 0); fi}",
     ] {
         let out = compile(source);
         assert!(

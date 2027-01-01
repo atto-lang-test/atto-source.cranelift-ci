@@ -131,11 +131,11 @@ fn contracted_delimiters_native_guests() {
     let tail = " pub fnc main() -> int { return f(2); }";
     fs::write(&harness,"#include <stdint.h>\n#include <assert.h>\nextern int32_t oreslang_scalar_entry(int64_t,int64_t,int64_t,int64_t,int64_t*);\nint main(void){int64_t out=0;assert(oreslang_scalar_entry(0,0,0,0,&out)==0);assert(out==42);}\n").unwrap();
     for body in [
-        " { return 84/x; }",
-        "\nbegin return 84/x; end",
-        "\rbegin return 84/x; end",
-        " :: return 84/x; end",
-        "\n:: return 84/x; end",
+        " { return Integer.div_trunc(84, x); }",
+        "\nbegin return Integer.div_trunc(84, x); end",
+        "\rbegin return Integer.div_trunc(84, x); end",
+        " :: return Integer.div_trunc(84, x); end",
+        "\n:: return Integer.div_trunc(84, x); end",
     ] {
         fs::write(&input, format!("{header}{body}{tail}")).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
@@ -163,10 +163,10 @@ fn contracted_delimiters_native_guests() {
         assert!(Command::new(&binary).status().unwrap().success());
     }
     for body in [
-        " begin return 84/x; end",
-        " :: return 84/x; }",
-        " :: return 84/x;",
-        " :: begin return 84/x; end",
+        " begin return Integer.div_trunc(84, x); end",
+        " :: return Integer.div_trunc(84, x); }",
+        " :: return Integer.div_trunc(84, x);",
+        " :: begin return Integer.div_trunc(84, x); end",
     ] {
         fs::write(&input, format!("{header}{body}{tail}")).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
@@ -180,7 +180,7 @@ fn contracted_delimiters_native_guests() {
     // before lexing. CR and LF above remain accepted; do not relax the guard.
     fs::write(
         &input,
-        format!("{header}\u{2028}begin return 84/x; end{tail}"),
+        format!("{header}\u{2028}begin return Integer.div_trunc(84, x); end{tail}"),
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
@@ -206,10 +206,10 @@ fn annotated_contract_native_guests() {
     let tail = " pub fnc main() -> int { return f(2); }";
     fs::write(&harness,"#include <stdint.h>\n#include <assert.h>\nextern int32_t oreslang_scalar_entry(int64_t,int64_t,int64_t,int64_t,int64_t*);\nint main(void){int64_t out=0;assert(oreslang_scalar_entry(0,0,0,0,&out)==0);assert(out==42);}\n").unwrap();
     for body in [
-        " { return 84/x; }",
-        "\nbegin return 84/x; end",
-        " :: return 84/x; end",
-        "\n:: return 84/x; end",
+        " { return Integer.div_trunc(84, x); }",
+        "\nbegin return Integer.div_trunc(84, x); end",
+        " :: return Integer.div_trunc(84, x); end",
+        "\n:: return Integer.div_trunc(84, x); end",
     ] {
         fs::write(&input, format!("{header}{body}{tail}")).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
@@ -237,10 +237,10 @@ fn annotated_contract_native_guests() {
         assert!(Command::new(&binary).status().unwrap().success());
     }
     for body in [
-        " begin return 84/x; end",
-        " :: return 84/x; }",
-        " :: return 84/x;",
-        " :: begin return 84/x; end",
+        " begin return Integer.div_trunc(84, x); end",
+        " :: return Integer.div_trunc(84, x); }",
+        " :: return Integer.div_trunc(84, x);",
+        " :: begin return Integer.div_trunc(84, x); end",
     ] {
         fs::write(&input, format!("{header}{body}{tail}")).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
@@ -266,10 +266,10 @@ fn exclusion_contract_native_guests() {
     let tail = " pub fnc main() -> int { return f(2); }";
     fs::write(&harness,"#include <stdint.h>\n#include <assert.h>\nextern int32_t oreslang_scalar_entry(int64_t,int64_t,int64_t,int64_t,int64_t*);\nint main(void){int64_t out=0;assert(oreslang_scalar_entry(0,0,0,0,&out)==0);assert(out==42);}\n").unwrap();
     for body in [
-        " { return 84/x; }",
-        "\nbegin return 84/x; end",
-        " :: return 84/x; end",
-        "\n:: return 84/x; end",
+        " { return Integer.div_trunc(84, x); }",
+        "\nbegin return Integer.div_trunc(84, x); end",
+        " :: return Integer.div_trunc(84, x); end",
+        "\n:: return Integer.div_trunc(84, x); end",
     ] {
         fs::write(&input, format!("{header}{body}{tail}")).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
@@ -297,10 +297,10 @@ fn exclusion_contract_native_guests() {
         assert!(Command::new(&binary).status().unwrap().success());
     }
     for body in [
-        " begin return 84/x; end",
-        " :: return 84/x; }",
-        " :: return 84/x;",
-        " :: begin return 84/x; end",
+        " begin return Integer.div_trunc(84, x); end",
+        " :: return Integer.div_trunc(84, x); }",
+        " :: return Integer.div_trunc(84, x);",
+        " :: begin return Integer.div_trunc(84, x); end",
     ] {
         fs::write(&input, format!("{header}{body}{tail}")).unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
@@ -317,7 +317,7 @@ fn exclusion_contract_native_guests() {
     ] {
         fs::write(
             &input,
-            format!("{bad} :: return 84/x; end pub fnc main() -> int {{ return f(0); }}"),
+            format!("{bad} :: return Integer.div_trunc(84, x); end pub fnc main() -> int {{ return f(0); }}"),
         )
         .unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_orescranelift"))

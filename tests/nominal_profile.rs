@@ -56,7 +56,7 @@ fn calls(name: &str, source: &str) -> (String, Vec<(String, [u64; 3])>) {
     let out = String::from_utf8(out).unwrap();
     let (result, counts) = out.split_once('\n').unwrap();
     let counts: Vec<u64> = counts.lines().map(|n| n.parse().unwrap()).collect();
-    let rows = counts.chunks_exact(3).map(|row| [row[0], row[1], row[2]]);
+    let rows = counts.as_chunks::<3>().0.iter().copied();
     (result.to_owned(), functions.into_iter().zip(rows).collect())
 }
 fn check(name: &str, source: &str, result: &str, expected: &[(&str, [u64; 3])]) {

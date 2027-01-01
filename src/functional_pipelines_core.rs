@@ -885,10 +885,7 @@ impl<'a> Parser<'a> {
                     Box::new(lhs),
                     Box::new(self.expr(bp + 1, depth + 1, pipe.as_deref())?),
                 ),
-                "/" => Raw::Div(
-                    Box::new(lhs),
-                    Box::new(self.expr(bp + 1, depth + 1, pipe.as_deref())?),
-                ),
+                "/" => return Err(crate::frontend::INT_DIVISION.into()),
                 "<<<" | ">>>" | "ashr" => Raw::Shift(
                     match op.as_str() {
                         "<<<" => ShiftOp::Left,
