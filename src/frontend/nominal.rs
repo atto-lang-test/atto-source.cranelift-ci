@@ -1024,10 +1024,12 @@ impl Parser {
         let mut args = Vec::new();
         if self.peek() != ")" {
             loop {
-                if self
-                    .tokens
-                    .get(self.at + 1)
-                    .is_some_and(|token| token == ":" || token == "=")
+                // `|| : int -> 1` has no parameters and is not an argument called `||`.
+                if !self.at_lambda()
+                    && self
+                        .tokens
+                        .get(self.at + 1)
+                        .is_some_and(|token| token == ":" || token == "=")
                 {
                     let name = self.name()?;
                     if !self.eat(":") {

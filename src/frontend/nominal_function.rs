@@ -876,10 +876,15 @@ impl Checker<'_> {
         if let Some(audit) = &mut self.audit {
             audit.unsupported("function value outside bounded ownership observation");
         }
+        let writable = captures
+            .iter()
+            .enumerate()
+            .filter(|(_, capture)| capture.set)
+            .fold(0, |mask, (field, _)| mask | 1 << field);
         let values = captures.into_iter().map(|capture| capture.value).collect();
         Ok(TypedValue::owned(
             Ty::Function(ty),
-            Value::New(environment, 0, values),
+            Value::New(environment, writable, values),
         ))
     }
     /// The body of a value, and its result type when none was given.
