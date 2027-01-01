@@ -377,3 +377,80 @@ pub fnc main(): int { return 0; }",
         assert!(!error.contains("E_COVERAGE"), "{name}: {error}");
     }
 }
+
+/// The interface that `atto-index update --attoc orescranelift` uses.
+#[test]
+fn the_index_tool_gets_facts_or_the_reason_why_not() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let ask = |dir: &Dir, more: &[&str]| {
+        let args = ["--check", "p.atto", "--index", "out", "--index-unit"];
+        let out = compiler(dir, &[&args[..], more].concat());
+        let text = fs::read_to_string(dir.0.join("out")).ok();
+        let _ = fs::remove_file(dir.0.join("out"));
+        (out.status.code(), out.stderr.len(), text)
+    };
+    let source = "pub fnc main(): int {\n  return 0;\n}\n"; // the probe of atto-index
+    let good = dir("check", source);
+    let plain = facts("check-plain", source).join("\n") + "\n";
+    assert_eq!(ask(&good, &["p.atto"]), (Some(0), 0, Some(plain.clone())));
+    let revised = plain.replace(
+        "\"compiler_git_sha\":null",
+        &format!("\"compiler_git_sha\":\"{sha}\""),
+    );
+    assert!(revised != plain);
+    let named = ["p.atto", "--compiler-git-sha", sha];
+    assert_eq!(ask(&good, &named), (Some(0), 0, Some(revised)));
+
+    // No facts, but the unit and the reason.
+    for (name, source, code) in [
+        ("type", "pub fnc main(): int { return true; }", None),
+        (
+            "generic",
+            "fnc same<T>(T x): T { return x; }\npub fnc main(): int { return same<int>(0); }",
+            Some("E_INDEX_UNSUPPORTED"),
+        ),
+        (
+            "import",
+            "import { fnc f } from \"./f.atto\";\npub fnc main(): int { return f(); }",
+            None,
+        ),
+        (
+            "zero",
+            "pub fnc main(): int { return 0; }\0",
+            Some("E_INDEX_SOURCE"),
+        ),
+    ] {
+        let (status, stderr, text) = ask(&dir(&format!("check-{name}"), source), &["p.atto"]);
+        let text = text.unwrap();
+        assert!(
+            status == Some(1) && stderr > 0 && text.lines().count() == 1,
+            "{name}: {text}"
+        );
+        assert!(
+            text.contains("\"outcome\":\"rejected\",\"diagnostic\":{\"code\":\"E_"),
+            "{text}"
+        );
+        assert!(
+            code.is_none_or(|code| text.contains(&format!("\"code\":\"{code}\""))),
+            "{text}"
+        );
+    }
+
+    // Wrong use writes nothing, and a file that is there stays as it is.
+    for more in [
+        &[][..],
+        &["../p.atto"],
+        &["p.atto", "--compiler-git-sha"],
+        &["p.atto", "--compiler-git-sha", "HEAD"],
+        &["p.atto", "x"],
+    ] {
+        let (status, stderr, text) = ask(&good, more);
+        assert!(
+            status == Some(2) && stderr > 0 && text.is_none(),
+            "{more:?}"
+        );
+    }
+    fs::write(good.0.join("out"), "mine").unwrap();
+    let (status, _, text) = ask(&good, &["p.atto"]);
+    assert_eq!((status, text.as_deref()), (Some(2), Some("mine")));
+}
