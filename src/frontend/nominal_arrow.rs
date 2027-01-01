@@ -183,11 +183,15 @@ impl Checker<'_> {
             binding.end_lost_loans(&outside);
         }
     }
-    fn lent_to<'a>(scope: &'a Scope, index: usize) -> Option<&'a str> {
+    fn lent_to(scope: &Scope, index: usize) -> Option<&str> {
         scope
             .iter()
             .filter(|(_, other)| other.index != index && other.borrows(index))
-            .map(|(name, _)| name.as_str())
+            // A loop over an array holds it under a name of its own.
+            .map(|(name, _)| match name.starts_with('$') {
+                true => "a loop",
+                false => name.as_str(),
+            })
             .min()
     }
     /// `set name <- value;` where `name` holds something other than a value.

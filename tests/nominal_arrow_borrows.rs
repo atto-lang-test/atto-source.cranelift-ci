@@ -5,7 +5,7 @@
 #[path = "support/nominal_guest.rs"]
 mod nominal_guest;
 use nominal_guest::{compile, run};
-use std::{fs, path::PathBuf, thread};
+use std::{fs, path::PathBuf, process::Command, thread};
 
 fn programs(kind: &str) -> Vec<(String, String, String)> {
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -47,5 +47,35 @@ fn an_unproved_loan_or_an_unmarked_move_is_an_error() {
     for (path, expected, source) in programs("reject") {
         let error = compile(&source).expect_err(&path);
         assert!(error.contains(&expected), "{path}: {error}");
+    }
+}
+
+/// These need the scheduler in the LLVM repository to run. Set the variables
+/// that `scripts/replay-cranelift-native.py` reads to run them.
+#[test]
+fn a_local_can_be_set_around_an_await() {
+    for (path, _, source) in programs("suspend") {
+        if let Err(error) = compile(&source) {
+            panic!("{path}: {error}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a checkout of atto-source.llvm for the native runtime"]
+fn a_local_set_around_an_await_keeps_its_value() {
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/replay-cranelift-native.py");
+    for (path, expected, _) in programs("suspend") {
+        let output = Command::new("python3")
+            .arg(&script)
+            .args(["--platform=cli", &path])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(expected.parse().unwrap()),
+            "{path}: {output:?}"
+        );
     }
 }
