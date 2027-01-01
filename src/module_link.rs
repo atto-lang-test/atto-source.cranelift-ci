@@ -981,7 +981,9 @@ fn declared_names(source: &str) -> Result<(Header, HashSet<String>), String> {
         let before = &words[..at];
         let declares = matches!(
             before,
-            [.., "define", "module"] | [.., "define", "pub", "module"]
+            [.., "define", "module"]
+                | [.., "define", "pub", "module"]
+                | [.., "define", "pub", "pkg", "module"]
         );
         if declares && !matches!(before, [.., "internal", "define", "module"]) {
             names.insert((*word).to_owned());
@@ -1326,6 +1328,11 @@ fn package_files(package: &PackageRoot, module_bytes: u64) -> Result<Vec<Candida
     Ok(files)
 }
 
+/// Two files are in one package when its manifest is in the same folder.
+fn package_name(package: &PackageRoot) -> String {
+    package.directory.display().to_string()
+}
+
 fn scope_name(package: &PackageRoot, namespace: &str) -> String {
     format!("{}:{namespace}", package.directory.display())
 }
@@ -1493,6 +1500,8 @@ impl SourceGraph<'_> {
                     source_identity: Some(file.path.clone()),
                     scope: Some(scope.clone()),
                     importer_scope: entry_scope.map(str::to_owned),
+                    package: Some(package_name(package)),
+                    importer_package: Some(package_name(root)),
                 };
                 let mut new = Vec::new();
                 loaded_files(std::slice::from_ref(&unit), &mut new);
@@ -1552,6 +1561,8 @@ impl SourceGraph<'_> {
                     source_identity: None,
                     scope: None,
                     importer_scope: None,
+                    package: None,
+                    importer_package: root.map(package_name),
                 });
                 continue;
             }
@@ -1603,6 +1614,8 @@ impl SourceGraph<'_> {
                     source_identity: Some(path),
                     scope,
                     importer_scope: importer_scope.map(str::to_owned),
+                    package: Some(package_name(owner)),
+                    importer_package: Some(package_name(root)),
                 });
                 continue;
             }
@@ -1634,6 +1647,8 @@ impl SourceGraph<'_> {
                 source_identity: Some(path),
                 scope,
                 importer_scope: importer_scope.map(str::to_owned),
+                package: Some(package_name(owner)),
+                importer_package: Some(package_name(root)),
             });
         }
         Ok(units)
