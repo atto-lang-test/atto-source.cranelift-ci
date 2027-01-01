@@ -17,6 +17,10 @@ fnc eat(rebind Box b): int { return b.value; }
 
 /// The record of `main` for each body.
 fn records(bodies: &[&str]) -> Vec<String> {
+    records_of("main", bodies)
+}
+/// The record of `function` in the program with each body of `main`.
+fn records_of(function: &str, bodies: &[&str]) -> Vec<String> {
     let dir = std::env::temp_dir().join(format!(
         "atto-borrow-graphs-{}-{:?}",
         std::process::id(),
@@ -28,7 +32,13 @@ fn records(bodies: &[&str]) -> Vec<String> {
     command.arg("--emit-borrow-report");
     for (index, body) in bodies.iter().enumerate() {
         let path = dir.join(format!("{index}.atto"));
-        std::fs::write(&path, format!("{COMMON}pub fnc main(): int {{ {body} }}")).unwrap();
+        let kind = if body.contains("await") {
+            "susp fnc"
+        } else {
+            "fnc"
+        };
+        let source = format!("{COMMON}pub {kind} main(): int {{ {body} }}");
+        std::fs::write(&path, source).unwrap();
         command.arg(path);
     }
     let run = command
@@ -42,11 +52,12 @@ fn records(bodies: &[&str]) -> Vec<String> {
     std::fs::remove_dir_all(&dir).unwrap();
     (0..bodies.len())
         .map(|index| {
-            let (file, main) = (format!("/{index}.atto\""), "\"function\":\"main\"");
+            let file = format!("/{index}.atto\"");
+            let wanted = format!("\"function\":\"{function}\"");
             report
                 .lines()
-                .find(|line| line.contains(&file) && line.contains(main))
-                .unwrap_or_else(|| panic!("no record of main: {}\n{report}", bodies[index]))
+                .find(|line| line.contains(&file) && line.contains(&wanted))
+                .unwrap_or_else(|| panic!("no record of {function}: {}\n{report}", bodies[index]))
                 .to_owned()
         })
         .collect()
@@ -157,5 +168,179 @@ fn what_the_recorder_does_not_know_has_no_graph() {
         assert!(record.contains("\"verdict\":\"accept\""), "{record}");
         assert!(!record.contains("\"mir\":"), "{record}");
         assert!(record.contains("\"mirUnavailable\":"), "{record}");
+    }
+}
+
+#[test]
+fn a_sent_object_is_moved() {
+    let sink = "define actor Sink as receive(ActorMail<Box> mail): void { return; } end ";
+    let body = |rest: &str| format!("{rest} return 0; }} {sink} fnc unused(): int {{ return 0;");
+    let (moved, used, loan) = (
+        body("val sink = await spawn Sink(); let a = new Box(); sink.send(take! a);"),
+        body("val sink = await spawn Sink(); let a = new Box(); sink.send(take! a); show(a);"),
+        body("val sink = await spawn Sink(); let a = new Box(); sink.send(a);"),
+    );
+    let records = records(&[&moved, &used, &loan]);
+    for record in &records[..2] {
+        let operations = operations(record).concat();
+        assert!(operations.contains(&"Move"), "{record}");
+    }
+    assert!(records[0].contains("\"verdict\":\"accept\""));
+    assert!(records[1].contains("\"code\":\"E_MOVED\""));
+    // The compiler wants `take!` here, which a graph cannot say.
+    assert!(!records[2].contains("\"mir\":"), "{}", records[2]);
+}
+
+/// The records of a receive of `Box` with each body.
+fn receives(bodies: &[&str]) -> Vec<String> {
+    let sources: Vec<_> = bodies
+        .iter()
+        .map(|body| {
+            format!(
+                "return 0; }} define actor Sink as receive(ActorMail<Box> mail): void {{ return; }} end \
+                 define actor Worker as let int total = 0; let ActorRef<Sink> sink; \
+                 init(ActorRef<Sink> to): void using state.write {{ \
+                 self.handle_state(critical-write |s| -> {{ s.sink = to; }}); }} \
+                 receive(ActorMail<Box> mail): void using state.read, state.write {{ \
+                 val sink = self.handle_state(critical-read |s| -> s.sink); {body} }} end \
+                 fnc unused(): int {{ return 0;"
+            )
+        })
+        .collect();
+    let sources: Vec<_> = sources.iter().map(String::as_str).collect();
+    records_of("$actor_1", &sources)
+}
+
+#[test]
+fn a_receive_owns_its_message() {
+    let records = receives(&[
+        "show(mail.value);",
+        "sink.send(take! mail.value);",
+        "val lent = borrow! mail.value; show(lent); sink.send(take! mail.value);",
+        "if mail.value.value > 3 { sink.send(take! mail.value); } else { eat(take! mail.value); }",
+        "self.handle_state(critical-write |s| -> { s.total = mail.value.value; }); eat(take! mail.value);",
+    ]);
+    for (record, moves) in records.iter().zip([0, 1, 1, 2, 1]) {
+        assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+        let operations = operations(record).concat();
+        let found = operations.iter().filter(|op| **op == "Move").count();
+        assert_eq!(found, moves, "{record}");
+        // The message is there when the receive starts.
+        assert_eq!(operations.first(), Some(&"Init"), "{record}");
+    }
+}
+
+#[test]
+fn a_refused_use_of_a_message_is_in_the_graph() {
+    let records = receives(&[
+        "sink.send(take! mail.value); show(mail.value);",
+        "sink.send(take! mail.value); sink.send(take! mail.value);",
+        "if mail.value.value > 3 { sink.send(take! mail.value); } show(mail.value);",
+        "let int n = 0; while n < 2 do n = n + 1; sink.send(take! mail.value); done",
+        "val lent = borrow! mail.value; sink.send(take! mail.value); show(lent);",
+    ]);
+    let codes = ["E_MOVED", "E_MOVED", "E_MOVED", "E_MOVED", "E_BORROW"];
+    for (record, code) in records.iter().zip(codes) {
+        assert!(record.contains(&format!("\"code\":\"{code}\"")), "{record}");
+        assert!(
+            operations(record).concat().contains(&"Move"),
+            "the graph lacks the move: {record}"
+        );
+    }
+}
+
+#[test]
+fn state_that_owns_objects_has_no_graph() {
+    let source = "return 0; } define actor Keeper as let Array<int> kept = [1, 2]; \
+                  receive(ActorMail<Box> mail): void { show(mail.value); } end \
+                  fnc unused(): int { return 0;";
+    for record in records_of("$actor_0", &[source]) {
+        assert!(!record.contains("\"mir\":"), "{record}");
+    }
+}
+
+#[test]
+fn a_throw_can_leave_a_try_between_any_two_statements() {
+    let records = records(&[
+        "let a = new Box(); try { eat(take! a); } catch (Error e) { } return 0;",
+        "let a = new Box(); try { set a <- new Box(); let b = take! a; } catch (Error e) { show(a); } return 0;",
+        // The name is empty for a moment, and filled again at the end.
+        "let a = new Box(); try { let b = take! a; set a <- new Box(); } catch (Error e) { show(a); } return 0;",
+        // The inner handler can throw too.
+        "let a = new Box(); try { try { let b = take! a; set a <- new Box(); } catch (Error e) { set a <- new Box(); } } \
+         catch (Error e) { show(a); } return 0;",
+    ]);
+    assert!(
+        records[0].contains("\"verdict\":\"accept\""),
+        "{}",
+        records[0]
+    );
+    for record in &records[1..] {
+        assert!(record.contains("\"code\":\"E_MOVED\""), "{record}");
+    }
+    for record in &records {
+        // The block that ends with the move leads on, and to the handler.
+        let edges = blocks(record)
+            .zip(successors(record))
+            .find(|(block, _)| block.contains("\"op\":\"Move\""))
+            .unwrap_or_else(|| panic!("no move: {record}"))
+            .1;
+        assert_eq!(edges.len(), 2, "{record}");
+    }
+}
+
+#[test]
+fn a_typed_handler_has_a_graph() {
+    let types = "define class Missing extends Error as end define class Late extends Error as end";
+    let body = format!(
+        "let a = new Box(); try {{ if a.value > 3 {{ throw! new Missing(\"m\"); }} eat(take! a); }} \
+         catch (Missing e) {{ }} catch (Late e) {{ }} return 0; }} {types} fnc unused(): int {{ return 0;"
+    );
+    for record in records(&[&body]) {
+        assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+        assert!(operations(&record).concat().contains(&"Move"), "{record}");
+    }
+}
+
+#[test]
+fn a_function_that_returns_an_object_has_a_graph() {
+    let of = |function: &str| {
+        let source = format!("return 0; }} {function} fnc unused(): int {{ return 0;");
+        records_of("give", &[&source]).remove(0)
+    };
+    let made = of("fnc give(): Box { let a = new Box(); return a; }");
+    let kept = of("fnc give(rebind Box b): Box { return b; }");
+    let twice = of("fnc give(rebind Box b): Box { eat(take! b); return b; }");
+    for record in [&made, &kept] {
+        assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+        assert!(record.contains("\"mir\":"), "{record}");
+    }
+    assert!(twice.contains("\"code\":\"E_MOVED\""), "{twice}");
+    assert!(operations(&twice).concat().contains(&"Move"), "{twice}");
+    // The value is only lent, so nothing happens to an owner.
+    let lent = of("fnc give(Box b): Box { return b; }");
+    assert!(lent.contains("\"code\":\"E_BORROW\""), "{lent}");
+    assert!(!lent.contains("\"mir\":"), "{lent}");
+}
+
+#[test]
+fn a_parameter_that_is_used_after_a_move_says_so() {
+    for (body, code) in [
+        ("eat(take! b); return show(b);", "E_MOVED"),
+        ("eat(take! b); return eat(take! b);", "E_MOVED"),
+        // A move that a loan forbids is about the loan.
+        (
+            "val lent = borrow! b; eat(take! b); return show(lent);",
+            "E_BORROW",
+        ),
+    ] {
+        let source = format!(
+            "return 0; }} fnc give(rebind Box b, rebind Box other): int {{ {body} }} \
+             fnc call(): int {{ let a = new Box(); return give(new Box(), a); }} \
+             fnc unused(): int {{ return 0;"
+        );
+        for record in records_of("give", &[&source]) {
+            assert!(record.contains(&format!("\"code\":\"{code}\"")), "{record}");
+        }
     }
 }
