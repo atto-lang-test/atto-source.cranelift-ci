@@ -24,7 +24,7 @@ jobs:
       - name: Run emitted guests against the pinned native record and array runtime
         env:
           # A commit of atto-source.llvm main. Compiled code calls its array views, error and loop round functions.
-          RUNTIME_COMMIT: c29efc3e4d14f5e94da3568d046616b0f354bbbf
+          RUNTIME_COMMIT: 1e0d6e03525b137d70c1904a8e5541f49bfb3d2a
         run: |
           set -euo pipefail
           git init -q "$RUNNER_TEMP/native"
@@ -48,7 +48,7 @@ jobs:
           # Commits of atto-common-source and atto-source.llvm. Move COMMON_COMMIT when
           # contracts/stdlib-guests-v1/results/cranelift.tsv is recorded again.
           COMMON_COMMIT: 3b237f16d97e8b1c50db8bc9112689a3b8f62c6f
-          RUNTIME_COMMIT: c29efc3e4d14f5e94da3568d046616b0f354bbbf
+          RUNTIME_COMMIT: 1e0d6e03525b137d70c1904a8e5541f49bfb3d2a
         run: |
           set -euo pipefail
           fetch() {
@@ -83,7 +83,7 @@ jobs:
       - name: Run the programs with threads, tasks and isolated actors
         env:
           # A commit of atto-source.llvm, which holds the runtime.
-          RUNTIME_COMMIT: c29efc3e4d14f5e94da3568d046616b0f354bbbf
+          RUNTIME_COMMIT: 1e0d6e03525b137d70c1904a8e5541f49bfb3d2a
           SANITIZE: ${{ matrix.sanitize }}
         run: |
           set -euo pipefail
@@ -111,7 +111,7 @@ jobs:
       - name: Run the programs with general actors
         env:
           # A commit of atto-source.llvm, which holds the runtime.
-          RUNTIME_COMMIT: c29efc3e4d14f5e94da3568d046616b0f354bbbf
+          RUNTIME_COMMIT: 1e0d6e03525b137d70c1904a8e5541f49bfb3d2a
         run: |
           set -euo pipefail
           git init -q "$RUNNER_TEMP/native"
@@ -137,7 +137,7 @@ jobs:
       - name: Run loops that make more text and objects than one call may hold
         env:
           # The test and the runtime are in atto-source.llvm.
-          RUNTIME_COMMIT: c29efc3e4d14f5e94da3568d046616b0f354bbbf
+          RUNTIME_COMMIT: 1e0d6e03525b137d70c1904a8e5541f49bfb3d2a
           SANITIZE: ${{ matrix.sanitize }}
         run: |
           set -euo pipefail
