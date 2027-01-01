@@ -342,9 +342,13 @@ impl Declarations {
         Ok(self.function_type(types, result))
     }
     /// Whether a lambda can keep a value of this type. Handles with an end of
-    /// their own, such as sockets, threads and futures, stay outside.
+    /// their own, such as sockets, threads, futures and protocol handles, stay
+    /// outside.
     fn captured(&self, ty: Ty) -> bool {
         let part = |ty: Ty| ty == Ty::Void || self.captured(ty);
+        if self.must_use(ty).is_some() {
+            return false;
+        }
         match ty {
             Ty::Int
             | Ty::Double
@@ -886,7 +890,6 @@ impl Checker<'_> {
         self.uses_arrays |= inner.uses_arrays;
         self.uses_channel_probe |= inner.uses_channel_probe;
         self.uses_cleanup |= inner.uses_cleanup;
-        self.uses_task_scopes |= inner.uses_task_scopes;
         self.uses_nio |= inner.uses_nio;
         self.uses_stdout |= inner.uses_stdout;
         self.uses_process |= inner.uses_process;
