@@ -25,6 +25,7 @@ mod sequence_native;
 mod functional_pipelines;
 mod http_actor_native;
 mod index_declarations_v1;
+mod index_nominal_v1;
 mod index_scalar_cfg;
 pub mod layout;
 mod linked_native;
@@ -367,7 +368,11 @@ fn run() -> Result<(), String> {
     }
     // Host-only declaration facts use the same bounded file admission as the
     // ordinary compiler, without creating executable code.
-    if mode == "--index-facts-v1" || mode == "--index-call-graph-v1" || mode == "--index-cfg-v1" {
+    if mode == "--index-facts-v1"
+        || mode == "--index-nominal-facts-v1"
+        || mode == "--index-call-graph-v1"
+        || mode == "--index-cfg-v1"
+    {
         let path = std::path::PathBuf::from(argv.next().ok_or("missing source file")?);
         let unit = argv
             .next()
@@ -390,6 +395,8 @@ fn run() -> Result<(), String> {
             index_scalar_cfg::emit(source, &unit)?
         } else if mode == "--index-call-graph-v1" {
             index_declarations_v1::emit_call_graph(source, &unit)?
+        } else if mode == "--index-nominal-facts-v1" {
+            index_nominal_v1::emit(source, &unit)?
         } else {
             index_declarations_v1::emit(source, &unit)?
         };
