@@ -1,0 +1,9 @@
+// flags: --carriers 1
+// flags: --carriers 4
+// order: main is done | the task is done
+// A program ends after its tasks, also after those that nobody awaits.
+pub susp fnc main(): int {
+  val a = task<int> { await process.sleep_async(50); stdio.println("the task is done"); return 1; };
+  stdio.println("main is done");
+  return 42;
+}

@@ -1,0 +1,18 @@
+// flags: --carriers 1
+// flags: --carriers 4
+// order: main is done | got 1 | got 2
+// Main has returned. Its task still sends, and the actor still receives.
+define actor Log as
+  receive(ActorMail<int> mail): void { stdio.println("got " + to_string(mail.value)); }
+end
+pub susp fnc main(): int {
+  val log = await spawn Log();
+  val a = task<void> {
+    await process.sleep_async(20);
+    log.send(1);
+    await process.sleep_async(20);
+    log.send(2);
+  };
+  stdio.println("main is done");
+  return 42;
+}
