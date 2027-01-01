@@ -2256,9 +2256,6 @@ impl Parser {
                 }
                 let method = self.name()?;
                 let mut function = self.function(method, member_public, !static_method, false)?;
-                if !function.type_parameters.is_empty() {
-                    return Err(error(generics::GENERIC_METHOD));
-                }
                 function.static_method = static_method;
                 function.suspends = suspends;
                 methods.push(function);
@@ -2306,6 +2303,9 @@ impl Parser {
         while !self.eat("end") {
             self.eat("pub");
             let name = self.name()?;
+            if self.peek() == "<" {
+                return Err(error(generics::INTERFACE_METHOD));
+            }
             let (params, receiver) = self.parameters(true)?;
             if !self.eat(":") {
                 self.need("->")?;
@@ -10479,7 +10479,9 @@ fn checked_root(
     let generic = |unit: &RawUnit| {
         let mut functions = unit.functions.iter();
         let mut enums = unit.enums.iter();
+        let mut methods = unit.classes.iter().flat_map(|class| &class.methods);
         functions.any(|function| !function.type_parameters.is_empty())
+            || methods.any(|method| !method.type_parameters.is_empty())
             || enums.any(|item| !item.type_parameters.is_empty())
     };
     if !graph.units.iter().any(generic) {

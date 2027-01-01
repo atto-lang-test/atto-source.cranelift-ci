@@ -234,8 +234,8 @@ fn what_is_not_supported_is_rejected() {
             "type parameter T is also a declared type",
         ),
         (
-            class("define class C as pub val int x; pick<T>(T v): T { return v; } end"),
-            "generic methods are not supported",
+            class("define interface C as pick<T>(T v): T; end"),
+            "E_GENERIC_DISPATCH_OPEN",
         ),
         (
             class("define class B<T> as pub val T x; end define class B as pub val int x; end"),

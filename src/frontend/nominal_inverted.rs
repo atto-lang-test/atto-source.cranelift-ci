@@ -175,7 +175,7 @@ impl Parser {
                     "E_IMPL: the impl block already names the receiver type",
                 ));
             }
-            let name = self.name()?;
+            let name = (self.name()?, self.type_parameters()?);
             let (params, receiver) = self.parameters(true)?;
             methods.push(self.method_tail(owner.clone(), public, receiver, name, params)?);
         }

@@ -11,9 +11,20 @@ use generics::{TypeParameter, UNIT, placed};
 
 /// The declaration a call is in, and its place among the open calls there.
 pub(super) type Site = (usize, String, usize);
-pub(super) type Answers = HashMap<Site, Vec<TypeSyntax>>;
+pub(super) type Answers = HashMap<Site, Answer>;
+/// What the checker found out about one open site.
+#[derive(Clone)]
+pub(super) enum Answer {
+    Types(Vec<TypeSyntax>),
+    /// A generic method of this class, and the type arguments of the method.
+    Method(Named, Vec<TypeSyntax>),
+    /// An ordinary method that shares its name with a generic one.
+    Plain,
+}
+/// The unit and name of a class, and the name and parameter count of a method.
+pub(super) type MethodKey = (usize, String, String, usize);
 /// A unit and the name of a declaration in it.
-type Named = (usize, String);
+pub(super) type Named = (usize, String);
 /// A chain of calls that each wait for the one before needs one pass per link.
 pub(super) const MAX_PASSES: usize = 64;
 
@@ -42,10 +53,12 @@ const SIMPLE: &[&str] = &[
     "SelectResult",
 ];
 
-/// What an open site uses: a function with its parameter count, or an enum.
+/// What an open site uses: a function with its parameter count, an enum, or a
+/// method with the type arguments that are written.
 pub(super) enum Target {
     Function((usize, String, usize)),
     Enum(Named),
+    Method(Option<Vec<TypeSyntax>>),
 }
 
 /// What the checker needs to know about the generic declarations.
@@ -53,6 +66,7 @@ pub(super) enum Target {
 pub(super) struct Templates {
     pub(super) functions: HashMap<(usize, String, usize), RawFunction>,
     pub(super) enums: HashMap<Named, enums::RawEnum>,
+    pub(super) methods: HashMap<MethodKey, RawFunction>,
     /// The generic class, interface or enum behind each copy, and its arguments.
     pub(super) origins: HashMap<Named, (Named, Vec<TypeSyntax>)>,
     pub(super) sites: Vec<(Site, Target)>,
@@ -312,15 +326,130 @@ impl Checker<'_> {
             return self.call(scope, callee, args, false);
         }
         let declarations = self.declarations;
-        let (site, Target::Function(key)) = &declarations.templates.sites[site] else {
-            return Err(error("a generic enum is not a function"));
+        let (site, target) = &declarations.templates.sites[site];
+        let key = match target {
+            Target::Function(key) => key,
+            Target::Method(written) => {
+                return self.open_method(scope, callee, site, written.as_deref(), args);
+            }
+            Target::Enum(_) => return Err(error("a generic enum is not a function")),
         };
         let function = &declarations.templates.functions[key];
+        let (answer, ty) = self.read_call(scope, key.0, function, None, args)?;
+        let answer = Answer::Types(answer);
+        declarations.found.borrow_mut().insert(site.clone(), answer);
+        ty
+    }
+    /// The class whose method `receiver.name(...)` calls, if it is a class.
+    fn receiver_class(&mut self, scope: &Scope, receiver: &Expr) -> Result<Option<usize>, String> {
+        let declarations = self.declarations;
+        let unit = self.signature.unit;
+        let ty = match receiver {
+            Expr::Name(name) if scope.contains_key(name) => scope[name].ty,
+            receiver => {
+                // `Utility.pick(1)` and `module.Utility.pick(1)` name the class.
+                let path = match receiver {
+                    Expr::Name(name) => vec![name.clone()],
+                    Expr::Member(module, name) => match module.as_ref() {
+                        Expr::Name(module) if !scope.contains_key(module) => {
+                            vec![module.clone(), name.clone()]
+                        }
+                        _ => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                };
+                let named = declarations.generic_named(unit, &path);
+                if let Some(class) = named.and_then(|key| declarations.class_names.get(&key)) {
+                    return Ok(Some(*class));
+                }
+                let imported = matches!(path.as_slice(), [name] if declarations.units[unit].imports.contains_key(name));
+                if imported {
+                    return Ok(None);
+                }
+                let loans = self.temporary_loans.clone();
+                let value = self.expression(&mut scope.clone(), receiver)?;
+                self.temporary_loans = loans;
+                value.ty
+            }
+        };
+        Ok(match ty {
+            Ty::Class(class) | Ty::Shared(class) | Ty::Row(class) => Some(class),
+            _ => None,
+        })
+    }
+    /// A call of a method that may be generic. This pass is not kept.
+    fn open_method(
+        &mut self,
+        scope: &mut Scope,
+        callee: &Expr,
+        site: &Site,
+        written: Option<&[TypeSyntax]>,
+        args: &[Expr],
+    ) -> Result<TypedValue, String> {
+        let Expr::Member(receiver, name) = callee else {
+            return Err(error("a generic method is called on an object"));
+        };
+        let declarations = self.declarations;
+        let class = self.receiver_class(scope, receiver)?;
+        let place = class.and_then(|class| declarations.declared(Ty::Class(class)));
+        let found = place.and_then(|(unit, class)| {
+            let key = (unit, class, name.clone(), args.len());
+            let method = declarations.templates.methods.get(&key)?;
+            Some((key, method))
+        });
+        let Some(((unit, owner, ..), method)) = found else {
+            if written.is_some() {
+                return Err(error(format!(
+                    "E_GENERIC: no generic method {name} with {} parameters",
+                    args.len()
+                )));
+            }
+            declarations
+                .found
+                .borrow_mut()
+                .insert(site.clone(), Answer::Plain);
+            return self.call(scope, callee, args, false);
+        };
+        if self.signature.owner != class && !method.public {
+            return Err(error("private method"));
+        }
+        let (answer, ty) = self.read_call(scope, unit, method, written, args)?;
+        declarations
+            .found
+            .borrow_mut()
+            .insert(site.clone(), Answer::Method((unit, owner), answer));
+        ty
+    }
+    /// The type arguments of a call, and the value it gives in this pass.
+    #[allow(clippy::type_complexity)]
+    fn read_call(
+        &mut self,
+        scope: &mut Scope,
+        owner: usize,
+        function: &RawFunction,
+        written: Option<&[TypeSyntax]>,
+        args: &[Expr],
+    ) -> Result<(Vec<TypeSyntax>, Result<TypedValue, String>), String> {
+        let declarations = self.declarations;
         let mut known = Known {
-            owner: key.0,
+            owner,
             parameters: &function.type_parameters,
             types: HashMap::new(),
         };
+        if let Some(written) = written {
+            if written.len() != function.type_parameters.len() {
+                return Err(error(format!(
+                    "E_GENERIC: {} takes {} type arguments, found {}",
+                    function.name,
+                    function.type_parameters.len(),
+                    written.len()
+                )));
+            }
+            for (parameter, ty) in function.type_parameters.iter().zip(written) {
+                let ty = declarations.resolve_type(0, ty)?;
+                known.types.insert(&parameter.name, ty);
+            }
+        }
         let mut problem = None;
         let mut functions = Vec::new();
         for (position, arg) in args.iter().enumerate() {
@@ -370,21 +499,23 @@ impl Checker<'_> {
                         .map_or(String::new(), |message| format!(" ({message})"));
                     error(format!(
                         "E_GENERIC: write the type arguments of {}; {} does not follow from the arguments{reason}",
-                        key.1, parameter.name
+                        function.name, parameter.name
                     ))
                 })?;
             answer.push(ty);
         }
-        declarations.found.borrow_mut().insert(site.clone(), answer);
         // Going on finds the other open calls of this body in the same pass.
-        let ty = declarations
+        let value = declarations
             .close(&known, &function.result)
-            .ok_or_else(|| error(format!("the result of {} has no copy yet", key.1)))?;
-        Ok(if ty.owner() {
-            TypedValue::owned(ty, Value::Int(0))
-        } else {
-            TypedValue::plain(ty, Value::Int(0))
-        })
+            .ok_or_else(|| error(format!("the result of {} has no copy yet", function.name)))
+            .map(|ty| {
+                if ty.owner() {
+                    TypedValue::owned(ty, Value::Int(0))
+                } else {
+                    TypedValue::plain(ty, Value::Int(0))
+                }
+            });
+        Ok((answer, value))
     }
 }
 /// `Poll.Ready`, `Poll.Count(7)` or `Poll.Ready { value: 7 }` with an open
@@ -513,6 +644,7 @@ impl Checker<'_> {
                 })?;
             answer.push(ty);
         }
+        let answer = Answer::Types(answer);
         declarations.found.borrow_mut().insert(site.clone(), answer);
         let whole = TypeSyntax {
             name: vec![key.1.clone()],
