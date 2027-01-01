@@ -165,18 +165,19 @@ fn comparisons_are_still_comparisons() {
 
 #[test]
 fn a_type_argument_means_the_same_in_every_file() {
-    // Both files declare a Point. Each copy must use the one named by its caller.
+    // Files of two folders declare a Point. Each copy must use the one named by
+    // its caller.
     let holder = format!(
         "define pub module holder as {} end",
         HOLDER.replace("pub mtd", "mtd").replace("mtd", "pub mtd")
     );
     let shapes = "
-        import module holder from \"./holder.atto\";
+        import module holder from \"../holder.atto\";
         define pub class Point as pub val int x; end
         pub fnc held(): holder.Holder<Point> { return holder.holding<Point>(new Point(7)); }";
     let source = "
         import module holder from \"./holder.atto\";
-        import namespace shapes from \"./shapes.atto\";
+        import namespace shapes from \"./shapes/shapes.atto\";
         define class Point as pub val int y; end
         fnc theirs(Option<shapes.Point> value): int {
           if value.is_none() do return 0; fi return value.unwrap().x;
@@ -189,7 +190,10 @@ fn a_type_argument_means_the_same_in_every_file() {
           let mut holder.Holder<Point> b = holder.holding<Point>(new Point(5));
           return theirs(a.empty()) * 10 + ours(b.empty());
         }";
-    let files = [("holder.atto", holder.as_str()), ("shapes.atto", shapes)];
+    let files = [
+        ("holder.atto", holder.as_str()),
+        ("shapes/shapes.atto", shapes),
+    ];
     assert_eq!(run_package(source, &files), Some(75));
 
     let mixed = source.replace("shapes.held()", "holder.holding<Point>(new Point(5))");
