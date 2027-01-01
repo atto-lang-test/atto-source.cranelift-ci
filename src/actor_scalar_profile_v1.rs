@@ -38,6 +38,9 @@
 //! [`ActorGenerationV1::from_image`] runs them without any compiler. The JIT
 //! path exists only to cross-check that code.
 //!
+//! [`emit_native_image`] compiles the same actor to the native code image LLVM
+//! emits, for a host built on the LLVM runtime instead of this one.
+//!
 //! Hot upgrade replaces the generation between two dispatches; identities and
 //! the derived migration rule are those of LLVM AttoActorCodeImageV1.hpp and
 //! #2145 (carry same name and type, initialize new fields from constant
@@ -60,7 +63,9 @@ use crate::frontend;
 pub use crate::actor_arena::upgrade_v1::UpgradeStatus;
 
 mod migration;
+mod native_image;
 use migration::{Block, BlockStep};
+pub use native_image::{IMAGE_MAGIC, IMAGE_VERSION, emit_native_image, native_image_manifest};
 type MigrationDecl = Block<Vec<Tok>>;
 
 const MAX_FIELDS: usize = 3;
@@ -142,31 +147,17 @@ impl ActorGenerationV1 {
 
     /// LLVM-identical `state_schema_canonical`.
     pub fn state_canonical(&self) -> String {
-        let mut s = format!("atto.actor.state.v1|{}|", self.actor_type);
-        for (i, f) in self.fields.iter().enumerate() {
-            s.push_str(&format!(
-                "{i}:{}:int:{}|",
-                f.name,
-                if f.mutable { "mut" } else { "let" }
-            ));
-        }
-        s
+        state_canonical(&self.actor_type, &self.fields)
     }
 
     /// LLVM-identical `protocol_canonical` for receive(ActorMail<int>) -> void.
     pub fn protocol_canonical(&self) -> String {
-        format!(
-            "atto.actor.protocol.v1|{}|on_message(int)->void",
-            self.actor_type
-        )
+        protocol_canonical(&self.actor_type)
     }
 
     /// LLVM-identical `supervisor_protocol_canonical`.
     pub fn control_canonical(&self) -> String {
-        format!(
-            "atto.actor.control.v1|parent=runtime-root|child={}|emits=ready,stopped,panic|accepts=init,stop|restart=new-incarnation",
-            self.actor_type
-        )
+        control_canonical(&self.actor_type)
     }
 
     pub fn state_schema_id(&self) -> u64 {
@@ -186,6 +177,28 @@ impl ActorGenerationV1 {
         }
         Ok(())
     }
+}
+
+fn state_canonical(actor_type: &str, fields: &[FieldDecl]) -> String {
+    let mut s = format!("atto.actor.state.v1|{actor_type}|");
+    for (i, f) in fields.iter().enumerate() {
+        s.push_str(&format!(
+            "{i}:{}:int:{}|",
+            f.name,
+            if f.mutable { "mut" } else { "let" }
+        ));
+    }
+    s
+}
+
+fn protocol_canonical(actor_type: &str) -> String {
+    format!("atto.actor.protocol.v1|{actor_type}|on_message(int)->void")
+}
+
+fn control_canonical(actor_type: &str) -> String {
+    format!(
+        "atto.actor.control.v1|parent=runtime-root|child={actor_type}|emits=ready,stopped,panic|accepts=init,stop|restart=new-incarnation"
+    )
 }
 
 /// FNV-1a-64 (offset 0xcbf29ce484222325, prime 0x100000001b3) over UTF-8.

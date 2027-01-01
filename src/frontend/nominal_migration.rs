@@ -119,6 +119,7 @@ impl Parser {
                 name,
                 ty,
                 loan: Loan::Default,
+                rebind: false,
             });
             if block.header.len() > MAX_FIELDS {
                 return Err(error(format!("{title}: too many fields")));

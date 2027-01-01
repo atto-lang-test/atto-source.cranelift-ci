@@ -1657,7 +1657,17 @@ struct ScalarGraph {
 }
 
 fn read_namespace(parser: &mut Parser<'_>, expected: Option<&str>) -> Result<(), String> {
+    let default = expected == Some(crate::frontend::DEFAULT_NAMESPACE);
+    let expected = expected.filter(|_| !default);
     let explicit_use = parser.eat("use");
+    if explicit_use && (parser.eat("default") || parser.eat("folder") || parser.eat("file")) {
+        parser.need("namespace")?;
+        parser.need(";")?;
+        return match expected {
+            Some(_) => Err("E_PACKAGE_NAMESPACE: exported file must declare its namespace".into()),
+            None => Ok(()),
+        };
+    }
     if !parser.eat("namespace") {
         if explicit_use || expected.is_some() {
             return Err("E_PACKAGE_NAMESPACE: exported file must declare its namespace".into());
@@ -1670,7 +1680,7 @@ fn read_namespace(parser: &mut Parser<'_>, expected: Option<&str>) -> Result<(),
         actual.push_str(&parser.name()?);
     }
     parser.need(";")?;
-    if expected.is_some_and(|namespace| actual != namespace) {
+    if default || expected.is_some_and(|namespace| actual != namespace) {
         return Err("E_PACKAGE_NAMESPACE: exported file declares a different namespace".into());
     }
     Ok(())
