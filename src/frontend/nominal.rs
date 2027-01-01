@@ -4805,7 +4805,7 @@ impl Declarations {
         };
         if function.result.lifetime.is_some()
             || target.name.len() != 1
-            || !target.args.is_empty()
+            || !(target.args.is_empty() || function::is_function(target))
             || target.lifetime.is_some()
         {
             return Err(error(
@@ -4813,7 +4813,7 @@ impl Declarations {
             ));
         }
         let result = self.resolve_type(unit, target)?;
-        let (Ty::Class(parent_class), Ty::Class(_)) = (parent, result) else {
+        let (Ty::Class(parent_class), Ty::Class(_) | Ty::Function(_)) = (parent, result) else {
             return Err(error(
                 "E_LIFETIME: elided field result requires plain nominal classes",
             ));
@@ -7166,9 +7166,8 @@ impl<'d> Checker<'d> {
         if field.ty.owner() {
             value.root = receiver.root;
             value.place = receiver.place;
-            value.writable = receiver.writable
-                && field.writable_ref
-                && !matches!(field.ty, Ty::Shared(_));
+            value.writable =
+                receiver.writable && field.writable_ref && !matches!(field.ty, Ty::Shared(_));
         }
         Ok(value)
     }
@@ -10206,7 +10205,9 @@ impl<'d> Checker<'d> {
                             || projected
                             || explicit_shared_loan
                             || lent
-                            || returned_read_loan)
+                            || returned_read_loan
+                            // A function never changes, so a loan of it can only read.
+                            || matches!(ty, Ty::Function(_)))
                         && value.root.is_some()
                     {
                         (Access::Read, value.root)

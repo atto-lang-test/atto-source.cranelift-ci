@@ -516,13 +516,13 @@ impl Declarations {
         }
         Ok(())
     }
-    /// What an enum may own: objects, arrays, `Option` and `Result` values and
-    /// other enums. Handles that have to be closed, joined or awaited are not
+    /// What an enum may own: objects, functions, arrays, `Option` and `Result`
+    /// values and other enums. Handles that have to be closed, joined or awaited are not
     /// among them, because nothing would do so when the enum is dropped.
     pub(super) fn enum_owns(&self, ty: Ty) -> bool {
         match ty {
             Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_) => true,
-            Ty::Class(_) | Ty::Interface(_) | Ty::Owning(_) => true,
+            Ty::Class(_) | Ty::Interface(_) | Ty::Owning(_) | Ty::Function(_) => true,
             Ty::Array(element) => self.enum_owns(self.array_element(element)),
             Ty::Option(id) => {
                 let inner = self.option_types.borrow()[id];
@@ -571,7 +571,7 @@ impl Declarations {
                     owned if owned.owner() && self.enum_owns(owned) => vec![owned],
                     _ => {
                         return Err(error(
-                            "E_TYPE: enum fields are int, double, bool, String, an enum, an object, an interface, an Array, an Option, a Result or the ActorRef of a general actor",
+                            "E_TYPE: enum fields are int, double, bool, String, an enum, an object, an interface, a function, an Array, an Option, a Result or the ActorRef of a general actor",
                         ));
                     }
                 };
