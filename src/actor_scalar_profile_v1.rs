@@ -58,6 +58,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::actor_arena::{ArenaError, FixedActorArena};
 use crate::backend::{self, Compiled};
 use crate::frontend;
+use crate::frontend::primitive_spelling::{canonical_after, is_type_name};
 
 /// Shared cross-backend upgrade status codes, defined once with the arena.
 pub use crate::actor_arena::upgrade_v1::UpgradeStatus;
@@ -984,7 +985,10 @@ fn lex(source: &str) -> Result<Vec<Tok>, String> {
                     .find(|effect| source[i..].starts_with(**effect))
                     .map_or(0, |effect| effect.len());
             }
-            out.push(Tok::Word(source[start..i].to_owned()));
+            let previous = (out.last() == Some(&Tok::Punct(b'.'))).then_some(".");
+            out.push(Tok::Word(
+                canonical_after(previous, &source[start..i]).to_owned(),
+            ));
         } else if b.is_ascii_digit() {
             let start = i;
             while i < bytes.len() && bytes[i].is_ascii_digit() {
@@ -1070,7 +1074,7 @@ impl Cursor {
     }
     fn ident(&mut self) -> Result<String, String> {
         match self.peek() {
-            Some(Tok::Word(w)) if !is_keyword(w) => {
+            Some(Tok::Word(w)) if !is_keyword(w) && !is_type_name(w) => {
                 let w = w.clone();
                 self.at += 1;
                 Ok(w)

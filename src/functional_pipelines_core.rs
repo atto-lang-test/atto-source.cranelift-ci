@@ -1,5 +1,8 @@
 // Shared bounded scalar syntax and direct-function graph parser.
-use crate::frontend::{skip_block_comment, validate_source_envelope};
+use crate::frontend::{
+    primitive_spelling::{canonical_after, is_type_name},
+    skip_block_comment, validate_source_envelope,
+};
 use std::collections::{HashMap, HashSet};
 
 const MAX_SOURCE: usize = 16 * 1024;
@@ -173,6 +176,7 @@ fn lex_scalar(text: &str, linked_text: bool) -> Result<Vec<String>, String> {
         if reserved_sum_name(token) {
             return Err("E_PIPE_TAGGED_SUM_UNSUPPORTED: typed Option/Result/trap is unsupported by the Cranelift scalar backend".into());
         }
+        let token = canonical_after(tokens.last().map(String::as_str), token);
         tokens.push(token.to_owned());
     }
     // Reserved fnc tokens identify declaration boundaries in valid source.
@@ -483,6 +487,7 @@ impl<'a> Parser<'a> {
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
             || !word.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
+            || is_type_name(word)
             || matches!(
                 word,
                 "pub"
