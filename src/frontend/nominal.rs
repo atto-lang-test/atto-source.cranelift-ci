@@ -3877,7 +3877,6 @@ pub(crate) struct Program {
     pub(crate) uses_channel_probe: bool,
     pub(crate) uses_nio: bool,
     pub(crate) uses_cleanup: bool,
-    pub(crate) uses_task_scopes: bool,
     pub(crate) uses_pop: bool,
     pub(crate) uses_codepoints: bool,
     pub(crate) uses_double_text: bool,
@@ -6185,7 +6184,6 @@ struct Checker<'a> {
     /// False inside a cleanup that must finish without suspending.
     cleanup_suspends: bool,
     uses_cleanup: bool,
-    uses_task_scopes: bool,
     /// Inside a cleanup, which may not return from its function.
     in_cleanup: bool,
     loan_control_depth: usize,
@@ -6255,7 +6253,6 @@ impl<'d> Checker<'d> {
             handler_needs: Default::default(),
             cleanup_suspends: true,
             uses_cleanup: false,
-            uses_task_scopes: false,
             in_cleanup: false,
             loan_control_depth: 0,
             temporary_loans: HashSet::new(),
@@ -6999,7 +6996,6 @@ impl<'d> Checker<'d> {
         let open = Value::Cli(CliOp::TaskScopeOpen, Vec::new());
         result.push(Instruction::Let(handle, open));
         self.uses_cli = true;
-        self.uses_task_scopes = true;
         self.uses_arrays = true; // the typed task runtime has the scopes
         let cleanup = Cleanup {
             captures: Vec::new(),
@@ -11527,7 +11523,6 @@ fn checked_units(
     let mut uses_channel_probe = false;
     let mut uses_nio = false;
     let mut uses_cleanup = false;
-    let mut uses_task_scopes = false;
     let mut tasks = Vec::new();
     let mut lambdas = Vec::new();
     let mut uses_pop = false;
@@ -11615,7 +11610,6 @@ fn checked_units(
         uses_channel_probe |= checker.uses_channel_probe;
         uses_nio |= checker.uses_nio;
         uses_cleanup |= checker.uses_cleanup;
-        uses_task_scopes |= checker.uses_task_scopes;
         tasks.extend(checker.tasks);
         lambdas.extend(checker.lambdas);
         if let Some(task) = mail_task {
@@ -11707,7 +11701,6 @@ fn checked_units(
         uses_channel_probe,
         uses_nio,
         uses_cleanup,
-        uses_task_scopes,
         uses_pop,
         uses_codepoints,
         uses_double_text,
