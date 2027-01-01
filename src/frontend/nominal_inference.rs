@@ -306,11 +306,12 @@ impl Declarations {
         limits.filter_map(move |(limit, name, ty)| (*limit == by).then_some((name, ty)))
     }
     /// `T: Sendable` takes what a task can take and give back. The fields of every
-    /// class have to be known, because what they hold counts too.
+    /// class have to be known, because what they hold counts too. A value that its
+    /// owner has to finish, such as a protocol handle, stays with that owner.
     pub(super) fn check_sendable(&self) -> Result<(), String> {
         for (name, ty) in self.limited(generics::Limit::Sendable) {
             let argument = self.resolve_type(0, ty)?;
-            if self.actor_value_layout(argument).is_err() {
+            if self.must_use(argument).is_some() || self.actor_value_layout(argument).is_err() {
                 return Err(error(format!(
                     "E_GENERIC_BOUND: {name} needs a Sendable type, and {} cannot go to a task",
                     generics::shown(ty)

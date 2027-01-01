@@ -258,3 +258,89 @@ fn state_that_owns_objects_has_no_graph() {
         assert!(!record.contains("\"mir\":"), "{record}");
     }
 }
+
+#[test]
+fn a_throw_can_leave_a_try_between_any_two_statements() {
+    let records = records(&[
+        "let a = new Box(); try { eat(take! a); } catch (Error e) { } return 0;",
+        "let a = new Box(); try { set a <- new Box(); let b = take! a; } catch (Error e) { show(a); } return 0;",
+        // The name is empty for a moment, and filled again at the end.
+        "let a = new Box(); try { let b = take! a; set a <- new Box(); } catch (Error e) { show(a); } return 0;",
+        // The inner handler can throw too.
+        "let a = new Box(); try { try { let b = take! a; set a <- new Box(); } catch (Error e) { set a <- new Box(); } } \
+         catch (Error e) { show(a); } return 0;",
+    ]);
+    assert!(
+        records[0].contains("\"verdict\":\"accept\""),
+        "{}",
+        records[0]
+    );
+    for record in &records[1..] {
+        assert!(record.contains("\"code\":\"E_MOVED\""), "{record}");
+    }
+    for record in &records {
+        // The block that ends with the move leads on, and to the handler.
+        let edges = blocks(record)
+            .zip(successors(record))
+            .find(|(block, _)| block.contains("\"op\":\"Move\""))
+            .unwrap_or_else(|| panic!("no move: {record}"))
+            .1;
+        assert_eq!(edges.len(), 2, "{record}");
+    }
+}
+
+#[test]
+fn a_typed_handler_has_a_graph() {
+    let types = "define class Missing extends Error as end define class Late extends Error as end";
+    let body = format!(
+        "let a = new Box(); try {{ if a.value > 3 {{ throw! new Missing(\"m\"); }} eat(take! a); }} \
+         catch (Missing e) {{ }} catch (Late e) {{ }} return 0; }} {types} fnc unused(): int {{ return 0;"
+    );
+    for record in records(&[&body]) {
+        assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+        assert!(operations(&record).concat().contains(&"Move"), "{record}");
+    }
+}
+
+#[test]
+fn a_function_that_returns_an_object_has_a_graph() {
+    let of = |function: &str| {
+        let source = format!("return 0; }} {function} fnc unused(): int {{ return 0;");
+        records_of("give", &[&source]).remove(0)
+    };
+    let made = of("fnc give(): Box { let a = new Box(); return a; }");
+    let kept = of("fnc give(rebind Box b): Box { return b; }");
+    let twice = of("fnc give(rebind Box b): Box { eat(take! b); return b; }");
+    for record in [&made, &kept] {
+        assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+        assert!(record.contains("\"mir\":"), "{record}");
+    }
+    assert!(twice.contains("\"code\":\"E_MOVED\""), "{twice}");
+    assert!(operations(&twice).concat().contains(&"Move"), "{twice}");
+    // The value is only lent, so nothing happens to an owner.
+    let lent = of("fnc give(Box b): Box { return b; }");
+    assert!(lent.contains("\"code\":\"E_BORROW\""), "{lent}");
+    assert!(!lent.contains("\"mir\":"), "{lent}");
+}
+
+#[test]
+fn a_parameter_that_is_used_after_a_move_says_so() {
+    for (body, code) in [
+        ("eat(take! b); return show(b);", "E_MOVED"),
+        ("eat(take! b); return eat(take! b);", "E_MOVED"),
+        // A move that a loan forbids is about the loan.
+        (
+            "val lent = borrow! b; eat(take! b); return show(lent);",
+            "E_BORROW",
+        ),
+    ] {
+        let source = format!(
+            "return 0; }} fnc give(rebind Box b, rebind Box other): int {{ {body} }} \
+             fnc call(): int {{ let a = new Box(); return give(new Box(), a); }} \
+             fnc unused(): int {{ return 0;"
+        );
+        for record in records_of("give", &[&source]) {
+            assert!(record.contains(&format!("\"code\":\"{code}\"")), "{record}");
+        }
+    }
+}
