@@ -31,7 +31,8 @@ define actor Todo as
     val String first = self.handle_state(critical-read |s| -> s.items[0].title);
     self.handle_state(critical-write |s| -> {
       s.items[0].rename("renamed by " + word);
-      s.items[0].rename(s.items[0].title + ", twice");
+      val String once = s.items[0].title;
+      s.items[0].rename(once + ", twice");
       set s.items[0].ticked <- !s.items[0].ticked;
       if s.items.size > 3 do
         s.items.erase_swap(1);
