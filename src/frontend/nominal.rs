@@ -7292,7 +7292,7 @@ impl<'d> Checker<'d> {
     ) -> Result<TypedValue, String> {
         let mut inner = scope.clone();
         let first = self.locals;
-        let (code, _) = self.statements(&mut inner, before)?;
+        let code = self.arm_bindings(&mut inner, before, arm)?;
         let value = self.expression_expected(&mut inner, arm, expected)?;
         if value.root.is_some_and(|root| root >= first) {
             return Err(error(
