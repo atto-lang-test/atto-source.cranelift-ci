@@ -185,6 +185,9 @@ pub(super) fn declare_layouts(
         shapes.extend(task.layout.iter().cloned());
     }
     shapes.extend(program.channels.iter().cloned());
+    for thread in &program.threads {
+        shapes.extend([thread.argument.clone(), thread.result.clone()]);
+    }
     for actor in &program.mail_actors {
         shapes.extend(actor.messages.iter().chain(&actor.init).cloned());
     }
@@ -295,7 +298,7 @@ impl AccessIds<FuncId> {
                 serve_callbacks: BTreeMap::new(),
                 task_callbacks: BTreeMap::new(),
                 task_v2_prepare: BTreeMap::new(),
-                value_layouts: BTreeMap::new(),
+                value_layouts: ValueLayouts::default(),
                 array_access: None,
                 texts: BTreeMap::new(),
                 locals: LocalStorage::Ssa(vec![]),
@@ -307,7 +310,9 @@ impl AccessIds<FuncId> {
                 breaks: vec![],
                 continues: vec![],
                 fail,
-                exception: fail,
+                exception: None,
+                raised: None,
+                protects: Vec::new(),
             };
             match kind {
                 0 => {
@@ -542,6 +547,7 @@ impl Lower<'_, '_> {
     pub(super) fn layout_pointer(&mut self, layout: &ActorValueLayout) -> Result<Value, String> {
         let global = *self
             .value_layouts
+            .layouts
             .get(layout)
             .ok_or("E_V2_TRANSFER_LAYOUT")?;
         Ok(self.builder.ins().symbol_value(I64, global))
@@ -902,7 +908,7 @@ fn callback(
     one_guard(&mut b, storage, fail);
     let arrays = b.ins().iadd_imm_s(storage, array_offset);
     let state = b.ins().iadd_imm_s(storage, state_offset);
-    let depth = constant(&mut b, 0);
+    let depth = constant(&mut b, control::IN_ACTOR);
     let mut lower = Lower {
         builder: &mut b,
         imports: refs,
@@ -923,7 +929,9 @@ fn callback(
         breaks: vec![],
         continues: vec![],
         fail,
-        exception: fail,
+        exception: None,
+        raised: None,
+        protects: Vec::new(),
     };
     match kind {
         CallbackKind::Prepare => {
