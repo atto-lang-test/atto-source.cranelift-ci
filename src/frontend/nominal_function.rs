@@ -57,6 +57,8 @@ struct Capture {
     name: String,
     ty: Ty,
     value: Value,
+    /// The body sets it, so the variable lives in the record from now on.
+    set: bool,
 }
 /// The compiled body of one function value. Its first parameter is the record.
 pub(super) struct Lambda {
@@ -808,16 +810,22 @@ impl Checker<'_> {
         }
         let environment = ENVIRONMENT + inner.lambda_base;
         let mut locals = Vec::new();
-        for Capture { name, ty, .. } in &captures {
+        let mut variables = BTreeMap::new();
+        for (field, Capture { name, ty, set, .. }) in captures.iter().enumerate() {
             let access = if ty.owner() {
                 Access::Read
             } else {
                 Access::Copy
             };
-            let local = inner.bind(&mut inside, name.clone(), *ty, access, read, None)?;
+            let flavor = if *set { BindingFlavor::Rebind } else { read };
+            let local = inner.bind(&mut inside, name.clone(), *ty, access, flavor, None)?;
+            if *set {
+                variables.insert(local, (field, *ty));
+                inner.kept_variables.insert(local);
+            }
             locals.push((local, *ty));
         }
-        let (code, result) = inner.lambda_body(&mut inside, syntax, result)?;
+        let (mut code, result) = inner.lambda_body(&mut inside, syntax, result)?;
         let tasks = !inner.tasks.is_empty();
         if inner.uses_http || !inner.serve_callbacks.is_empty() || (tasks && !syntax.suspends) {
             return Err(error(
@@ -826,16 +834,15 @@ impl Checker<'_> {
         }
         // Values inside this one come first, so its own number is known only now.
         let environment = environment + inner.lambdas.len();
+        held::keep_in_record(&mut code, &|local| {
+            let (field, ty) = variables.get(&local)?;
+            Some((environment, *field, *ty))
+        });
         let mut body: Vec<_> = locals
             .into_iter()
             .enumerate()
             .map(|(field, (local, ty))| {
-                let record = Box::new(Value::Local(RECEIVER));
-                let value = match ty {
-                    Ty::Text => Value::TextField(environment, field, record),
-                    _ => Value::Field(environment, field, record),
-                };
-                Instruction::Let(local, value)
+                Instruction::Let(local, held::record_field(environment, field, ty))
             })
             .collect();
         body.extend(code);
@@ -917,6 +924,7 @@ impl Checker<'_> {
     ) -> Result<Vec<Capture>, String> {
         let params = syntax.params.iter().map(|(_, name)| Some(name.clone()));
         let mut names = BTreeSet::new();
+        let mut sets = BTreeSet::new();
         // The names that are bound now. `None` starts a block.
         let mut bound: Vec<Option<String>> = params.collect();
         let mut body = syntax.body.clone();
@@ -929,9 +937,8 @@ impl Checker<'_> {
                 generics::Node::Place(Expr::Name(name))
                     if outer(name) && scope.contains_key(name.as_str()) =>
                 {
-                    return Err(error(format!(
-                        "E_CAPTURE: a function value cannot set {name}, which is declared outside it"
-                    )));
+                    names.insert(name.clone());
+                    sets.insert(name.clone());
                 }
                 generics::Node::Expr(Expr::Name(name)) if outer(name) => {
                     names.insert(name.clone());
@@ -951,7 +958,27 @@ impl Checker<'_> {
                     "E_CAPTURE: a function value cannot keep {name}, because of its type"
                 )));
             }
-            let value = if !ty.owner() || lent {
+            let set = sets.contains(&name);
+            let value = if set {
+                let refused = if lent {
+                    "which is declared outside it, because it is only lent to the call"
+                } else if self.kept_variables.contains(&binding.index) {
+                    "which the function value around it keeps"
+                } else if ty.owner() {
+                    "an object that is declared outside it"
+                } else if !binding.flavor.rebinds() {
+                    "which is not declared with `let`"
+                } else {
+                    ""
+                };
+                if !refused.is_empty() {
+                    return Err(error(format!(
+                        "E_CAPTURE: a function value cannot set {name}, {refused}"
+                    )));
+                }
+                // The variable moves in, so that there is only one of it.
+                self.consume(scope, &name)?.expect(ty, false)?
+            } else if !ty.owner() || lent {
                 self.expression(scope, &Expr::Name(name.clone()))?
                     .expect(ty, false)?
             } else if binding.access == Access::Own {
@@ -961,7 +988,12 @@ impl Checker<'_> {
                     "E_CAPTURE: {name} {ONLY_LENT}; take it as a rebind parameter"
                 )));
             };
-            captures.push(Capture { name, ty, value });
+            captures.push(Capture {
+                name,
+                ty,
+                value,
+                set,
+            });
         }
         if captures.len() > MAX_CAPTURES {
             return Err(error("E_CAPTURE: a function value can keep 16 values"));
