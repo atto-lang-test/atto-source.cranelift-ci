@@ -94,10 +94,13 @@ fn only_a_host_starts_an_actor_that_it_must_store() {
         &program("actor Counter", &body, "val c = spawn Counter();"),
         "nothing would take the output of self.send in Counter",
     );
-    for actor in ["durable actor Counter", "actor Counter"] {
+    for (actor, message) in [
+        ("durable actor Counter", "E_PERSISTENCE_IO"),
+        ("actor Counter", "only a host"),
+    ] {
         rejects(
             &program(actor, &body, "val slot = ActorSlot<Counter>.reserve();"),
-            "only",
+            message,
         );
     }
 }
@@ -141,7 +144,7 @@ fn outputs_belong_to_receive_and_are_plain_values() {
         "self.send(1);",
         "self.send(true);",
         "self.send(\"text\");",
-        "self.send(\"n\" + mail.value);",
+        "self.send(\"n\" + to_string(mail.value));",
     ] {
         assert!(outputs(&sends(statement)), "{statement}");
     }
