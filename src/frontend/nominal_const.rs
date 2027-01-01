@@ -429,7 +429,7 @@ fn binary(op: &str, left: Expr, right: Expr) -> Result<Expr, String> {
                 "&&" | "and" => *a && *b,
                 "||" | "or" => *a || *b,
                 "==" | "eq" => a == b,
-                "!=" | "neq" => a != b,
+                "!=" | "neq" | "^^" | "xor" => a != b,
                 _ => return Err(wrong(&left, &right)),
             }));
         }
@@ -484,6 +484,7 @@ fn integer(op: &str, a: i64, b: i64) -> Result<Expr, String> {
         "-" => Expr::Int(a.checked_sub(b).ok_or_else(overflow)?),
         "*" => Expr::Int(a.checked_mul(b).ok_or_else(overflow)?),
         "&" => Expr::Int(a & b),
+        "|" => Expr::Int(a | b),
         "^^" => Expr::Int(a ^ b),
         "<<<" => Expr::Int(a << shift()?),
         ">>>" => Expr::Int(((a as u64) >> shift()?) as i64),

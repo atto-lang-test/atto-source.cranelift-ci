@@ -29,6 +29,14 @@ fn refuse(cases: &[(&str, &str)]) {
 fn a_constant_is_computed_by_the_compiler() {
     check(&[
         (
+            "define const int flags = 1 <<< 2 | 1; pub fnc main(): int { return flags; }",
+            5,
+        ),
+        (
+            "define const bool one = true ^^ false; define const bool none = true xor true; pub fnc main(): int { if one && !none { return 1; } return 0; }",
+            1,
+        ),
+        (
             "define const int five = 5; pub fnc main(): int { return five; }",
             5,
         ),
