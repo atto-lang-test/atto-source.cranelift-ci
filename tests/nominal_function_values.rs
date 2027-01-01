@@ -72,6 +72,64 @@ fn generic_functions_and_interface_methods_take_and_return_function_values() {
 }
 
 #[test]
+fn a_kept_function_is_given_away() {
+    let program = |argument: &str| {
+        format!(
+            "fnc seven(int x): int {{ return x + 7; }}
+             fnc keep(rebind (fnc(int) => int) f): (fnc(int) => int) {{ return take! f; }}
+             pub fnc main(): int {{
+               val (fnc(int) => int) local = |x| -> x + 7;
+               val kept = keep({argument});
+               return kept(35);
+             }}"
+        )
+    };
+    // A new lambda and a declared function belong to nobody yet.
+    for argument in ["|x| -> x + 7", "seven", "take! local"] {
+        assert_eq!(run(&program(argument)), Some(42), "{argument}");
+    }
+    let error = compile(&program("local")).unwrap_err();
+    assert!(error.contains("pass it with take!"), "{error}");
+}
+
+/// A function value never changes, so a function may return one that it only borrows.
+/// The lender keeps its own, and both names may be called.
+#[test]
+fn a_borrowed_function_can_be_returned() {
+    for ty in [
+        "fnc(int, int) => int",
+        "fnc(int, int) -> int",
+        "(int, int) => int",
+        "(int, int) -> int",
+        "(int, int). => int",
+        "(int, int). -> int",
+        "|int, int|. => int",
+        "|int, int|. -> int",
+        "Fnc<int, (int, int)>",
+        "Fnc<int, .(int, int)>",
+        "Fnc<int, (|int, int|)>",
+    ] {
+        let source = format!(
+            "fnc add(int a, int b): int {{ return a * 10 + b; }}
+             fnc keep({ty} f): fnc(int, int) => int {{ return f; }}
+             fnc pick(bool first, {ty} f, {ty} g): fnc(int, int) => int {{
+               if first do return f; fi
+               return g;
+             }}
+             pub fnc main(): int {{
+               val int k = 2;
+               val {ty} f = keep(add);
+               val {ty} g = |a, b| -> a * k + b;
+               val {ty} h = pick(false, f, g);
+               if pick(true, f, g)(1, 2) != 12 || g(20, 1) != 41 do return 0; fi
+               return h(20, 2);
+             }}"
+        );
+        assert_eq!(run(&source), Some(42), "{ty}");
+    }
+}
+
+#[test]
 fn an_arm_owns_a_payload_of_plain_values() {
     let source = "
         fnc inner(rebind Option<int> o): int { return match o over on Some(v) -> v, on None -> 0, end; }
@@ -152,12 +210,6 @@ fn programs_outside_the_profile_are_refused() {
             "fnc eat(rebind (fnc(int) => int) f): int { return f(1); }",
             format!("{f} {id} val a = eat(take! f); return f(1);"),
             "E_MOVED",
-        ),
-        (
-            "a returned loan",
-            "fnc keep((fnc(int) => int) f): (fnc(int) => int) { return f; }",
-            "return 1;".into(),
-            "E_BORROW",
         ),
         (
             "an array of functions",

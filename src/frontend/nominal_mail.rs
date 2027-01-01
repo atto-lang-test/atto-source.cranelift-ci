@@ -1155,7 +1155,7 @@ impl Checker<'_> {
                 let schema = Declarations::sum_schema(result).expect("Result schema");
                 Ok(self.cli_value(
                     result,
-                    CliOp::MailSend(ordinal, schema),
+                    CliOp::MailSend(self.declarations.mail_index(actor), ordinal, schema),
                     vec![receiver, value],
                 ))
             }

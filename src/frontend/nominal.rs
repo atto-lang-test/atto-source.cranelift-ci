@@ -19,7 +19,7 @@ mod cli;
 #[path = "nominal_coverage.rs"]
 mod coverage;
 pub(crate) use coverage::{
-    CoverGuard, CoverSite, Inventory, entry_sites, parse_covered, resolved_calls,
+    CallTarget, CoverGuard, CoverSite, Inventory, entry_sites, parse_covered, resolved_calls,
 };
 #[path = "nominal_nio.rs"]
 mod nio;
@@ -1023,8 +1023,11 @@ impl Parser {
                 Expr::Prefix("try readch".into(), Box::new(self.expr(8, depth + 1)?))
             }
         } else if self.eat("spawn") {
+            let token = self.at - 1;
             let actor = self.ty(0)?;
             let args = self.arguments(depth + 1)?;
+            let written = format!("spawn {}", actor.name.join("."));
+            self.cover_call(token, written, args.len());
             let mut selection = SupervisorSelection::InheritedLegacy;
             let mut mailbox_capacity = None;
             if self.eat("under") {
@@ -1114,7 +1117,8 @@ impl Parser {
             let token = self.at - 1;
             let ty = self.ty(0)?;
             let args = self.arguments(depth + 1)?;
-            self.cover_call(token, &ty.name.join("."), true, args.len());
+            let written = format!("{}.constructor/{}", ty.name.join("."), args.len());
+            self.cover_call(token, written, args.len());
             Expr::New(ty, args)
         } else if self.peek() == "-"
             && self
@@ -1196,12 +1200,14 @@ impl Parser {
             if self.peek() == "(" {
                 let open = self.at;
                 let args = self.arguments(depth + 1)?;
-                match &value {
-                    Expr::Name(name) => self.cover_call(open - 1, name, false, args.len()),
-                    // A method is reported at its dot.
-                    Expr::Member(_, name) => self.cover_call(open - 2, name, false, args.len()),
-                    _ => self.cover_call(open, "", false, args.len()),
-                }
+                // A method is reported at its dot.
+                let (token, name) = match &value {
+                    Expr::Name(name) => (open - 1, name.as_str()),
+                    Expr::Member(_, name) => (open - 2, name.as_str()),
+                    _ => (open, ""),
+                };
+                let written = format!("{name}/{}", args.len());
+                self.cover_call(token, written, args.len());
                 value = Expr::Call(Box::new(value), args);
                 continue;
             }
@@ -1938,9 +1944,7 @@ impl Parser {
     }
     fn class(&mut self, public: bool) -> Result<RawClass, String> {
         let name = self.name()?;
-        if let Some(plan) = &mut self.cover {
-            plan.class = Some(name.clone());
-        }
+        self.cover_type(Some(("class", &name)));
         let targets = self.targets.len();
         let type_parameters = self.type_parameters()?;
         let mut implements = Vec::new();
@@ -2049,9 +2053,7 @@ impl Parser {
                 }
             }
         }
-        if let Some(plan) = &mut self.cover {
-            plan.class = None;
-        }
+        self.cover_type(None);
         if !type_parameters.is_empty() {
             self.no_targets_since(targets)?;
         }
@@ -2122,6 +2124,7 @@ impl Parser {
         }
         self.need("actor")?;
         let name = self.name()?;
+        self.cover_type(Some(("actor", &name)));
         let mut one_way = None;
         let mut received = if self.eat("receives") {
             Some(self.ty(0)?)
@@ -2230,7 +2233,9 @@ impl Parser {
                 self.at += 1;
                 format!("${hook}")
             };
+            let named = self.at - 1;
             let (params, _) = self.parameters(false)?;
+            let entry = self.cover_entry(name.trim_start_matches('$'), params.len(), named);
             let start = matches!(hook.as_str(), "init" | "on_start");
             let result = if self.eat(":") {
                 self.ty(0)?
@@ -2240,9 +2245,11 @@ impl Parser {
                 self.need("->")?;
                 self.ty(0)?
             };
+            self.cover_signature(None, &params, Some(&result));
             let effects = self.actor_effects()?;
             self.need("{")?;
-            let body = self.statements(&["}"], 0)?;
+            let mut body = self.statements(&["}"], 0)?;
+            body.splice(0..0, entry);
             self.need("}")?;
             let function = mail::actor_function(name, suspends, params, result, body);
             let slot = match hook.as_str() {
@@ -2276,6 +2283,7 @@ impl Parser {
         if init.is_none() {
             init = on_start.take();
         }
+        self.cover_type(None);
         Ok(RawActor {
             name,
             public,
@@ -5488,7 +5496,12 @@ impl<'d> Checker<'d> {
             ));
         }
         let lent = match arg {
-            Expr::Name(_) | Expr::Member(..) | Expr::Index(..) => true,
+            // `None` is a fresh value that only looks like a name.
+            // So is the name of a declared function; only a local can hold one.
+            Expr::Name(name) if matches!(formal.ty, Ty::Function(_)) => scope.contains_key(name),
+            Expr::Member(..) if matches!(formal.ty, Ty::Function(_)) => false,
+            Expr::Name(name) => name != "None",
+            Expr::Member(..) | Expr::Index(..) => true,
             Expr::Prefix(op, _) => op == "borrow!",
             _ => false,
         };

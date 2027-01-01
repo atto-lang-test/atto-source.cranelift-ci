@@ -149,7 +149,8 @@ can be called. Every spelling of a function type in the spec is accepted:
 
 A function value is one immutable record. Its schema names the compiled body, and
 its fields are the captured values. A call selects the body by schema, as an
-interface call does, so there are no function pointers and no run-time code.
+interface call does, so there are no function pointers and no run-time code. A
+function value never changes, so a function may return one that it only borrows.
 
 These limits are checked and give `E_CAPTURE` or `E_FUNCTION_TYPE`:
 

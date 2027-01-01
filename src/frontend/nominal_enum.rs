@@ -917,9 +917,12 @@ impl Checker<'_> {
             Access::Read
         }
     }
-    /// Lets a borrowed `Option` or `Result` of plain values be returned.
+    /// Lets a borrowed function, or a borrowed `Option` or `Result` of plain values, be
+    /// returned. None of them ever changes, so the lender and the caller may share it.
     pub(super) fn share_copy_sum(&self, value: TypedValue) -> TypedValue {
-        if value.access == Access::Read && self.declarations.copy_sum(value.ty) {
+        if value.access == Access::Read
+            && (matches!(value.ty, Ty::Function(_)) || self.declarations.copy_sum(value.ty))
+        {
             return TypedValue::owned(value.ty, value.value);
         }
         value
