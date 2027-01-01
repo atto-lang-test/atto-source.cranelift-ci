@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn checked_division_and_boolean_identity_lineage() {
-        let source = "fnc divide(int a,int b):int{return a/b;} fnc identity(bool x):bool{return x;} fnc main():int{return divide(84,2);}";
+        let source = "fnc divide(int a,int b):int{return Integer.div_trunc(a, b);} fnc identity(bool x):bool{return x;} fnc main():int{return divide(84,2);}";
         let out = emit(source, "body.atto").unwrap();
         for binding in ["divide/2#a@0", "divide/2#b@0"] {
             assert!(out.contains(&format!(
