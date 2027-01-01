@@ -305,8 +305,8 @@ fn a_transfer_may_cross_a_suspension_and_a_write_loan_may_not() {
 #[test]
 fn a_transferred_argument_is_passed_like_an_owned_one() {
     // The callee may still be suspended when its caller returns, so a transfer
-    // must not become a loan of the caller's frame. The object is the same as
-    // for a parameter that always owns its value.
+    // must not become a loan of the caller's frame. The object is the same
+    // whichever way the parameter accepts ownership.
     let source = |parameter: &str| {
         format!(
             "define class Item as pub let int x; end
@@ -319,8 +319,8 @@ fn a_transferred_argument_is_passed_like_an_owned_one() {
              }}"
         )
     };
-    let owned = compile(&source("take! Item")).unwrap();
-    for parameter in ["rebind Item", "mut Item", "rebind mut Item"] {
+    let owned = compile(&source("rebind Item")).unwrap();
+    for parameter in ["mut Item", "rebind mut Item"] {
         assert!(compile(&source(parameter)).unwrap() == owned, "{parameter}");
     }
 }
@@ -364,9 +364,45 @@ fn a_missing_method_is_reported_when_a_body_calls_it() {
 }
 
 #[test]
-fn the_old_spelling_still_compiles_during_migration() {
-    let source = "define class Item as pub let int x; end
-         fnc give(take! Item item): Item { return take! item; }
-         pub fnc main(): int { let Item a = new Item(5); return give(take! a).x; }";
-    assert_eq!(run(source), Some(5));
+fn a_signature_names_the_form_to_write_instead_of_an_operator() {
+    let source = |parameter: &str| {
+        format!(
+            "define class Item as pub let int x; end
+             fnc f({parameter}): int {{ return 1; }}
+             pub fnc main(): int {{ return 0; }}"
+        )
+    };
+    for (operator, instead) in [
+        ("borrow!", "write 'T x'"),
+        ("borrow! mut", "write 'mut T x'"),
+        ("take!", "write 'rebind T x'"),
+        ("move!", "write 'rebind T x'"),
+        ("share!", "write 'Shared<T> x'"),
+        ("copy!", "write 'T x' and copy at the call"),
+        ("copy!!", "write 'T x' and copy at the call"),
+    ] {
+        for parameter in [
+            format!("{operator} Item item"),
+            format!("{operator} item: Item"),
+            format!("item: {operator} Item"),
+            format!("int first, {operator} Item item"),
+        ] {
+            refuses(&source(&parameter), instead);
+            refuses(&source(&parameter), "E_SIGNATURE");
+        }
+    }
+    // Methods, constructors and a scalar parameter follow the same rule.
+    for declaration in [
+        "define class Keeper as val int n; pub constructor(take! int n) { self.n = n; } end",
+        "define class Reader as val int n; pub read(self, borrow! Item item): int { return 1; } end",
+        "fnc scalar(take! int n): int { return n; }",
+        "fnc generic<T>(take! T value): int { return 1; }",
+    ] {
+        refuses(
+            &format!(
+                "define class Item as pub let int x; end {declaration} pub fnc main(): int {{ return 0; }}"
+            ),
+            "E_SIGNATURE",
+        );
+    }
 }
