@@ -373,6 +373,11 @@ struct RawActor {
     isolated: bool,
     serial: bool,
     unary: bool,
+    /// The host stores its state; nothing but the host starts it.
+    durable: bool,
+    /// Calls `self.send`, which only a host can take.
+    outputs: bool,
+    has_state: bool,
     receive: RawFunction,
     fields: Vec<RawField>,
     receive_effects: (bool, bool),
@@ -2480,12 +2485,25 @@ impl Parser {
         })
     }
     fn actor(&mut self, public: Visibility) -> Result<RawActor, String> {
+        let first = self.at;
+        let mut durable = self.durable_modifier()?;
         let isolated = self.eat("isolated");
         let serial = if isolated { false } else { self.eat("serial") };
         let unary = !isolated && !serial && self.eat("unary");
         let http_unary = unary && self.eat("http");
         if !isolated && !serial && !unary {
             self.eat("shared");
+        }
+        if self.durable_modifier()? {
+            if durable {
+                return Err(mail::one_persistence_modifier());
+            }
+            durable = true;
+        }
+        if durable && self.peek() != "actor" {
+            return Err(error(
+                "E_ACTOR_PERSISTENCE_MODIFIER: `durable` and `persistent` are only for actors",
+            ));
         }
         self.need("actor")?;
         let name = self.name()?;
@@ -2561,6 +2579,7 @@ impl Parser {
         let mut fields = Vec::new();
         let mut members = Vec::new();
         let mut migrations = Vec::new();
+        let mut has_state = false;
         let (mut init, mut on_start, mut receive, mut retire) = (None, None, None, None);
         while !self.eat("end") {
             if self.at_migration() {
@@ -2569,6 +2588,7 @@ impl Parser {
             }
             if self.peek() == "state" && self.tokens.get(self.at + 1).is_some_and(|t| t == "{") {
                 self.at += 2;
+                has_state = true;
                 while !self.eat("}") {
                     let field = self.actor_field(false)?;
                     mail::add_actor_field(&mut fields, field)?;
@@ -2576,6 +2596,7 @@ impl Parser {
                 continue;
             }
             if matches!(self.peek(), "let" | "val") {
+                has_state = true;
                 let field = self.actor_field(false)?;
                 mail::add_actor_field(&mut fields, field)?;
                 continue;
@@ -2591,7 +2612,13 @@ impl Parser {
                     self.eat("private");
                 }
                 self.eat("fnc");
-                self.name()?
+                let name = self.name()?;
+                if durable && matches!(name.as_str(), "load_state" | "save_state") {
+                    return Err(error(format!(
+                        "E_DURABLE_HOOK_OVERRIDE: the runtime stores the state of a durable actor; remove {name}"
+                    )));
+                }
+                name
             } else if private {
                 return Err(error("actor hooks cannot be private"));
             } else {
@@ -2649,6 +2676,11 @@ impl Parser {
             init = on_start.take();
         }
         self.cover_type(None);
+        let own_send = members.iter().any(|(member, _)| member.name == "send");
+        let outputs = !own_send
+            && self.tokens[first..self.at]
+                .windows(4)
+                .any(|words| words == ["self", ".", "send", "("]);
         Ok(RawActor {
             name,
             public,
@@ -2657,6 +2689,9 @@ impl Parser {
             isolated,
             serial,
             unary,
+            durable,
+            outputs,
+            has_state,
             receive,
             fields,
             receive_effects,
@@ -2709,7 +2744,13 @@ impl Parser {
                 .find(|word| {
                     !matches!(
                         *word,
-                        "inverted" | "isolated" | "serial" | "unary" | "shared"
+                        "inverted"
+                            | "isolated"
+                            | "serial"
+                            | "unary"
+                            | "shared"
+                            | "durable"
+                            | "persistent"
                     )
                 })
                 .is_some_and(|word| {
@@ -2884,7 +2925,7 @@ impl Parser {
                     ));
                 } else if matches!(
                     self.peek(),
-                    "actor" | "isolated" | "serial" | "unary" | "shared"
+                    "actor" | "isolated" | "serial" | "unary" | "shared" | "durable" | "persistent"
                 ) {
                     actors.push(self.actor(public)?);
                 } else {
@@ -5466,6 +5507,11 @@ impl Declarations {
                 if result.is_mail_actor(result.actors.len()) {
                     result.register_mail_actor(unit, qualified, actor)?;
                     continue;
+                }
+                if actor.durable {
+                    return Err(error(
+                        "E_ACTOR_PERSISTENCE_MODIFIER: a durable actor receives ActorMail of a value type",
+                    ));
                 }
                 if !actor.migrations.is_empty() {
                     return Err(error(format!(
@@ -8769,6 +8815,9 @@ impl<'d> Checker<'d> {
             return Ok(value);
         }
         if let Some(value) = self.stream_global(scope, callee, args)? {
+            return Ok(value);
+        }
+        if let Some(value) = self.mail_output(scope, callee, args)? {
             return Ok(value);
         }
         if let Some(method) = self.mail_method_callee(callee, args.len())? {
