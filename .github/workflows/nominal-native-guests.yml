@@ -1,10 +1,10 @@
 name: Nominal native guests
 on:
   pull_request:
-    paths: ['src/**','Cargo.*','tests/native_nominal_identity.py','tests/native_nominal_mail_actors.py','tests/fixtures/threads-v1/**','tests/fixtures/tasks-v1/**','tests/fixtures/actor-pools-v1/**','tests/fixtures/actor-tasks-v1/**','tests/fixtures/mail-actors-v1/**','scripts/test-native-threads.sh','scripts/test-native-programs.sh','scripts/compile-nominal-aot.sh','.github/workflows/nominal-native-guests.yml']
+    paths: ['src/**','Cargo.*','tests/native_nominal_identity.py','tests/native_nominal_mail_actors.py','tests/fixtures/threads-v1/**','tests/fixtures/tasks-v1/**','tests/fixtures/actor-pools-v1/**','tests/fixtures/actor-tasks-v1/**','tests/fixtures/task-scope-v1/**','tests/fixtures/mail-actors-v1/**','scripts/test-native-threads.sh','scripts/test-native-programs.sh','scripts/compile-nominal-aot.sh','.github/workflows/nominal-native-guests.yml']
   push:
     branches: [main]
-    paths: ['src/**','Cargo.*','tests/native_nominal_identity.py','tests/native_nominal_mail_actors.py','tests/fixtures/threads-v1/**','tests/fixtures/tasks-v1/**','tests/fixtures/actor-pools-v1/**','tests/fixtures/actor-tasks-v1/**','tests/fixtures/mail-actors-v1/**','scripts/test-native-threads.sh','scripts/test-native-programs.sh','scripts/compile-nominal-aot.sh','.github/workflows/nominal-native-guests.yml']
+    paths: ['src/**','Cargo.*','tests/native_nominal_identity.py','tests/native_nominal_mail_actors.py','tests/fixtures/threads-v1/**','tests/fixtures/tasks-v1/**','tests/fixtures/actor-pools-v1/**','tests/fixtures/actor-tasks-v1/**','tests/fixtures/task-scope-v1/**','tests/fixtures/mail-actors-v1/**','scripts/test-native-threads.sh','scripts/test-native-programs.sh','scripts/compile-nominal-aot.sh','.github/workflows/nominal-native-guests.yml']
 permissions:
   contents: read
 # A newer push to a branch or pull request replaces the older run. Runs on main are kept.
@@ -24,7 +24,7 @@ jobs:
       - name: Run emitted guests against the pinned native record and array runtime
         env:
           # A commit of atto-source.llvm main. Compiled code calls its array views, error and loop round functions.
-          RUNTIME_COMMIT: 670313d4bebf15cdfebd9940ff8b75786ddc5dd5
+          RUNTIME_COMMIT: c29efc3e4d14f5e94da3568d046616b0f354bbbf
         run: |
           set -euo pipefail
           git init -q "$RUNNER_TEMP/native"
@@ -48,7 +48,7 @@ jobs:
           # Commits of atto-common-source and atto-source.llvm. Move COMMON_COMMIT when
           # contracts/stdlib-guests-v1/results/cranelift.tsv is recorded again.
           COMMON_COMMIT: 3b237f16d97e8b1c50db8bc9112689a3b8f62c6f
-          RUNTIME_COMMIT: 670313d4bebf15cdfebd9940ff8b75786ddc5dd5
+          RUNTIME_COMMIT: c29efc3e4d14f5e94da3568d046616b0f354bbbf
         run: |
           set -euo pipefail
           fetch() {
@@ -83,7 +83,7 @@ jobs:
       - name: Run the programs with threads, tasks and isolated actors
         env:
           # A commit of atto-source.llvm, which holds the runtime.
-          RUNTIME_COMMIT: be7eb2e8a81b2b7bb5d0d7036865954deb437f3a
+          RUNTIME_COMMIT: c29efc3e4d14f5e94da3568d046616b0f354bbbf
           SANITIZE: ${{ matrix.sanitize }}
         run: |
           set -euo pipefail
@@ -95,7 +95,7 @@ jobs:
           sudo apt-get install -y -qq libsqlite3-dev
           cargo build --locked --bin attoc-cranelift
           ATTO_LLVM_ROOT="$RUNNER_TEMP/native" scripts/test-native-threads.sh target/debug/attoc-cranelift "$RUNNER_TEMP/threads"
-          ATTO_LLVM_ROOT="$RUNNER_TEMP/native" scripts/test-native-programs.sh target/debug/attoc-cranelift "$RUNNER_TEMP/programs" tasks-v1 actor-pools-v1 actor-tasks-v1
+          ATTO_LLVM_ROOT="$RUNNER_TEMP/native" scripts/test-native-programs.sh target/debug/attoc-cranelift "$RUNNER_TEMP/programs" tasks-v1 actor-pools-v1 actor-tasks-v1 task-scope-v1
   actors:
     strategy:
       fail-fast: false
@@ -111,7 +111,7 @@ jobs:
       - name: Run the programs with general actors
         env:
           # A commit of atto-source.llvm, which holds the runtime.
-          RUNTIME_COMMIT: 852b0edd0b4ead677b736dd72fface13c9dad6f6
+          RUNTIME_COMMIT: c29efc3e4d14f5e94da3568d046616b0f354bbbf
         run: |
           set -euo pipefail
           git init -q "$RUNNER_TEMP/native"
@@ -137,7 +137,7 @@ jobs:
       - name: Run loops that make more text and objects than one call may hold
         env:
           # The test and the runtime are in atto-source.llvm.
-          RUNTIME_COMMIT: 670313d4bebf15cdfebd9940ff8b75786ddc5dd5
+          RUNTIME_COMMIT: c29efc3e4d14f5e94da3568d046616b0f354bbbf
           SANITIZE: ${{ matrix.sanitize }}
         run: |
           set -euo pipefail
