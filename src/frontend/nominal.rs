@@ -555,7 +555,9 @@ struct RawUnit {
     reach: Reach,
     namespace: Option<String>,
     module: Option<(String, bool)>,
-    // Modules declared inside the program's own file, in source order.
+    /// Whether the module is `internal` to its file.
+    internal_module: bool,
+    // Modules declared in the file, in source order.
     file_modules: Vec<RawUnit>,
     classes: Vec<RawClass>,
     interfaces: Vec<RawInterface>,
@@ -618,6 +620,14 @@ fn is_minimum_magnitude(token: &str) -> bool {
 
 impl Parser {
     fn new(source: &str, imports: &[LinkedUnit]) -> Result<Self, String> {
+        Self::with_modules(source, imports, std::iter::empty())
+    }
+    /// `shared` are the dotted modules of other files seen without an import.
+    fn with_modules<'a>(
+        source: &str,
+        imports: &'a [LinkedUnit],
+        shared: impl Iterator<Item = &'a str>,
+    ) -> Result<Self, String> {
         let modules = imports
             .iter()
             .filter(|unit| {
@@ -626,7 +636,8 @@ impl Parser {
                     LinkedImportKind::Module | LinkedImportKind::Namespace
                 )
             })
-            .map(|unit| unit.local_name.as_str());
+            .map(|unit| unit.local_name.as_str())
+            .chain(shared);
         Ok(Self {
             tokens: crate::module_names::normalize(lex(source)?, modules).map_err(error)?,
             at: 0,
@@ -2656,9 +2667,7 @@ impl Parser {
         };
         let module = if module {
             if !self.at_module() {
-                return Err(error(
-                    "an imported module file must start with its module; import a file without one as a namespace",
-                ));
+                return Err(error("a compiler library must start with its module"));
             }
             self.need("define")?;
             let public = self.eat("pub");
@@ -2697,7 +2706,9 @@ impl Parser {
                 }
                 let outer = std::mem::take(&mut self.targets);
                 let outer_stores = std::mem::take(&mut self.stores);
-                file_modules.push(self.unit_body(true, false)?);
+                let mut module = self.unit_body(true, false)?;
+                module.internal_module = internal_module;
+                file_modules.push(module);
                 self.targets = outer;
                 self.stores = outer_stores;
                 continue;
@@ -2736,6 +2747,10 @@ impl Parser {
                     enums.push(self.enumeration(public)?);
                 } else if self.eat("interface") {
                     interfaces.push(self.interface(public)?);
+                } else if self.peek() == "untrusted" {
+                    return Err(error(
+                        "an untrusted actor runs only inside a tenant VM, which this program is not",
+                    ));
                 } else if matches!(
                     self.peek(),
                     "actor" | "isolated" | "serial" | "unary" | "shared"
@@ -2839,6 +2854,8 @@ impl Parser {
         if allow_library
             && file_modules.len() == 1
             && classes.is_empty()
+            && errors.is_empty()
+            && aliases.is_empty()
             && enums.is_empty()
             && interfaces.is_empty()
             && actors.is_empty()
@@ -2857,6 +2874,7 @@ impl Parser {
             uses_http,
             namespace,
             module,
+            internal_module: false,
             file_modules,
             classes,
             interfaces,
@@ -2879,24 +2897,20 @@ struct ModuleGraph {
     units: Vec<RawUnit>,
     paths: HashMap<PathBuf, usize>,
     libraries: HashMap<String, usize>,
+    /// The modules of files that hold more than one module.
+    modules: HashMap<(PathBuf, String), usize>,
+    dotted: namespace::DottedModules,
     /// Files that an import binds as a whole.
     bound: HashSet<usize>,
 }
 impl ModuleGraph {
-    /// Adds the program's file and the modules declared in it. A file module
-    /// sees the file's imports and the modules written before it.
-    fn add_root(&mut self, mut root: RawUnit) -> usize {
-        for mut module in std::mem::take(&mut root.file_modules) {
-            module.imports = root.imports.clone();
-            module.named = root.named.clone();
-            module.reach.scope.clone_from(&root.reach.scope);
-            let name = module.module.as_ref().map(|(name, _)| name.clone());
-            root.imports
-                .extend(name.map(|name| (name, self.units.len())));
-            self.units.push(module);
+    /// Adds the program's file and the modules declared in it.
+    fn add_root(&mut self, mut root: RawUnit) -> Result<usize, String> {
+        for module in std::mem::take(&mut root.file_modules) {
+            self.add_file_module(&mut root, module)?;
         }
         self.units.push(root);
-        self.units.len() - 1
+        Ok(self.units.len() - 1)
     }
     fn imported(&mut self, unit: &LinkedUnit) -> Result<usize, String> {
         if unit.compiler_owned {
@@ -2913,7 +2927,7 @@ impl ModuleGraph {
                 "flow" => Some(cli::Provider::Flow),
                 _ => None,
             };
-            Self::validate_export(&parsed, unit)?;
+            Self::validate_export(&parsed, (false, None), unit)?;
             self.bind_imports(&mut parsed, &unit.imports)?;
             let index = self.units.len();
             self.units.push(parsed);
@@ -2924,18 +2938,63 @@ impl ModuleGraph {
             .source_identity
             .as_ref()
             .ok_or_else(|| error("missing resolved source identity"))?;
-        if let Some(index) = self.paths.get(path).copied() {
-            Self::validate_export(&self.units[index], unit)?;
-            return Ok(index);
+        let module = (path.clone(), unit.exported_name.clone());
+        if let Some(file) = self.paths.get(path).copied() {
+            let found = self.modules.get(&module).copied();
+            let exported = found.map(|index| &self.units[index]);
+            let parsed = &self.units[file];
+            let modules = self.modules.keys().any(|(other, _)| other == path);
+            let modules = modules || parsed.module.is_some();
+            Self::validate_export(parsed, (modules, exported), unit)?;
+            return Ok(found
+                .filter(|_| unit.kind == LinkedImportKind::Module)
+                .unwrap_or(file));
         }
-        let module = unit.kind == LinkedImportKind::Module;
-        let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(module, false)?;
-        Self::validate_export(&parsed, unit)?;
+        let mut parsed = {
+            let shared = self.dotted.seen_from(unit.scope.as_deref());
+            Parser::with_modules(&unit.source, &unit.imports, shared)?.unit(false, true)?
+        };
+        let mut modules = parsed.file_modules.iter();
+        let exported = modules.find(|inner| inner.is_module(&module.1));
+        let modules = parsed.module.is_some() || !parsed.file_modules.is_empty();
+        Self::validate_export(&parsed, (modules, exported), unit)?;
         self.bind_imports(&mut parsed, &unit.imports)?;
         parsed.reach.scope.clone_from(&unit.scope);
+        for mut inner in std::mem::take(&mut parsed.file_modules) {
+            inner.namespace.clone_from(&parsed.namespace);
+            let Some((name, _)) = inner.module.clone() else {
+                continue;
+            };
+            let index = self.add_file_module(&mut parsed, inner)?;
+            self.modules.insert((path.clone(), name), index);
+        }
         let index = self.units.len();
         self.units.push(parsed);
         self.paths.insert(path.clone(), index);
+        Ok(self
+            .modules
+            .get(&module)
+            .copied()
+            .filter(|_| unit.kind == LinkedImportKind::Module)
+            .unwrap_or(index))
+    }
+    /// Adds a module declared in `file`. It sees the file's imports and the
+    /// modules written before it.
+    fn add_file_module(
+        &mut self,
+        file: &mut RawUnit,
+        mut module: RawUnit,
+    ) -> Result<usize, String> {
+        module.imports = file.imports.clone();
+        module.named = file.named.clone();
+        module.reach.scope.clone_from(&file.reach.scope);
+        let index = self.units.len();
+        if let Some((name, _)) = &module.module
+            && file.imports.insert(name.clone(), index).is_some()
+        {
+            return Err(error("duplicate module binding"));
+        }
+        self.units.push(module);
         Ok(index)
     }
     /// A namespace import binds one file, so no other imported file may add to
@@ -2971,7 +3030,13 @@ impl ModuleGraph {
             let Some(scope) = unit.reach.scope.as_deref() else {
                 continue;
             };
-            if unit.reach.module {
+            if let Some((name, _)) = &unit.module {
+                let internal = unit.internal_module;
+                let key = (scope, name.clone());
+                let (first, first_internal) = *seen.entry(key).or_insert((index, internal));
+                if self.file(first) != self.file(index) && !(internal && first_internal) {
+                    return Err(self.duplicate_name(name, first, index));
+                }
                 continue;
             }
             let classes = unit.classes.iter().map(|class| class.name.as_str());
@@ -3000,28 +3065,46 @@ impl ModuleGraph {
                 let internal = unit.reach.internal.contains(name);
                 let (first, first_internal) =
                     *seen.entry((scope, key)).or_insert((index, internal));
-                if first != index && !(internal && first_internal) {
-                    return Err(error(format!(
-                        "E_DUPLICATE_NAME: {name} is declared in two files of one namespace: {} and {}",
-                        self.file(first),
-                        self.file(index)
-                    )));
+                if first != index
+                    && !(internal && first_internal)
+                    && (self.units[first].module.is_none() || self.file(first) != self.file(index))
+                {
+                    return Err(self.duplicate_name(name, first, index));
                 }
             }
         }
         Ok(())
     }
+    fn duplicate_name(&self, name: &str, first: usize, second: usize) -> String {
+        error(format!(
+            "E_DUPLICATE_NAME: {name} is declared in two files of one namespace: {} and {}",
+            self.file(first),
+            self.file(second)
+        ))
+    }
     fn file(&self, unit: usize) -> String {
-        let path = self.paths.iter().find(|(_, index)| **index == unit);
+        let files = self.paths.iter().map(|(path, index)| (path, *index));
+        let modules = self.modules.iter().map(|((path, _), index)| (path, *index));
+        let path = files.chain(modules).find(|(_, index)| *index == unit);
         path.map_or("the program's file".into(), |(path, _)| {
             path.display().to_string()
         })
     }
-    fn validate_export(parsed: &RawUnit, unit: &LinkedUnit) -> Result<(), String> {
+    /// Checks an import of a file: whether it holds modules, and the one of
+    /// that name if it holds several.
+    fn validate_export(
+        parsed: &RawUnit,
+        (modules, module): (bool, Option<&RawUnit>),
+        unit: &LinkedUnit,
+    ) -> Result<(), String> {
+        // A file loaded for its namespace is not bound to a name.
+        if unit.local_name.starts_with('$') {
+            return Ok(());
+        }
         if unit.kind != LinkedImportKind::Module {
-            if parsed.module.is_some() || !parsed.file_modules.is_empty() {
+            if unit.kind == LinkedImportKind::Namespace && modules {
                 return Err(error(
-                    "only the modules of a file that declares modules can be imported yet",
+                    "a file that declares modules cannot be imported as a namespace yet",
                 ));
             }
             if unit.kind != LinkedImportKind::Namespace {
@@ -3039,10 +3122,16 @@ impl ModuleGraph {
                 _ => Ok(()),
             };
         }
+        if !modules && !unit.compiler_owned {
+            return Err(error(
+                "the file declares no module; import a file without one as a namespace",
+            ));
+        }
         // A file path never leaves its package, so only an import from another
         // package, which has an expected namespace, needs the module to be `pub`.
         let needs_public = unit.expected_namespace.is_some() && !unit.compiler_owned;
-        if parsed
+        if module
+            .unwrap_or(parsed)
             .module
             .as_ref()
             .is_none_or(|(name, public)| name != &unit.exported_name || (!public && needs_public))
@@ -5199,19 +5288,22 @@ impl Declarations {
                         "actor {qualified}: only a general actor, whose receive takes ActorMail<T>, can migrate its state yet"
                     )));
                 }
+                if actor.isolated {
+                    // Never run it on the shared carriers instead.
+                    return Err(error(format!(
+                        "actor {qualified}: only a general actor, whose receive takes ActorMail<T>, can be isolated yet"
+                    )));
+                }
                 if actor.on_start.is_some() {
                     return Err(error("actor declares both init and on_start"));
                 }
                 let id = result.actors.len();
                 let index = result.functions.len();
                 let generic = if let Some((request, reply)) = actor.contract {
-                    if actor.isolated
-                        || actor.members.iter().any(|(member, _)| member.suspends)
+                    if actor.members.iter().any(|(member, _)| member.suspends)
                         || actor.receive.suspends
                     {
-                        return Err(error(
-                            "generic actor isolation/member suspension profile unavailable",
-                        ));
+                        return Err(error("generic actor member suspension profile unavailable"));
                     }
                     let message = result.resolve_member(unit, &request)?;
                     let reply = result.resolve_member(unit, &reply)?;
@@ -10638,7 +10730,12 @@ fn checked(
     require_entry: bool,
     report: Option<&mut BorrowReport<'_>>,
 ) -> Result<Option<Program>, String> {
-    let root = Parser::new(source, imports)?.unit(false, !require_entry)?;
+    let dotted = namespace::DottedModules::of(imports)?;
+    let scope = imports
+        .iter()
+        .find_map(|unit| unit.importer_scope.as_deref());
+    let root = Parser::with_modules(source, imports, dotted.seen_from(scope))?
+        .unit(false, !require_entry)?;
     checked_root(root, imports, require_entry, report)
 }
 
@@ -10648,7 +10745,10 @@ fn checked_root(
     require_entry: bool,
     mut report: Option<&mut BorrowReport<'_>>,
 ) -> Result<Option<Program>, String> {
-    let mut graph = ModuleGraph::default();
+    let mut graph = ModuleGraph {
+        dotted: namespace::DottedModules::of(imports)?,
+        ..ModuleGraph::default()
+    };
     let library_module = root.module.is_some();
     if !require_entry
         && !library_module
@@ -10671,9 +10771,10 @@ fn checked_root(
             return Err(error("duplicate module binding"));
         }
     }
-    let root_id = graph.add_root(root);
+    let root_id = graph.add_root(root)?;
     graph.check_whole_namespaces(root_id)?;
     graph.check_shared_names()?;
+    graph.share_modules();
     let mut pass = |units, answers: &_, found| {
         checked_units(
             units,
