@@ -18,7 +18,9 @@ pub(crate) use http::HttpOp;
 mod cli;
 #[path = "nominal_coverage.rs"]
 mod coverage;
-pub(crate) use coverage::{CoverSite, entry_sites, parse_covered};
+pub(crate) use coverage::{
+    CoverGuard, CoverSite, Inventory, entry_sites, parse_covered, resolved_calls,
+};
 #[path = "nominal_nio.rs"]
 mod nio;
 pub(crate) use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
@@ -1091,8 +1093,11 @@ impl Parser {
         } else if let Some(negated) = self.conditional_head() {
             self.value_if(negated, depth)?
         } else if self.eat("new") {
+            let token = self.at - 1;
             let ty = self.ty(0)?;
-            Expr::New(ty, self.arguments(depth + 1)?)
+            let args = self.arguments(depth + 1)?;
+            self.cover_call(token, &ty.name.join("."), true, args.len());
+            Expr::New(ty, args)
         } else if self.peek() == "-"
             && self
                 .tokens
@@ -1171,7 +1176,15 @@ impl Parser {
                 value = Expr::Generic(Box::new(value), arguments);
             }
             if self.peek() == "(" {
-                value = Expr::Call(Box::new(value), self.arguments(depth + 1)?);
+                let open = self.at;
+                let args = self.arguments(depth + 1)?;
+                match &value {
+                    Expr::Name(name) => self.cover_call(open - 1, name, false, args.len()),
+                    // A method is reported at its dot.
+                    Expr::Member(_, name) => self.cover_call(open - 2, name, false, args.len()),
+                    _ => self.cover_call(open, "", false, args.len()),
+                }
+                value = Expr::Call(Box::new(value), args);
                 continue;
             }
             value = match self.variant_fields(value, depth)? {
@@ -1291,6 +1304,7 @@ impl Parser {
         marker: Option<&str>,
         depth: usize,
         head: usize,
+        previous: Option<usize>,
     ) -> Result<Stmt, String> {
         let start = self.at;
         let mut condition = self.expr(0, 0)?;
@@ -1299,7 +1313,11 @@ impl Parser {
         } else {
             self.cover_condition(start)
         };
-        let guard = self.cover_guard();
+        let guard = match previous {
+            Some(previous) => self.cover_next_arm(previous, "elif", arm, start),
+            // `ifnot c` and `unless c` keep the word that negates.
+            None => self.cover_guard("if", arm, start - usize::from(negated)),
+        };
         if negated {
             condition = Expr::Prefix("!".into(), Box::new(condition));
         }
@@ -1317,7 +1335,7 @@ impl Parser {
                 self.need("}")?;
                 let no = if self.eat("else") {
                     self.need("{")?;
-                    let guard = self.cover_guard();
+                    let guard = self.cover_next_arm(guard, "else", head, head);
                     let mut no = self.statements(&["}"], depth + 1)?;
                     self.cover_arm(guard, head, &mut no);
                     self.need("}")?;
@@ -1331,10 +1349,10 @@ impl Parser {
         let mut yes = self.statements(&["elif", "else", "else do", "fi"], depth + 1)?;
         self.cover_arm(guard, arm, &mut yes);
         let no = if self.eat("elif") {
-            vec![self.branch(false, Some(marker), depth + 1, head)?]
+            vec![self.branch(false, Some(marker), depth + 1, head, Some(guard))?]
         } else {
             let no = if self.eat("else") || (marker == "do" && self.eat("else do")) {
-                let guard = self.cover_guard();
+                let guard = self.cover_next_arm(guard, "else", head, head);
                 let mut no = self.statements(&["fi"], depth + 1)?;
                 self.cover_arm(guard, head, &mut no);
                 no
@@ -1361,13 +1379,13 @@ impl Parser {
         while self.eat(",") {
             test = Expr::Binary("&&".into(), Box::new(test), Box::new(self.expr(0, 0)?));
         }
+        let guard = self.cover_guard("if", head, head);
         let end = if self.eat("else") {
             "end"
         } else {
             self.need("{")?;
             "}"
         };
-        let guard = self.cover_guard();
         let mut failure = self.statements(&[end], depth + 1)?;
         self.cover_arm(guard, head, &mut failure);
         self.need(end)?;
@@ -1458,6 +1476,7 @@ impl Parser {
     }
     /// `before` gets the counter of the init clause, which runs once.
     fn for_statement(&mut self, depth: usize, before: &mut Vec<Stmt>) -> Result<Stmt, String> {
+        let header = self.at;
         self.need("(")?;
         if self.peek() == "const"
             && self
@@ -1468,20 +1487,27 @@ impl Parser {
             self.need("const")?;
             let name = self.name()?;
             self.need("of")?;
+            let source = self.at;
             let array = self.expr(0, 0)?;
+            self.cover_guard("for-in", header - 1, source);
             self.need(")")?;
-            return Ok(Stmt::ForEach(name, array, self.loop_body(depth)?));
+            let body = self.loop_body(depth)?;
+            self.cover_close();
+            return Ok(Stmt::ForEach(name, array, body));
         }
         before.extend(self.cover_statement(self.at));
         let init = self.binding_decl()?;
         self.need(";")?;
+        let start = self.at;
         let condition = self.expr(0, 0)?;
-        self.cover_guard();
+        let test = self.cover_condition(start);
         self.need(";")?;
         let step_at = self.at;
         let step = self.set_statement()?;
         self.need(")")?;
+        self.cover_guard("for", test, header);
         let body = self.loop_body(depth)?;
+        self.cover_close();
         // The step is numbered after the body it precedes.
         let step = self
             .cover_statement(step_at)
@@ -1495,6 +1521,7 @@ impl Parser {
             return Err(error("statement nesting limit"));
         }
         let mut body = Vec::new();
+        let enclosing = self.cover_current();
         // A counter can precede each statement, and a `for` has two.
         let limit = if self.cover.is_some() {
             3 * MAX_LOCALS
@@ -1552,12 +1579,14 @@ impl Parser {
             } else if self.eat("for") {
                 self.for_statement(depth, &mut body)?
             } else if self.eat("while") {
+                let start = self.at;
                 let condition = self.expr(0, 0)?;
-                self.cover_guard();
+                self.cover_guard("while", self.cover_condition(start), start);
                 if !self.block_do()? {
                     self.need("do")?;
                 }
                 let body = self.statements(&["done"], depth + 1)?;
+                self.cover_close();
                 self.need("done")?;
                 let mut loop_body = vec![Stmt::If(
                     Expr::Prefix("!".into(), Box::new(condition)),
@@ -1589,7 +1618,7 @@ impl Parser {
                 Stmt::WriteChannel(channel, value)
             } else if self.eat("do") {
                 if let Some(negated) = self.conditional_head() {
-                    body.push(self.branch(negated, Some("then"), depth, head)?);
+                    body.push(self.branch(negated, Some("then"), depth, head, None)?);
                     continue;
                 }
                 if self.peek() == "task" {
@@ -1642,7 +1671,7 @@ impl Parser {
                 }
                 Stmt::Return(value)
             } else if let Some(negated) = self.conditional_head() {
-                self.branch(negated, None, depth, head)?
+                self.branch(negated, None, depth, head, None)?
             } else if self.eat("guard") {
                 self.guard_statement(depth)?
             } else {
@@ -1653,6 +1682,7 @@ impl Parser {
             };
             body.push(statement);
         }
+        self.cover_resume(enclosing);
         Ok(body)
     }
     /// The arms of a channel write outcome or a `Result`.
@@ -1739,12 +1769,19 @@ impl Parser {
     }
     /// A statement match, after the word `match`.
     fn match_statement(&mut self, depth: usize) -> Result<Stmt, String> {
+        let head = self.at - 1;
         if self.eat("<") {
             self.need("void")?;
             self.need(">")?;
         }
+        let subject = self.at;
         let target = self.expr(0, 0)?;
-        self.cover_guard();
+        self.cover_match(head, subject);
+        let statement = self.match_arms(target, depth)?;
+        self.cover_close();
+        Ok(statement)
+    }
+    fn match_arms(&mut self, target: Expr, depth: usize) -> Result<Stmt, String> {
         self.need("over")?;
         // Channel receipts and typed mail both have an `on` introducer.
         // Only the type pattern narrows a borrowed message payload.
@@ -1857,6 +1894,7 @@ impl Parser {
         let result = self.result_ty()?;
         self.named_signature = false;
         self.elided_borrow_result = false;
+        self.cover_signature(method.then_some(&receiver), &params, Some(&result));
         let mut body = if self.eat("{") {
             let body = self.statements(&["}"], 0)?;
             self.need("}")?;
@@ -1870,6 +1908,7 @@ impl Parser {
                 .chain([Stmt::Return(Some(value))])
                 .collect()
         };
+        self.cover_resume(None);
         body.splice(0..0, entry);
         if !type_parameters.is_empty() {
             self.no_targets_since(targets)?;
@@ -1951,6 +1990,7 @@ impl Parser {
                 }
                 let (params, _) = self.parameters(false)?;
                 let entry = self.cover_entry("constructor", params.len(), member);
+                self.cover_signature(Some(&Receiver::implicit()), &params, None);
                 self.need("{")?;
                 self.in_constructor = true;
                 let mut body = self.statements(&["}"], 0)?;
@@ -2921,8 +2961,40 @@ pub(crate) struct TaskSignature {
     pub(crate) captures: Vec<(usize, Ty)>,
     pub(crate) layout: Option<ActorValueLayout>,
 }
+/// Which types can never hold an array, at any depth. A type that is not listed
+/// may hold one.
+#[derive(Default, PartialEq)]
+pub(crate) struct ArrayFreeTypes {
+    /// Per class, whether each field is free of arrays.
+    classes: Vec<Vec<bool>>,
+    options: Vec<bool>,
+    results: Vec<bool>,
+}
+impl ArrayFreeTypes {
+    pub(crate) fn ty(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Int | Ty::Bool | Ty::Text | Ty::Void | Ty::Enum(_) => true,
+            Ty::Class(class) => self.class(class),
+            Ty::Option(index) => self.options.get(index).is_some_and(|free| *free),
+            Ty::Result(index) => self.results.get(index).is_some_and(|free| *free),
+            _ => false,
+        }
+    }
+    pub(crate) fn class(&self, class: usize) -> bool {
+        self.classes
+            .get(class)
+            .is_some_and(|fields| fields.iter().all(|free| *free))
+    }
+    pub(crate) fn field(&self, class: usize, field: usize) -> bool {
+        self.classes
+            .get(class)
+            .and_then(|fields| fields.get(field))
+            .is_some_and(|free| *free)
+    }
+}
 pub(crate) struct Program {
     pub(crate) functions: Vec<Function>,
+    pub(crate) array_free: ArrayFreeTypes,
     pub(crate) entry: usize,
     pub(crate) uses_text: bool,
     pub(crate) uses_arrays: bool,
@@ -3245,6 +3317,39 @@ impl Declarations {
             text_mask,
         })
     }
+    fn array_free_types(&self) -> ArrayFreeTypes {
+        let options = self.option_types.borrow();
+        let results = self.result_types.borrow();
+        // Start with everything free, then remove what reaches another type.
+        // This way a class that only holds itself stays free.
+        let mut free = ArrayFreeTypes {
+            classes: self
+                .classes
+                .iter()
+                .map(|class| vec![true; class.fields.len()])
+                .collect(),
+            options: vec![true; options.len()],
+            results: vec![true; results.len()],
+        };
+        loop {
+            let next = ArrayFreeTypes {
+                classes: self
+                    .classes
+                    .iter()
+                    .map(|class| class.fields.iter().map(|field| free.ty(field.ty)).collect())
+                    .collect(),
+                options: options.iter().map(|ty| free.ty(*ty)).collect(),
+                results: results
+                    .iter()
+                    .map(|(ok, failure)| free.ty(*ok) && free.ty(*failure))
+                    .collect(),
+            };
+            if next == free {
+                return free;
+            }
+            free = next;
+        }
+    }
     fn array_element(&self, id: usize) -> Ty {
         self.array_types.borrow()[id]
     }
@@ -3348,15 +3453,12 @@ impl Declarations {
         if function::is_function(ty) {
             return self.resolve_function(unit, ty);
         }
-        if ty.args.iter().any(function::is_function) {
-            return Err(error(function::ONLY_ALONE));
-        }
         if let [name] = ty.name.as_slice() {
             if name == "$product" {
                 let elements = ty
                     .args
                     .iter()
-                    .map(|ty| self.resolve_type(unit, ty))
+                    .map(|ty| self.resolve_member(unit, ty))
                     .collect::<Result<Vec<_>, _>>()?;
                 let first = *elements.first().ok_or_else(|| error("empty tuple type"))?;
                 if !matches!(first, Ty::Text | Ty::Int | Ty::Bool)
@@ -3371,7 +3473,7 @@ impl Declarations {
             if name == "$union" {
                 let mut members = Vec::new();
                 for member in &ty.args {
-                    let member = self.resolve_type(unit, member)?;
+                    let member = self.resolve_member(unit, member)?;
                     if members.contains(&member) {
                         return Err(error("duplicate union member"));
                     }
@@ -3389,14 +3491,14 @@ impl Declarations {
                 let [payload] = ty.args.as_slice() else {
                     return Err(error("Channel requires payload type"));
                 };
-                let payload = self.resolve_type(unit, payload)?;
+                let payload = self.resolve_member(unit, payload)?;
                 return Ok(self.channel_type(payload));
             }
             if name == "TryWriteResult" {
                 let [payload] = ty.args.as_slice() else {
                     return Err(error("TryWriteResult requires one payload type"));
                 };
-                let Ty::Channel(id) = self.channel_type(self.resolve_type(unit, payload)?) else {
+                let Ty::Channel(id) = self.channel_type(self.resolve_member(unit, payload)?) else {
                     unreachable!()
                 };
                 return Ok(Ty::TryWrite(id));
@@ -3405,7 +3507,7 @@ impl Declarations {
                 let [payload] = ty.args.as_slice() else {
                     return Err(error("Future requires one payload"));
                 };
-                return Ok(self.future_type(self.resolve_type(unit, payload)?));
+                return Ok(self.future_type(self.resolve_member(unit, payload)?));
             }
             if name == "ActorRef" {
                 let [actor] = ty.args.as_slice() else {
@@ -3417,7 +3519,7 @@ impl Declarations {
                 let [payload] = ty.args.as_slice() else {
                     return Err(error("ActorMail requires one payload"));
                 };
-                return match self.resolve_type(unit, payload)? {
+                return match self.resolve_member(unit, payload)? {
                     Ty::Text => Ok(Ty::ActorMailString),
                     Ty::HttpRequest => Ok(Ty::ActorMailHttpRequest),
                     Ty::Class(id) => Ok(Ty::GenericMail(id)),
@@ -3432,7 +3534,7 @@ impl Declarations {
                 let [element] = ty.args.as_slice() else {
                     return Err(error("Option requires one payload type"));
                 };
-                let element = self.resolve_type(unit, element)?;
+                let element = self.resolve_member(unit, element)?;
                 if element == Ty::Void {
                     return Err(error("void Option payload"));
                 }
@@ -3442,8 +3544,8 @@ impl Declarations {
                 let [success, failure] = ty.args.as_slice() else {
                     return Err(error("Result requires success and failure payload types"));
                 };
-                let success = self.resolve_type(unit, success)?;
-                let failure = self.resolve_type(unit, failure)?;
+                let success = self.resolve_member(unit, success)?;
+                let failure = self.resolve_member(unit, failure)?;
                 if failure == Ty::Void {
                     return Err(error("void Result payload"));
                 }
@@ -3453,7 +3555,7 @@ impl Declarations {
                 let [element] = ty.args.as_slice() else {
                     return Err(error("Array requires one element type"));
                 };
-                let element = self.resolve_type(unit, element)?;
+                let element = self.resolve_member(unit, element)?;
                 if element == Ty::Void {
                     return Err(error("Array cannot contain void"));
                 }
@@ -3463,7 +3565,7 @@ impl Declarations {
                 let [payload] = ty.args.as_slice() else {
                     return Err(error("Shared requires one nominal payload"));
                 };
-                let Ty::Class(index) = self.resolve_type(unit, payload)? else {
+                let Ty::Class(index) = self.resolve_member(unit, payload)? else {
                     return Err(error("Shared payload must be a class"));
                 };
                 return Ok(Ty::Shared(index));
@@ -4410,7 +4512,7 @@ impl Declarations {
                         let [reply] = interface.args.as_slice() else {
                             return Err(error("UnaryRequest requires one reply shape"));
                         };
-                        let reply = result.resolve_type(unit, reply)?;
+                        let reply = result.resolve_member(unit, reply)?;
                         if result.unary_requests.insert(id, reply).is_some() {
                             return Err(error("duplicate UnaryRequest contract"));
                         }
@@ -4508,8 +4610,8 @@ impl Declarations {
                             "generic actor isolation/member suspension profile unavailable",
                         ));
                     }
-                    let message = result.resolve_type(unit, &request)?;
-                    let reply = result.resolve_type(unit, &reply)?;
+                    let message = result.resolve_member(unit, &request)?;
+                    let reply = result.resolve_member(unit, &reply)?;
                     let requests = result.union_members(message);
                     let allowed = result.union_members(reply);
                     let mut protocols = Vec::new();
@@ -4547,7 +4649,7 @@ impl Declarations {
                     let init_types = if let Some((init, _)) = &actor.init {
                         init.params
                             .iter()
-                            .map(|param| result.resolve_type(unit, &param.ty))
+                            .map(|param| result.resolve_member(unit, &param.ty))
                             .collect::<Result<Vec<_>, _>>()?
                     } else {
                         vec![]
@@ -4578,8 +4680,8 @@ impl Declarations {
                     None
                 };
                 let pipe = if let Some((input, output)) = actor.pipe_contract {
-                    let input = result.resolve_type(unit, &input)?;
-                    let output = result.resolve_type(unit, &output)?;
+                    let input = result.resolve_member(unit, &input)?;
+                    let output = result.resolve_member(unit, &output)?;
                     if !matches!(input, Ty::Text | Ty::Class(_))
                         || !actor.receive.suspends
                         || actor.members.iter().any(|(m, _)| m.suspends)
@@ -4589,7 +4691,7 @@ impl Declarations {
                     let init_types = if let Some((init, _)) = &actor.init {
                         init.params
                             .iter()
-                            .map(|p| result.resolve_type(unit, &p.ty))
+                            .map(|p| result.resolve_member(unit, &p.ty))
                             .collect::<Result<Vec<_>, _>>()?
                     } else {
                         vec![]
@@ -4661,7 +4763,7 @@ impl Declarations {
                 signature.actor = Some(id);
                 let mut fields = Vec::new();
                 for field in actor.fields {
-                    let ty = result.resolve_type(unit, &field.ty)?;
+                    let ty = result.resolve_member(unit, &field.ty)?;
                     let has_initial = field.init.is_some();
                     if pipe.is_some()
                         && !matches!(ty, Ty::Text | Ty::Int | Ty::Bool | Ty::ActorRef(_))
@@ -5765,9 +5867,7 @@ impl<'d> Checker<'d> {
                     Some(_) => return Err(error("Some requires Option context")),
                     None => {
                         let value = self.expression_expected(scope, payload, None)?;
-                        if matches!(value.ty, Ty::Function(_)) {
-                            return Err(error(function::ONLY_ALONE));
-                        }
+                        function::not_inside(value.ty)?;
                         if value.ty == Ty::Void {
                             return Err(error("void Some payload"));
                         }
@@ -6708,6 +6808,7 @@ impl<'d> Checker<'d> {
                     if !matches!(value.value, Value::Await(..)) {
                         return Err(error("trap! requires awaited result"));
                     }
+                    function::not_inside(value.ty)?;
                     let ty = self.declarations.result_type(value.ty, Ty::Error);
                     return Ok(TypedValue::owned(
                         ty,
@@ -6932,7 +7033,7 @@ impl<'d> Checker<'d> {
                     ("+", Ty::Int) => (Binary::Add, Ty::Int),
                     ("-", Ty::Int) => (Binary::Sub, Ty::Int),
                     ("*", Ty::Int) => (Binary::Mul, Ty::Int),
-                    ("/", Ty::Int) => (Binary::Div, Ty::Int),
+                    ("/", Ty::Int) => return Err(error(crate::frontend::INT_DIVISION)),
                     ("&", Ty::Int) => (Binary::BitAnd, Ty::Int),
                     ("^^", Ty::Int) => (Binary::BitXor, Ty::Int),
                     ("<<<", Ty::Int) => (Binary::ShiftLeft, Ty::Int),
@@ -7355,6 +7456,7 @@ impl<'d> Checker<'d> {
                     for arg in args {
                         let value = self.expression(scope, arg)?;
                         let ty = *element.get_or_insert(value.ty);
+                        function::not_inside(ty)?;
                         if ty == Ty::Void {
                             return Err(error("Array.of cannot contain void"));
                         }
@@ -7852,6 +7954,7 @@ impl<'d> Checker<'d> {
             if !self.can_suspend() {
                 return Err(error("suspending call requires suspendable owner"));
             }
+            function::not_inside(ty)?;
             let Ty::Future(id) = self.declarations.future_type(ty) else {
                 unreachable!()
             };
@@ -9488,9 +9591,11 @@ fn checked_root(
         ));
     }
     let mail_actors = declarations.mail_programs(&mail_tasks);
+    let array_free = declarations.array_free_types();
     Ok(entry.map(|entry| Program {
         mail_actors,
         functions,
+        array_free,
         entry,
         uses_text,
         uses_arrays,

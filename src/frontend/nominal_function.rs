@@ -270,6 +270,13 @@ const SUSPENDING: &str = "E_FUNCTION_TYPE: a function value cannot suspend yet";
 
 pub(super) const ONLY_ALONE: &str = "E_FUNCTION_TYPE: a function value can be a local, a parameter or a result, not yet part of another value";
 
+/// A value whose type was inferred and that another value is about to hold.
+pub(super) fn not_inside(ty: Ty) -> Result<(), String> {
+    match ty {
+        Ty::Function(_) => Err(error(ONLY_ALONE)),
+        _ => Ok(()),
+    }
+}
 pub(super) fn is_function(ty: &TypeSyntax) -> bool {
     ty.name.as_slice() == ["$fnc"]
 }
@@ -284,12 +291,11 @@ fn function_syntax(result: TypeSyntax, params: Vec<TypeSyntax>) -> TypeSyntax {
 }
 
 impl Declarations {
-    /// The type of a field, which cannot be a function yet.
+    /// The type of a field or an element, which cannot be a function yet.
     pub(super) fn resolve_member(&self, unit: usize, ty: &TypeSyntax) -> Result<Ty, String> {
-        if is_function(ty) {
-            return Err(error(ONLY_ALONE));
-        }
-        self.resolve_type(unit, ty)
+        let ty = self.resolve_type(unit, ty)?;
+        not_inside(ty)?;
+        Ok(ty)
     }
     pub(super) fn resolve_function(&self, unit: usize, ty: &TypeSyntax) -> Result<Ty, String> {
         let mut types = ty

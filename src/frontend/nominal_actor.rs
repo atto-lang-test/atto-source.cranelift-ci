@@ -891,6 +891,7 @@ impl Checker<'_> {
             captures,
             layout: v2.then(|| layout.clone()),
         });
+        function::not_inside(result)?;
         let Ty::Future(payload) = self.declarations.future_type(result) else {
             unreachable!()
         };
