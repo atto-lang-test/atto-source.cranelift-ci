@@ -12,7 +12,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataDescription, FuncId, Linkage, Module, default_libcall_names};
-use cranelift_object::{ObjectBuilder, ObjectModule};
+use cranelift_object::ObjectBuilder;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 #[path = "nominal_array_generation_test.rs"]
@@ -45,8 +45,11 @@ use control::Control;
 mod mail;
 #[path = "nominal_mail_schema_native.rs"]
 mod mail_schema;
+#[path = "nominal_module.rs"]
+mod object;
 use actor_v2::{AccessIds, ChannelProbeImports, LayoutData, PipeImports, V2Imports};
 use mail::MailImports;
+use object::ObjectModule;
 
 const I64: cranelift_codegen::ir::Type = types::I64;
 const I32: cranelift_codegen::ir::Type = types::I32;
@@ -2864,6 +2867,15 @@ pub(crate) fn emit_profiled(program: &Program, rows: &[Option<u32>]) -> Result<V
     })
 }
 
+/// The same program with the hooks of a fuzzer (docs/FUZZ_OBJECT_V1.md).
+#[allow(dead_code)] // used by the CLI, not the library build
+pub(crate) fn emit_fuzzed(program: &Program) -> Result<Vec<u8>, String> {
+    emit_with(program, |module| {
+        module.cover()?;
+        Ok(Counters::Refused)
+    })
+}
+
 /// The same object without its counters: exactly the bytes of the plain program.
 #[allow(dead_code)] // used by the CLI, not the library build
 pub(crate) fn emit_uncounted(program: &Program) -> Result<Vec<u8>, String> {
@@ -3142,5 +3154,6 @@ fn emit_with<'a>(
             ids[program.entry].ok_or("E_NOMINAL_ENTRY")?,
         )?;
     }
+    module.close()?;
     module.finish().emit().map_err(|e| e.to_string())
 }
