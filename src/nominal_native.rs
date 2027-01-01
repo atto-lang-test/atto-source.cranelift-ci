@@ -12,7 +12,7 @@ use cranelift_codegen::ir::{
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataDescription, FuncId, Linkage, Module, default_libcall_names};
-use cranelift_object::{ObjectBuilder, ObjectModule};
+use cranelift_object::ObjectBuilder;
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 #[path = "nominal_array_generation_test.rs"]
@@ -38,12 +38,18 @@ use generic_actor::{GenericActorImports, TaskImports};
 #[path = "nominal_actor_v2_native.rs"]
 mod actor_v2;
 use crate::nominal_frontend::ActorValueLayout;
+#[path = "nominal_control_native.rs"]
+mod control;
+use control::Control;
 #[path = "nominal_mail_native.rs"]
 mod mail;
 #[path = "nominal_mail_schema_native.rs"]
 mod mail_schema;
+#[path = "nominal_module.rs"]
+mod object;
 use actor_v2::{AccessIds, ChannelProbeImports, LayoutData, PipeImports, V2Imports};
 use mail::MailImports;
+use object::ObjectModule;
 
 const I64: cranelift_codegen::ir::Type = types::I64;
 const I32: cranelift_codegen::ir::Type = types::I32;
@@ -229,7 +235,7 @@ impl Imports<FuncId> {
             ..
         } = *program;
         let http = http_ops
-            .map(|used| HttpImports::declare(module, used))
+            .map(|used| HttpImports::declare(module, used, program))
             .transpose()?;
         let stdout_write = if uses_stdout {
             let mut signature = module.make_signature();
@@ -544,6 +550,8 @@ struct FunctionGraph<'a> {
     prepared: &'a [Option<PreparedOutput>],
     serve: &'a BTreeMap<usize, (FuncId, FuncId)>,
     inline: &'a BTreeSet<usize>,
+    /// Functions that can call themselves, directly or through others.
+    recursive: &'a BTreeSet<usize>,
     tasks: &'a BTreeMap<usize, (FuncId, FuncId, FuncId)>,
     task_v2_prepare: &'a BTreeMap<usize, FuncId>,
     layouts: &'a BTreeMap<ActorValueLayout, LayoutData>,
@@ -560,6 +568,9 @@ impl<'a> FunctionGraph<'a> {
     ) -> Counters<'a, cranelift_codegen::ir::GlobalValue> {
         match self.counters {
             Counters::Skipped => Counters::Skipped,
+            Counters::Sites(list, rows) => {
+                Counters::Sites(module.declare_data_in_func(list, &mut ctx.func), rows)
+            }
             Counters::At(data, order) => {
                 Counters::At(module.declare_data_in_func(data, &mut ctx.func), order)
             }
@@ -668,6 +679,9 @@ enum Counters<'a, T> {
     /// Three call counters for each row, and the row of each function. A
     /// function only sees its own row.
     Calls(T, &'a [Option<u32>]),
+    /// No counters: spawns and sends name their statement. The digest of the
+    /// list of statements, and the row of each site in it.
+    Sites(T, &'a [Option<u32>]),
 }
 /// One past the largest count of a profiler row, so that it means "more".
 const CALLS_MAX: i64 = 1 << 32;
@@ -707,7 +721,11 @@ struct Lower<'a, 'b> {
     breaks: Vec<Block>,
     continues: Vec<Block>,
     fail: Block,
-    exception: Block,
+    /// Nearest handler of a thrown error; `fail` when there is none.
+    exception: Option<Block>,
+    /// Nearest region a raised error must pass. A catch is not one.
+    raised: Option<Block>,
+    protects: Vec<control::Protected>,
 }
 impl Lower<'_, '_> {
     fn load_local(&mut self, index: usize) -> Result<Value, String> {
@@ -734,16 +752,6 @@ impl Lower<'_, '_> {
             }
         }
         Ok(())
-    }
-    fn checked_call_status(&mut self, status: Value) {
-        let thrown = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 2);
-        let normal = self.builder.create_block();
-        self.builder
-            .ins()
-            .brif(thrown, self.exception, &[], normal, &[]);
-        self.builder.switch_to_block(normal);
-        self.builder.seal_block(normal);
-        zero_guard(self.builder, status, self.fail);
     }
     fn healthy_text(&mut self) -> Result<(), String> {
         let text = self.imports.text.as_ref().ok_or("E_NOMINAL_TEXT_ABI")?;
@@ -785,6 +793,20 @@ impl Lower<'_, '_> {
             .load(I64, MemFlagsData::new(), address, 0);
         one_guard(self.builder, token, self.fail);
         Ok((region, token))
+    }
+    /// Frees an array and empties its slot, so that the call's end skips it.
+    fn drop_array(&mut self, array: Value, region: Value, token: Value) -> Result<(), String> {
+        let arrays = self.imports.arrays.as_ref().ok_or("E_NOMINAL_ARRAY_ABI")?;
+        self.builder.ins().call(arrays.drop, &[region, token]);
+        let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
+        let slot = self.builder.ins().band_imm_s(array, ARRAY_SLOT_MASK);
+        let slot = self.builder.ins().iadd_imm_s(slot, -1);
+        let address = indexed_address(self.builder, context, ARRAY_TOKENS, slot);
+        let zero = constant(self.builder, 0);
+        self.builder
+            .ins()
+            .store(MemFlagsData::new(), zero, address, 0);
+        Ok(())
     }
     /// Removes the last element: whether there was one, and its bits.
     fn pop_element(&mut self, array: &Guest) -> Result<[Value; 2], String> {
@@ -1157,16 +1179,27 @@ impl Lower<'_, '_> {
                 args.push(self.expression(argument)?);
             }
         }
-        let function =
-            self.functions[function].ok_or_else(|| format!("E_NOMINAL_CALL_TARGET {function}"))?;
+        let function = self.functions[function].ok_or_else(|| {
+            format!(
+                "E_OUTPUT_CALL_POSITION: function {function} prints, so its result must be \
+                     bound to a local before it is used in a larger expression"
+            )
+        })?;
         let emitted = self.builder.ins().call(function, &args);
         let value = self.builder.inst_results(emitted)[0];
         let status = self.builder.inst_results(emitted)[1];
-        self.checked_call_status(status);
+        self.checked_call_status(value, status);
         Ok(value)
     }
     fn expression(&mut self, expr: &Guest) -> Result<Value, String> {
         let result = match expr {
+            Guest::TrapCall(schema, is_result, operand) => {
+                self.trap(*schema, *is_result, operand)?
+            }
+            Guest::TrapFlat(layers, value) => {
+                let value = self.expression(value)?;
+                self.trap_flat(*layers, value)?
+            }
             Guest::Int(value) => constant(self.builder, *value),
             Guest::Text(text) => {
                 let data = self
@@ -1190,7 +1223,7 @@ impl Lower<'_, '_> {
                     Unary::Negate => {
                         let zero = constant(self.builder, 0);
                         let (result, overflow) = self.builder.ins().ssub_overflow(zero, value);
-                        zero_guard(self.builder, overflow, self.fail);
+                        self.fault_if(overflow, control::OVERFLOW);
                         result
                     }
                 }
@@ -1213,7 +1246,7 @@ impl Lower<'_, '_> {
                             Binary::Sub => self.builder.ins().ssub_overflow(lhs, rhs),
                             _ => self.builder.ins().smul_overflow(lhs, rhs),
                         };
-                        zero_guard(self.builder, overflow, self.fail);
+                        self.fault_if(overflow, control::OVERFLOW);
                         value
                     }
                     Binary::BitAnd => self.builder.ins().band(lhs, rhs),
@@ -1245,7 +1278,7 @@ impl Lower<'_, '_> {
                             self.builder
                                 .ins()
                                 .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, rhs, 63);
-                        guard(self.builder, valid, self.fail);
+                        self.fault_unless(valid, control::SHIFT_COUNT);
                         match op {
                             Binary::ShiftLeft => self.builder.ins().ishl(lhs, rhs),
                             Binary::LogicalShiftRight => self.builder.ins().ushr(lhs, rhs),
@@ -1253,11 +1286,11 @@ impl Lower<'_, '_> {
                         }
                     }
                     Binary::Div => {
-                        one_guard(self.builder, rhs, self.fail);
+                        self.fault_unless(rhs, control::ZERO_DIVISOR);
                         let min = self.builder.ins().icmp_imm_s(IntCC::Equal, lhs, i64::MIN);
                         let negative_one = self.builder.ins().icmp_imm_s(IntCC::Equal, rhs, -1);
                         let bad = self.builder.ins().band(min, negative_one);
-                        zero_guard(self.builder, bad, self.fail);
+                        self.fault_if(bad, control::OVERFLOW);
                         self.builder.ins().sdiv(lhs, rhs)
                     }
                     Binary::Eq | Binary::Ne | Binary::Lt | Binary::Le | Binary::Gt | Binary::Ge => {
@@ -1389,7 +1422,7 @@ impl Lower<'_, '_> {
                         let emitted = self.builder.ins().call(function, &actuals);
                         let value = self.builder.inst_results(emitted)[0];
                         let status = self.builder.inst_results(emitted)[1];
-                        self.checked_call_status(status);
+                        self.checked_call_status(value, status);
                         self.builder.ins().jump(join, &[BlockArg::Value(value)]);
                         self.builder.switch_to_block(next);
                         self.builder.seal_block(next);
@@ -1875,7 +1908,7 @@ impl Lower<'_, '_> {
             match instr {
                 Instruction::Cover(site) => match self.counters {
                     Counters::Refused => return Err("E_COVERAGE_UNSUPPORTED".into()),
-                    Counters::Skipped | Counters::Calls(..) => {}
+                    Counters::Skipped | Counters::Calls(..) | Counters::Sites(..) => {}
                     Counters::At(block, order) => {
                         let base = self.builder.ins().symbol_value(I64, block);
                         let counter = order[*site as usize];
@@ -2011,39 +2044,18 @@ impl Lower<'_, '_> {
                     }
                 }
                 Instruction::Break => {
-                    let exit = self
-                        .breaks
-                        .last()
-                        .copied()
-                        .ok_or("E_NOMINAL_BREAK_TARGET")?;
-                    self.builder.ins().jump(exit, &[]);
+                    self.finish_loop_exit(false)?;
                     return Ok(true);
                 }
-                Instruction::Try(body, failure_slot, catch) => {
-                    let handler = self.builder.create_block();
-                    let join = self.builder.create_block();
-                    let outer = self.exception;
-                    self.exception = handler;
-                    let body_returns = self.statements(body)?;
-                    self.exception = outer;
-                    if !body_returns {
-                        self.builder.ins().jump(join, &[]);
-                    }
-                    self.builder.switch_to_block(handler);
-                    self.builder.seal_block(handler);
-                    // The currently admitted catch binding is an opaque
-                    // failure identity. Source cannot inspect an unlowered Error.
-                    let failure = constant(self.builder, 0);
-                    self.store_local(*failure_slot, failure)?;
-                    let catch_returns = self.statements(catch)?;
-                    if !catch_returns {
-                        self.builder.ins().jump(join, &[]);
-                    }
-                    if body_returns && catch_returns {
+                Instruction::Try(body, slot, catch) => {
+                    if self.lower_try(body, *slot, catch)? {
                         return Ok(true);
                     }
-                    self.builder.switch_to_block(join);
-                    self.builder.seal_block(join);
+                }
+                Instruction::Protect(body, kind, value, cleanup) => {
+                    if self.lower_protect(body, *kind, *value, cleanup)? {
+                        return Ok(true);
+                    }
                 }
                 Instruction::SetField(class, field, ty, receiver, rhs, moved) => {
                     let receiver = self.expression(receiver)?;
@@ -2074,22 +2086,13 @@ impl Lower<'_, '_> {
                     let status = call(self.builder, setter, &[receiver, schema, field, value]);
                     zero_guard(self.builder, status, self.fail);
                     if let Some((old, region, token)) = old {
-                        let drop = self
-                            .imports
-                            .arrays
-                            .as_ref()
-                            .ok_or("E_NOMINAL_ARRAY_ABI")?
-                            .drop;
-                        self.builder.ins().call(drop, &[region, token]);
-                        let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
-                        let slot = self.builder.ins().band_imm_s(old, ARRAY_SLOT_MASK);
-                        let slot = self.builder.ins().iadd_imm_s(slot, -1);
-                        let address = indexed_address(self.builder, context, ARRAY_TOKENS, slot);
-                        let zero = constant(self.builder, 0);
-                        self.builder
-                            .ins()
-                            .store(MemFlagsData::new(), zero, address, 0);
+                        self.drop_array(old, region, token)?;
                     }
+                }
+                Instruction::DropArray(old) => {
+                    let old = self.expression(old)?;
+                    let (region, token) = self.writable_array(old)?;
+                    self.drop_array(old, region, token)?;
                 }
                 // An unused popped element needs no Option record.
                 Instruction::Eval(Guest::ArrayPop(_, array)) => {
@@ -2098,18 +2101,22 @@ impl Lower<'_, '_> {
                 Instruction::Eval(expr) => {
                     self.expression(expr)?;
                 }
-                Instruction::Throw(message) => {
-                    self.expression(message)?;
-                    self.builder.ins().jump(self.exception, &[]);
+                Instruction::Throw(error) => {
+                    let error = self.expression(error)?;
+                    self.throw(error);
+                    return Ok(true);
+                }
+                Instruction::Raise(error) => {
+                    let error = self.expression(error)?;
+                    self.raise(error);
                     return Ok(true);
                 }
                 Instruction::Continue => {
-                    let header = *self.continues.last().ok_or("E_NOMINAL_CONTINUE_TARGET")?;
-                    self.builder.ins().jump(header, &[]);
+                    self.finish_loop_exit(true)?;
                     return Ok(true);
                 }
-                Instruction::Panic(message) => {
-                    self.expression(message)?;
+                Instruction::Panic(error) => {
+                    self.expression(error)?;
                     self.builder.ins().jump(self.fail, &[]);
                     return Ok(true);
                 }
@@ -2118,16 +2125,10 @@ impl Lower<'_, '_> {
                         return Err("E_NOMINAL_NESTED_RETURN".into());
                     }
                     let value = match value {
-                        Some(value) => self.expression(value)?,
-                        None => constant(self.builder, 0),
+                        Some(value) => Some(self.expression(value)?),
+                        None => None,
                     };
-                    self.counters.call(self.builder, CallEvent::Normal);
-                    if let Some(exit) = self.array_frame.and_then(|frame| frame.exit) {
-                        self.builder.ins().jump(exit, &[BlockArg::Value(value)]);
-                        return Ok(true);
-                    }
-                    let success = self.builder.ins().iconst(I32, 0);
-                    self.builder.ins().return_(&[value, success]);
+                    self.finish_return(value)?;
                     return Ok(true);
                 }
                 Instruction::If(condition, yes, no) => {
@@ -2240,8 +2241,12 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
             }
         }
         Guest::ChannelNew(_, value) => collect_expr(value, texts, calls),
-        Guest::TrapAwait(_, value) => {
-            texts.insert("source callable failed".into(), ());
+        Guest::TrapFlat(_, value) => {
+            control::absence_text(texts);
+            collect_expr(value, texts, calls);
+        }
+        Guest::TrapAwait(_, value) | Guest::TrapCall(_, _, value) => {
+            control::error_texts(texts);
             collect_expr(value, texts, calls);
         }
         Guest::CliMixedSelect(streams, arms, _, _) => {
@@ -2303,8 +2308,10 @@ fn collect_code(code: &[Instruction], texts: &mut BTreeMap<String, ()>, calls: &
             Instruction::Let(_, expr)
             | Instruction::Set(_, expr)
             | Instruction::Eval(expr)
+            | Instruction::DropArray(expr)
             | Instruction::Return(Some(expr))
             | Instruction::Panic(expr)
+            | Instruction::Raise(expr)
             | Instruction::Throw(expr) => collect_expr(expr, texts, calls),
             Instruction::If(condition, yes, no) => {
                 collect_expr(condition, texts, calls);
@@ -2313,7 +2320,12 @@ fn collect_code(code: &[Instruction], texts: &mut BTreeMap<String, ()>, calls: &
             }
             Instruction::Loop(body, _) => collect_code(body, texts, calls),
             Instruction::Break | Instruction::Continue | Instruction::Cover(_) => {}
+            Instruction::Protect(body, _, _, cleanup) => {
+                collect_code(body, texts, calls);
+                collect_code(cleanup, texts, calls);
+            }
             Instruction::Try(body, _failure_slot, catch) => {
+                control::error_texts(texts);
                 collect_code(body, texts, calls);
                 collect_code(catch, texts, calls);
             }
@@ -2337,6 +2349,44 @@ fn collect_code(code: &[Instruction], texts: &mut BTreeMap<String, ()>, calls: &
 }
 // Direct-call-only routines cannot participate in a recursive SCC. Ordinary
 // functions and class methods use the native depth guard before each frame.
+fn recursive_functions(edges: &[Vec<usize>]) -> BTreeSet<usize> {
+    // Drop functions until each one left still calls another one left. Most
+    // programs have none, so the search below only sees real candidates.
+    let mut callers = vec![Vec::new(); edges.len()];
+    let mut remaining = edges.iter().map(Vec::len).collect::<Vec<_>>();
+    for (caller, targets) in edges.iter().enumerate() {
+        for target in targets {
+            callers[*target].push(caller);
+        }
+    }
+    let mut ready = (0..edges.len())
+        .filter(|index| remaining[*index] == 0)
+        .collect::<Vec<_>>();
+    while let Some(index) = ready.pop() {
+        for caller in &callers[index] {
+            remaining[*caller] -= 1;
+            if remaining[*caller] == 0 {
+                ready.push(*caller);
+            }
+        }
+    }
+    (0..edges.len())
+        .filter(|index| {
+            let mut pending = edges[*index].clone();
+            let mut seen = BTreeSet::new();
+            while let Some(next) = pending.pop() {
+                if next == *index {
+                    return true;
+                }
+                if remaining[next] > 0 && seen.insert(next) {
+                    pending.extend(edges[next].iter().copied());
+                }
+            }
+            false
+        })
+        .collect()
+}
+
 fn validate_calls(edges: &[Vec<usize>], functions: &[Function]) -> Result<(), String> {
     for (node, function) in functions.iter().enumerate() {
         if !function.routine {
@@ -2401,6 +2451,9 @@ fn emit_function(
     let entry = builder.create_block();
     let fail = builder.create_block();
     let exception = builder.create_block();
+    let raised = builder.create_block();
+    builder.append_block_param(exception, I64);
+    builder.append_block_param(raised, I64);
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     builder.seal_block(entry);
@@ -2415,10 +2468,7 @@ fn emit_function(
         None
     };
     let parameters = parameters.collect::<Vec<_>>();
-    let bounded =
-        builder
-            .ins()
-            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, depth, MAX_NATIVE_CALL_DEPTH);
+    let bounded = Lower::bounded_depth(&mut builder, depth);
     // A call past the depth limit never enters the function.
     let refused = match counters {
         Counters::Calls(..) => builder.create_block(),
@@ -2465,7 +2515,9 @@ fn emit_function(
         breaks: Vec::new(),
         continues: Vec::new(),
         fail,
-        exception,
+        exception: Some(exception),
+        raised: Some(raised),
+        protects: Vec::new(),
     };
     if graph.prepared[index].is_some() {
         let split = last_print(&function.body).ok_or("E_HTTP_STDIO_PREPARE")?;
@@ -2507,12 +2559,21 @@ fn emit_function(
     let zero = constant(&mut builder, 0);
     let failure = builder.ins().iconst(I32, 1);
     builder.ins().return_(&[zero, failure]);
-    builder.switch_to_block(exception);
-    builder.seal_block(exception);
-    counters.call(&mut builder, CallEvent::Exceptional);
-    let zero = constant(&mut builder, 0);
-    let thrown = builder.ins().iconst(I32, 2);
-    builder.ins().return_(&[zero, thrown]);
+    for (block, status) in [
+        (exception, control::CALL_THROWN),
+        (raised, control::CALL_RAISED),
+    ] {
+        builder.switch_to_block(block);
+        builder.seal_block(block);
+        counters.call(&mut builder, CallEvent::Exceptional);
+        let error = builder.block_params(block)[0];
+        if let Some((_, (context, mark))) = array_exit {
+            let arrays = array_exit_imports.as_ref().ok_or("E_NOMINAL_ARRAY_ABI")?;
+            release_arrays_to(&mut builder, arrays, context, mark);
+        }
+        let status = builder.ins().iconst(I32, status);
+        builder.ins().return_(&[error, status]);
+    }
     builder.finalize(module.target_config());
     module
         .define_function(function_id, &mut ctx)
@@ -2769,9 +2830,9 @@ fn emit_wrapper(
 fn direct_output(code: &[Instruction]) -> bool {
     code.iter().any(|instruction| match instruction {
         Instruction::Eval(Guest::Print(..)) => true,
-        Instruction::If(_, yes, no) | Instruction::Try(yes, _, no) => {
-            direct_output(yes) || direct_output(no)
-        }
+        Instruction::If(_, yes, no)
+        | Instruction::Try(yes, _, no)
+        | Instruction::Protect(yes, _, _, no) => direct_output(yes) || direct_output(no),
         Instruction::For(init, _, step, body, _) => {
             direct_output(init) || direct_output(step) || direct_output(body)
         }
@@ -2818,6 +2879,35 @@ pub(crate) fn emit_profiled(program: &Program, rows: &[Option<u32>]) -> Result<V
     })
 }
 
+/// The object of a program from `parse_covered` whose spawns and sends tell the
+/// runtime their statement: row `rows[i]` of the list named `digest` for site `i`.
+#[allow(dead_code)] // used by the CLI, not the library build
+pub(crate) fn emit_actor_sites(
+    program: &Program,
+    digest: [u8; 32],
+    rows: &[Option<u32>],
+) -> Result<Vec<u8>, String> {
+    emit_with(program, |module| {
+        let name = "atto_source_mail_sites_v1";
+        let list = module
+            .declare_data(name, Linkage::Local, false, false)
+            .map_err(|e| e.to_string())?;
+        let mut data = DataDescription::new();
+        data.define(digest.into());
+        module.define_data(list, &data).map_err(|e| e.to_string())?;
+        Ok(Counters::Sites(list, rows))
+    })
+}
+
+/// The same program with the hooks of a fuzzer (docs/FUZZ_OBJECT_V1.md).
+#[allow(dead_code)] // used by the CLI, not the library build
+pub(crate) fn emit_fuzzed(program: &Program) -> Result<Vec<u8>, String> {
+    emit_with(program, |module| {
+        module.cover()?;
+        Ok(Counters::Refused)
+    })
+}
+
 /// The same object without its counters: exactly the bytes of the plain program.
 #[allow(dead_code)] // used by the CLI, not the library build
 pub(crate) fn emit_uncounted(program: &Program) -> Result<Vec<u8>, String> {
@@ -2847,6 +2937,10 @@ fn emit_with<'a>(
     validate_calls(&edges, &program.functions)?;
     let mut reachable = vec![false; program.functions.len()];
     let mut pending = vec![program.entry];
+    if !program.tasks.is_empty() || program.uses_cli {
+        control::error_texts(&mut literals);
+        literals.extend(program.errors.iter().map(|(_, name)| (name.clone(), ())));
+    }
     pending.extend(program.threads.iter().map(|thread| thread.function));
     for task in &program.tasks {
         let mut called = Vec::new();
@@ -2943,7 +3037,10 @@ fn emit_with<'a>(
     }
     let operations =
         (hosted && !program.uses_cli).then(|| http_program::operations(program, &reachable));
-    let imports = Imports::declare(&mut module, program, operations.as_ref())?;
+    let mut imports = Imports::declare(&mut module, program, operations.as_ref())?;
+    if let (Counters::Sites(..), Some(mail)) = (counters, &mut imports.mail) {
+        mail.declare_sites(&mut module)?;
+    }
     let mut texts = BTreeMap::new();
     for (index, (text, ())) in literals.into_iter().enumerate() {
         let id = module
@@ -3056,6 +3153,7 @@ fn emit_with<'a>(
     } else {
         None
     };
+    let recursive = recursive_functions(&edges);
     let lifetimes = array_lifetime::ArrayLifetimes::new(program);
     let graph = FunctionGraph {
         program,
@@ -3064,6 +3162,7 @@ fn emit_with<'a>(
         prepared: &prepared_outputs,
         serve: &serve_callbacks,
         inline: &inline_outputs,
+        recursive: &recursive,
         tasks: &task_ids,
         task_v2_prepare: &task_v2_prepare,
         layouts: &layouts,
@@ -3090,5 +3189,6 @@ fn emit_with<'a>(
             ids[program.entry].ok_or("E_NOMINAL_ENTRY")?,
         )?;
     }
+    module.close()?;
     module.finish().emit().map_err(|e| e.to_string())
 }

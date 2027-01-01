@@ -750,7 +750,7 @@ impl Checker<'_> {
                 } else {
                     BindingFlavor::Read
                 };
-                binding.loan_root = None;
+                binding.end_loans();
                 (name.clone(), binding)
             })
             .collect::<Scope>();
@@ -787,7 +787,6 @@ impl Checker<'_> {
             claimed_http: false,
             reply_protocol: None,
             state_taken: HashSet::new(),
-            state_initialized: HashSet::new(),
             in_init: false,
             state_arrays: BTreeMap::new(),
             state_guard: None,
@@ -797,6 +796,9 @@ impl Checker<'_> {
             member_suspends: None,
             loop_edges: Vec::new(),
             exceptional_ownership: Vec::new(),
+            cleanup_suspends: true,
+            uses_cleanup: false,
+            in_cleanup: false,
             loan_control_depth: 0,
             temporary_loans: HashSet::new(),
             temporary_field_loans: HashSet::new(),
@@ -806,6 +808,7 @@ impl Checker<'_> {
             checked_rows: HashSet::new(),
             receiver_effects: None,
             owned_parameters: HashSet::new(),
+            site: self.site,
         };
         let (mut instructions, returned) = inner.statements(&mut task_scope, body)?;
         if !returned {
