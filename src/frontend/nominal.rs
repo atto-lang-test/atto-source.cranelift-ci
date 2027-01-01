@@ -3367,6 +3367,9 @@ pub(crate) enum Ty {
     Enum(usize),
     /// An enum with fields: an immutable record.
     Data(usize),
+    /// An enum with a field that has an owner, such as an object, an array or the
+    /// enum itself. It owns its fields, so it has one owner too.
+    Owning(usize),
     /// The `as r` view of one matched variant.
     EnumCase(usize, usize),
     /// A reserved actor that has not been spawned.
@@ -3429,6 +3432,7 @@ impl Ty {
                 | Self::Array(_)
                 | Self::Option(_)
                 | Self::Result(_)
+                | Self::Owning(_)
                 | Self::Slot(_)
                 | Self::Future(_)
                 | Self::HttpExchange
@@ -3687,6 +3691,7 @@ pub(crate) struct ArrayFreeTypes {
     classes: Vec<Vec<bool>>,
     options: Vec<bool>,
     results: Vec<bool>,
+    enums: Vec<bool>,
 }
 impl ArrayFreeTypes {
     pub(crate) fn ty(&self, ty: Ty) -> bool {
@@ -3697,6 +3702,7 @@ impl ArrayFreeTypes {
             Ty::Class(class) => self.class(class),
             Ty::Option(index) => self.options.get(index).is_some_and(|free| *free),
             Ty::Result(index) => self.results.get(index).is_some_and(|free| *free),
+            Ty::Data(id) | Ty::Owning(id) => self.enums.get(id).is_some_and(|free| *free),
             _ => false,
         }
     }
@@ -4088,6 +4094,7 @@ impl Declarations {
                 .collect(),
             options: vec![true; options.len()],
             results: vec![true; results.len()],
+            enums: vec![true; self.enums.len()],
         };
         loop {
             let next = ArrayFreeTypes {
@@ -4100,6 +4107,9 @@ impl Declarations {
                 results: results
                     .iter()
                     .map(|(ok, failure)| free.ty(*ok) && free.ty(*failure))
+                    .collect(),
+                enums: (0..self.enums.len())
+                    .map(|id| self.enum_fields(id).all(|field| free.ty(field)))
                     .collect(),
             };
             if next == free {
@@ -4500,6 +4510,7 @@ impl Declarations {
                         | Ty::Array(_)
                         | Ty::Option(_)
                         | Ty::Result(_)
+                        | Ty::Owning(_)
                         | Ty::Interface(_)
                         | Ty::Function(_)
                         | Ty::Future(_)
@@ -6785,10 +6796,11 @@ impl<'d> Checker<'d> {
         self.protect(scope, body, &cleanup, Some(handle), result)
     }
     /// `return p` of a local that owns its value means `return take! p`, also
-    /// inside `Some`, `Ok` or `Err` and in the arms of a conditional or `match`. The
+    /// inside `Some`, `Ok`, `Err` or the variant of an enum, and in the arms of a
+    /// conditional or `match`. The
     /// local ends here, so the caller can only receive ownership. A borrowed
     /// name stays as it is and is rejected by the owned result.
-    fn returned(scope: &Scope, value: &Expr) -> Expr {
+    fn returned(&self, scope: &Scope, value: &Expr) -> Expr {
         match value {
             Expr::Name(name)
                 if scope
@@ -6800,13 +6812,24 @@ impl<'d> Checker<'d> {
             Expr::Call(callee, args) if matches!(callee.as_ref(), Expr::Name(name) if matches!(name.as_str(), "Some" | "Ok" | "Err")) => {
                 Expr::Call(
                     callee.clone(),
-                    args.iter().map(|arg| Self::returned(scope, arg)).collect(),
+                    args.iter().map(|arg| self.returned(scope, arg)).collect(),
                 )
             }
+            Expr::Variant(callee, fields) if self.names_variant(scope, callee) => Expr::Variant(
+                callee.clone(),
+                fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), self.returned(scope, value)))
+                    .collect(),
+            ),
+            Expr::Call(callee, args) if self.names_variant(scope, callee) => Expr::Call(
+                callee.clone(),
+                args.iter().map(|arg| self.returned(scope, arg)).collect(),
+            ),
             Expr::Choose(condition, yes, no) => Expr::Choose(
                 condition.clone(),
-                Box::new(Self::returned(scope, yes)),
-                Box::new(Self::returned(scope, no)),
+                Box::new(self.returned(scope, yes)),
+                Box::new(self.returned(scope, no)),
             ),
             // An arm binds names of its own, so its scope decides.
             Expr::Match(result, subject, arms) => Expr::Match(
@@ -6828,6 +6851,11 @@ impl<'d> Checker<'d> {
             ),
             _ => value.clone(),
         }
+    }
+    /// `Tree.Node` where `Tree` is an enum.
+    fn names_variant(&self, scope: &Scope, callee: &Expr) -> bool {
+        matches!(callee, Expr::Member(owner, _)
+            if matches!(self.enum_of(scope, owner), Ok(Some(_))))
     }
     fn consume(&mut self, scope: &mut Scope, name: &str) -> Result<TypedValue, String> {
         if let Some(list) = self.take_targets(scope, name)? {
@@ -6949,7 +6977,8 @@ impl<'d> Checker<'d> {
             | Ty::Text
             | Ty::Enum(_)
             | Ty::Class(_)
-            | Ty::Shared(_) => true,
+            | Ty::Shared(_)
+            | Ty::Owning(_) => true,
             Ty::Array(kind) => self.exchangeable(self.declarations.array_element(kind)),
             Ty::Option(_) => self
                 .declarations
@@ -7026,7 +7055,7 @@ impl<'d> Checker<'d> {
         if let Expr::Prefix(marker, value) = expr
             && marker == "return"
         {
-            let value = Self::returned(scope, value);
+            let value = self.returned(scope, value);
             return self.expression_expected(scope, &value, expected);
         }
         if let Some(value) = self.open_variant(scope, expr, expected)? {
@@ -7737,7 +7766,11 @@ impl<'d> Checker<'d> {
                     && let Ok(binding) = Self::local(scope, local)
                     && let Ty::EnumCase(id, ordinal) = binding.ty
                 {
-                    return self.enum_case_member(id, ordinal, binding.index, name);
+                    let binding = binding.clone();
+                    if let Some(root) = binding.loan_root {
+                        self.temporary_loans.insert(root);
+                    }
+                    return self.enum_case_member(id, ordinal, &binding, name);
                 }
                 if let Some(value) = self.pipe_mail_member(scope, receiver, name, false)? {
                     return Ok(value);
@@ -8333,6 +8366,11 @@ impl<'d> Checker<'d> {
                     }
                     return Err(error("binary operand type mismatch"));
                 }
+                if matches!(lhs.ty, Ty::Owning(_)) {
+                    return Err(error(
+                        "E_EQUALITY: an enum that holds an object, an array or itself cannot be compared yet; use match",
+                    ));
+                }
                 if let ("==" | "eq" | "!=" | "neq", Ty::Data(id)) = (op.as_str(), lhs.ty) {
                     let equal = matches!(op.as_str(), "==" | "eq");
                     return self.enum_equality(id, equal, lhs.value, rhs.value);
@@ -8550,7 +8588,7 @@ impl<'d> Checker<'d> {
                 _ => None,
             });
             self.site = last.or(self.site);
-            let result = result.map(|value| Self::returned(&member_scope, &value));
+            let result = result.map(|value| self.returned(&member_scope, &value));
             let value = match result {
                 Some(value) => self
                     .expression_expected(&mut member_scope, &value, Some(result_ty))?
@@ -9475,7 +9513,7 @@ impl<'d> Checker<'d> {
                     || (!field.mutable && (matches!(field.ty, Ty::Channel(_)) || matches!(field.ty, Ty::Array(array) if self.declarations.array_element(array).persistent_array_element())))
             }),
             Ty::Option(_) => self.declarations.byte_option_schema(ty).is_some(),
-            Ty::Interface(_) | Ty::Function(_) | Ty::Shared(_) | Ty::Result(_) => false,
+            Ty::Interface(_) | Ty::Function(_) | Ty::Shared(_) | Ty::Result(_) | Ty::Owning(_) => false,
             _ => true,
         }
         };
@@ -9717,6 +9755,23 @@ impl<'d> Checker<'d> {
             Expr::Choose(condition, yes, no) => [condition, yes, no]
                 .iter()
                 .any(|part| Self::expression_may_use(part, name)),
+            Expr::Type(_) => false,
+            Expr::Cover(_, value) => Self::expression_may_use(value, name),
+            Expr::Variant(callee, fields) => {
+                Self::expression_may_use(callee, name)
+                    || fields
+                        .iter()
+                        .any(|(_, value)| Self::expression_may_use(value, name))
+            }
+            Expr::Match(_, subject, arms) => {
+                Self::expression_may_use(subject, name)
+                    || arms.iter().any(|(pattern, arm)| {
+                        Self::expression_may_use(arm, name)
+                            || pattern
+                                .guard()
+                                .is_some_and(|guard| Self::expression_may_use(guard, name))
+                    })
+            }
             _ => true,
         }
     }
@@ -10524,7 +10579,7 @@ impl<'d> Checker<'d> {
                         Some(value) => {
                             let value = self.expression_expected(
                                 scope,
-                                &Self::returned(scope, value),
+                                &self.returned(scope, value),
                                 Some(self.signature.result),
                             )?;
                             Some(
