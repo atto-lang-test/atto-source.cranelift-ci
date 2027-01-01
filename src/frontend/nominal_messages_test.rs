@@ -9,7 +9,7 @@ fn lines(source: &str) -> Vec<String> {
 #[test]
 fn every_way_to_a_send_is_followed() {
     let found = lines(
-        r#"define enum Order as Pay(int amount); Refund(int amount); end
+        r#"define enum Order { Pay { amount: int }, Refund { amount: int } }
 define actor Payment as
   receive(ActorMail<Order> mail): void { stdio.println("order"); }
 end
@@ -21,7 +21,7 @@ fnc twice(ActorRef<Log> log, int n): void { note(log, n); note(log, n); }
 define actor Cart as
   receive(ActorMail<int> mail): void {
     val payment = spawn Payment();
-    payment.send(Order.Pay(mail.value));
+    payment.send(Order.Pay { amount: mail.value });
     val log = spawn Log();
     twice(log, mail.value);
   }
@@ -74,7 +74,9 @@ fn types_are_told_apart() {
     let pair = "enum a.M{X{},Y{v:enum N{P{},Q{}};}}";
     assert_eq!(types(&format!("int,{pair},[int]")), ["int", pair, "[int]"]);
     assert!(types("").is_empty());
-    let state = format!("val n:int;val t:enum ActorTargets<{pair}>{{ActorTargets{{entries:String;}}}};let u:enum ActorTargets<int>{{}};");
+    let state = format!(
+        "val n:int;val t:enum ActorTargets<{pair}>{{ActorTargets{{entries:String;}}}};let u:enum ActorTargets<int>{{}};"
+    );
     assert_eq!(lists(&state), [pair, "int"]);
     assert!(lists("val n:int;").is_empty());
 }
