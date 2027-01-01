@@ -119,6 +119,8 @@ fn parts(value: &mut Value) -> (Option<&mut Vec<Instruction>>, Vec<&mut Value>) 
 #[derive(Clone, Copy)]
 enum Place {
     Local(usize),
+    /// The elements of the value go to the local, one after another.
+    Elements(usize),
     Result,
     Elsewhere,
 }
@@ -144,8 +146,8 @@ fn walk(code: &mut [Instruction], visit: &mut Visit) -> Result<(), String> {
                 walk(step, visit)?;
                 walk(body, visit)?;
             }
-            Instruction::ForEach(_, _, _, array, body) => {
-                walk_value(Place::Elsewhere, array, visit)?;
+            Instruction::ForEach(_, _, element, array, body) => {
+                walk_value(Place::Elements(*element), array, visit)?;
                 walk(body, visit)?;
             }
             Instruction::Loop(body, _) => walk(body, visit)?,
@@ -261,11 +263,15 @@ impl Origins {
     /// One step: what `value`, which goes to `place` in `body`, adds.
     fn flow(&mut self, body: usize, place: Place, value: &Value) -> bool {
         let mut changed = false;
+        if let Place::Elements(local) = place {
+            let element = &mut self.locals[body][local];
+            changed |= !std::mem::replace(&mut element.unknown, true);
+        }
         let origin = self.of(body, value);
         let goes_to = match place {
             Place::Local(local) => self.locals[body].get_mut(local),
             Place::Result => self.results.get_mut(body),
-            Place::Elsewhere => None,
+            Place::Elements(_) | Place::Elsewhere => None,
         };
         if let Some(known) = goes_to {
             changed |= known.add(&origin);
@@ -299,33 +305,6 @@ impl Origins {
         changed
     }
 }
-/// Marks the locals that no assignment in the code fills.
-fn mark_bound(code: &[Instruction], locals: &mut [Origin]) {
-    for instruction in code {
-        match instruction {
-            Instruction::ForEach(_, _, element, _, body) => {
-                locals[*element].unknown = true;
-                mark_bound(body, locals);
-            }
-            Instruction::For(init, _, step, body, _) => {
-                for code in [init, step, body] {
-                    mark_bound(code, locals);
-                }
-            }
-            Instruction::Loop(body, _) => mark_bound(body, locals),
-            Instruction::Try(body, _, catch) => {
-                mark_bound(body, locals);
-                mark_bound(catch, locals);
-            }
-            Instruction::If(_, yes, no) => {
-                mark_bound(yes, locals);
-                mark_bound(no, locals);
-            }
-            _ => {}
-        }
-    }
-}
-
 /// What the program has to support because of the calls it keeps.
 #[derive(Default)]
 pub(super) struct Needs {
@@ -378,7 +357,6 @@ pub(super) fn resolve(
                         capture.runtime = true;
                     }
                 }
-                mark_bound(&function.body, &mut locals);
                 locals
             })
             .collect(),
