@@ -130,7 +130,7 @@ impl Parser {
     }
     /// `mtd (mut self: Owner) name(...)`, `(self: Owner)`, `(Owner self)` or
     /// `(Owner)`. The owner is a class or an actor of the same unit.
-    pub(super) fn outside_method(&mut self, public: bool) -> Result<OutsideMethod, String> {
+    pub(super) fn outside_method(&mut self, public: Visibility) -> Result<OutsideMethod, String> {
         self.need("(")?;
         let receiver_mut = self.eat("mut");
         let (owner, named) = if self.eat("self") {
@@ -162,7 +162,7 @@ impl Parser {
     pub(super) fn method_tail(
         &mut self,
         (owner, type_parameters): (String, Vec<generics::TypeParameter>),
-        public: bool,
+        public: Visibility,
         receiver: Receiver,
         (name, own_parameters): (String, Vec<generics::TypeParameter>),
         params: Vec<Parameter>,
@@ -218,7 +218,7 @@ impl Parser {
         Ok(RawField {
             name,
             ty,
-            public: false,
+            public: Visibility::Private,
             mutable,
             writable_ref: false,
             init,
@@ -238,7 +238,7 @@ pub(super) fn actor_function(
         type_parameters: Vec::new(),
         copy: false,
         lifetimes: Vec::new(),
-        public: false,
+        public: Visibility::Private,
         receiver: Receiver::implicit(),
         routine: false,
         suspends,
@@ -267,7 +267,7 @@ pub(super) fn add_actor_field(fields: &mut Vec<RawField>, field: RawField) -> Re
 pub(super) struct OutsideMethod {
     pub(super) owner: String,
     type_parameters: Vec<generics::TypeParameter>,
-    public: bool,
+    public: Visibility,
     effects: Option<(bool, bool)>,
     function: RawFunction,
 }

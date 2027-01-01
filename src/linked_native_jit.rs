@@ -160,6 +160,8 @@ mod tests {
             source_identity: None,
             scope: None,
             importer_scope: None,
+            package: None,
+            importer_package: None,
             source: helper.into(),
         }])
             .expect("parse declared helper graph")
@@ -293,6 +295,8 @@ mod tests {
                 source_identity: None,
                 scope: None,
                 importer_scope: None,
+                package: None,
+                importer_package: None,
                 source: module.into(),
             }],
         )

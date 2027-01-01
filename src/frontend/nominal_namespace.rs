@@ -26,7 +26,7 @@ pub(super) fn import_one(
 ) -> Result<(), String> {
     let (name, local) = (&import.exported_name, &import.local_name);
     // The keyword and visibility of each declaration with this name.
-    let mut found: Vec<(&str, bool)> = Vec::new();
+    let mut found: Vec<(&str, Visibility)> = Vec::new();
     if import.kind == LinkedImportKind::Function {
         let functions = other.functions.iter().filter(|f| f.name == *name);
         found.extend(functions.map(|function| ("fnc", function.public)));
@@ -52,9 +52,14 @@ pub(super) fn import_one(
     }
     let from = Reach {
         scope: import.importer_scope.clone(),
+        package: import.importer_package.clone(),
         ..Reach::default()
     };
-    if !other.reach.shares(name, &from) && !found.iter().any(|(_, public)| *public) {
+    if !other.reach.shares(name, &from)
+        && !found
+            .iter()
+            .any(|(_, public)| other.reach.opens(*public, &from))
+    {
         return Err(error(format!("private {keyword} {name}")));
     }
     let declared = user.type_keyword(local).is_some()
@@ -80,7 +85,7 @@ pub(super) fn import_one(
 
 impl RawUnit {
     /// The keyword that declares the type `name`, and whether it is public.
-    fn type_keyword(&self, name: &str) -> Option<(&'static str, bool)> {
+    fn type_keyword(&self, name: &str) -> Option<(&'static str, Visibility)> {
         let class = self.classes.iter().find(|class| class.name == name);
         let interface = self.interfaces.iter().find(|other| other.name == name);
         let actor = self.actors.iter().find(|actor| actor.name == name);
@@ -116,8 +121,11 @@ impl RawUnit {
             || self.actors.iter().any(|actor| actor.name == name)
             || self.errors.iter().any(|other| other.name() == name)
     }
-    pub(super) fn publishes_type(&self, name: &str) -> bool {
-        self.type_keyword(name).is_some_and(|(_, public)| public)
+    /// Whether `user` may use the type `name` of this file.
+    pub(super) fn admits_type(&self, name: &str, user: &Reach) -> bool {
+        let public = self.type_keyword(name).map(|(_, public)| public);
+        self.reach
+            .admits(name, public.unwrap_or(Visibility::Private), user)
     }
 }
 
@@ -230,6 +238,21 @@ impl ModuleGraph {
     }
 }
 
+impl Checker<'_> {
+    /// Whether a member of a declaration in `owner` is open to this function.
+    /// Code of the declaring class does not need to ask.
+    pub(super) fn opens(&self, public: Visibility, owner: usize) -> bool {
+        let units = &self.declarations.units;
+        units[owner]
+            .reach
+            .opens(public, &units[self.signature.unit].reach)
+    }
+    pub(super) fn opens_function(&self, index: usize) -> bool {
+        let function = &self.declarations.functions[index];
+        self.opens(function.public, function.unit)
+    }
+}
+
 impl Declarations {
     /// Call once every class, interface, actor and enum has its number.
     pub(super) fn share_types(&mut self) {
@@ -296,14 +319,13 @@ impl Declarations {
         &self,
         (owner, name, arity): (usize, &str, Option<usize>),
         unit: usize,
-        public: bool,
+        public: Visibility,
     ) -> bool {
         owner == unit
             || !self.lent.contains(&(owner, name.to_owned(), arity))
-                && (public
-                    || self.units[owner]
-                        .reach
-                        .shares(name, &self.units[unit].reach))
+                && self.units[owner]
+                    .reach
+                    .admits(name, public, &self.units[unit].reach)
     }
 }
 
