@@ -16,8 +16,8 @@ impl std::error::Error for ValueRefused {}
 /// The types of a guest's messages, from the `actors.json` next to its library. Turns JSON into messages and replies
 /// into JSON. The core does this, so a value looks the same from every host language.
 ///
-/// An `Option` is `null` or its value, an enum `"Case"` or `{"Case": {its fields}}`, and a class an object with all
-/// its fields. An `int` can be longer than what a `f64` holds.
+/// An enum is `"Case"` or `{"Case": {its fields}}`, an `Option` `"None"` or `{"Some": value}`, and a class an object
+/// with all its fields. An `int` can be longer than what a `f64` holds. An `ActorRef` has no JSON.
 pub struct ActorTypes(Raw);
 // The core only reads it after it was made.
 unsafe impl Send for ActorTypes {}
