@@ -236,9 +236,10 @@ fn a_refused_use_of_a_message_is_in_the_graph() {
         "sink.send(take! mail.value); show(mail.value);",
         "sink.send(take! mail.value); sink.send(take! mail.value);",
         "if mail.value.value > 3 { sink.send(take! mail.value); } show(mail.value);",
+        "let int n = 0; while n < 2 do n = n + 1; sink.send(take! mail.value); done",
         "val lent = borrow! mail.value; sink.send(take! mail.value); show(lent);",
     ]);
-    let codes = ["E_MOVED", "E_MOVED", "E_MOVED", "E_BORROW"];
+    let codes = ["E_MOVED", "E_MOVED", "E_MOVED", "E_MOVED", "E_BORROW"];
     for (record, code) in records.iter().zip(codes) {
         assert!(record.contains(&format!("\"code\":\"{code}\"")), "{record}");
         assert!(

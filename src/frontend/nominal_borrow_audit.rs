@@ -249,6 +249,8 @@ impl Audit {
     pub(super) fn needed_later(&mut self, binding: &Binding) {
         if binding.moved {
             self.read(binding);
+        } else if binding.ty == Ty::MailToken {
+            self.read_message();
         } else {
             self.unsupported("part of an owner moved by a round outside ownership graph profile");
         }
