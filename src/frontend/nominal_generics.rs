@@ -320,6 +320,7 @@ pub(super) fn walk_expr(expr: &mut Expr, visit: &mut Visit<'_>) -> Result<(), St
     visit(Node::Expr(expr))?;
     match expr {
         Expr::Int(_)
+        | Expr::Double(_)
         | Expr::Bool(_)
         | Expr::Text(_)
         | Expr::Name(_)
@@ -888,6 +889,7 @@ impl Expander {
             let name = match name.as_str() {
                 "string" => "String",
                 "boolean" => "bool",
+                "f64" => "double",
                 name => name,
             };
             if RESERVED.contains(&name) || name.starts_with('$') || primitive_type(name).is_some() {

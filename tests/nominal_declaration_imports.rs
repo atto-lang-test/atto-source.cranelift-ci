@@ -39,7 +39,7 @@ fn refused(source: &str, files: &[(&str, &str)]) -> String {
 fn each_kind_binds_one_declaration() {
     for (imports, main, expected) in [
         (&["fnc twice"][..], "return twice(21);", 42),
-        (&["fncs twice as double"], "return double(4);", 8),
+        (&["fncs twice as doubled"], "return doubled(4);", 8),
         (&["fnc same as id"], "return id<int>(7);", 7),
         (
             &["class Square as Sq"],
@@ -308,6 +308,11 @@ fn an_imported_generic_function_finds_its_type_arguments() {
         (
             &["fnc same as id", "fnc boxed as wrap"],
             "val b = wrap(id(true)); if b.item do return 2; fi return 1;",
+            2,
+        ),
+        (
+            &["fnc same as id"],
+            "if id(1.5) > 1.0 do return 2; fi return 1;",
             2,
         ),
     ] {

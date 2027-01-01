@@ -475,6 +475,10 @@ fn type_arguments_are_found_across_files() {
             "val b = boxed(same(true)); if b.item do return 2; fi return 1;",
             2,
         ),
+        (
+            "val b = boxed(same(1.5)); if b.item > 1.0 do return 2; fi return 1;",
+            2,
+        ),
     ] {
         assert_eq!(beside(shared, &program("", main)), Some(expected), "{main}");
     }
