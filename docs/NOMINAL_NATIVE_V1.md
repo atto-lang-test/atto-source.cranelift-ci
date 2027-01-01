@@ -140,3 +140,26 @@ adapter compiles every supplied source path with the pinned compiler, resolves
 whether the native object exports the standalone nominal entry or hosted
 source supervisor, links the corresponding verified runtime source, and writes
 source, compiler, object, runtime, and binary hash receipts to its cache.
+
+## Function values
+
+A lambda or the name of a function can be a local, a parameter or a result, and
+can be called. Every spelling of a function type in the spec is accepted:
+`fnc(A) => R`, `(A) => R`, `(A) -> R`, `(A). => R`, `|A|. => R` and `Fnc<R, (A)>`.
+
+A function value is one immutable record. Its schema names the compiled body, and
+its fields are the captured values. A call selects the body by schema, as an
+interface call does, so there are no function pointers and no run-time code. A
+function value never changes, so a function may return one that it only borrows.
+
+These limits are checked and give `E_CAPTURE` or `E_FUNCTION_TYPE`:
+
+- A lambda can capture `int` and `bool` bindings that never change. It copies them
+  when it is made. For a `let` binding, copy it to a `val` first.
+- A function value cannot be a field, an element or the payload of an `Option`,
+  `Result`, `Future` or channel.
+- The function cannot suspend.
+- A parameter of a class type inside a function type is a read loan.
+
+Coverage and index facts refuse a program with a lambda. Passing a named function
+is fine.

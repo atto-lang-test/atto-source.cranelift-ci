@@ -12,7 +12,7 @@ runtime=${ATTO_NATIVE_RUNTIME:?set ATTO_NATIVE_RUNTIME to the native runtime dir
 # The compiler does not follow links, and macOS puts temporary files behind one.
 work=$(cd "$(mktemp -d)" && pwd -P)
 trap 'rm -rf "$work"' EXIT
-source=$2
+source=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")
 # A file import needs a package. A program outside one becomes its own.
 in_package() {
     directory=$(cd "$(dirname "$1")" && pwd -P)
