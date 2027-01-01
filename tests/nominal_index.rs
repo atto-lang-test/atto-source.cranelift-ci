@@ -53,9 +53,17 @@ fn shared(row: &str) -> String {
 
 #[test]
 fn functions_guards_and_sites_are_those_of_the_reference_compiler() {
-    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/coverage-nominal");
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let mut compared = 0;
-    for entry in fs::read_dir(&base).unwrap() {
+    let folders = ["coverage-nominal", "index-actors"];
+    for entry in folders.map(|name| fs::read_dir(base.join(name)).unwrap()) {
+        compared += compare(entry);
+    }
+    assert_eq!(compared, 15);
+}
+fn compare(entries: fs::ReadDir) -> usize {
+    let mut compared = 0;
+    for entry in entries {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|extension| extension != "atto") {
             continue;
@@ -74,7 +82,92 @@ fn functions_guards_and_sites_are_those_of_the_reference_compiler() {
         assert_eq!(rows.join("\n") + "\n", expected, "{name}");
         compared += 1;
     }
-    assert_eq!(compared, 12);
+    compared
+}
+
+/// `caller kind callee certainty` for every call.
+fn call_kinds(facts: &[String]) -> Vec<String> {
+    let field = |row: &str, name: &str| {
+        let (_, rest) = row.split_once(&format!("\"{name}\":\"")).unwrap();
+        rest.split_once('"').unwrap().0.to_owned()
+    };
+    let rows = of_kind(facts, "call").into_iter();
+    rows.map(|row| {
+        let [from, kind, to] = ["fn", "call_kind", "callee"].map(|name| field(row, name));
+        format!("{from} {kind} {to} {}", field(row, "certainty"))
+    })
+    .collect()
+}
+
+/// A member is compiled into each of its callers, so the checked program has
+/// its body several times. The facts have it once.
+#[test]
+fn a_member_called_twice_keeps_its_calls() {
+    let source = "define actor Worker as
+  fnc one(int x): int { return x + 1; }
+  fnc two(int x): int { val y = self.one(x); return self.one(y) + helper(y); }
+  receive(ActorMail<int> mail): void {
+    stdio.println(self.two(mail.value));
+    stdio.println(self.two(3) + self.two(4));
+  }
+end
+fnc helper(int x): int { return x * 2; }
+pub fnc main(): int { val w = spawn Worker(); w.send(1); return 0; }
+";
+    let facts = facts("inlined", source);
+    assert_eq!(
+        call_kinds(&facts),
+        [
+            "Worker.two/1 call Worker.one/1 EXACT",
+            "Worker.two/1 call Worker.one/1 EXACT",
+            "Worker.two/1 call helper/1 EXACT",
+            "Worker.receive/1 call Worker.two/1 EXACT",
+            "Worker.receive/1 call Worker.two/1 EXACT",
+            "Worker.receive/1 call Worker.two/1 EXACT",
+            "main/0 spawn actor:Worker EXACT",
+            "main/0 send Worker.receive/1 EXACT",
+        ]
+    );
+}
+
+/// The index names what coverage has no counters for yet.
+#[test]
+fn suspending_and_failing_actors_have_facts_but_no_counters() {
+    let source = "define actor Worker as
+  let int total = 0;
+  on_start(): void using state.write { self.handle_state(critical-write |s| -> { s.total = 1; }); }
+  susp receive(ActorMail<bool> mail): void {
+    if mail.value { panic! new Error(\"stop\"); }
+    stdio.println(1);
+  }
+end
+pub fnc main(): int { val w = spawn Worker(); w.send(false); return 0; }
+";
+    let facts = facts("failing", source);
+    let functions = of_kind(&facts, "function");
+    assert_eq!(functions.len(), 3, "{functions:?}");
+    for (id, line, column) in [("on_start/0", 3, 3), ("receive/1", 4, 8)] {
+        let id = format!("\"Worker.{id}\"");
+        let place = format!("\"line\":{line},\"col\":{column},");
+        let found = functions.iter().find(|row| row.contains(&id)).unwrap();
+        assert!(found.contains(&place), "{found}");
+        assert!(found.contains("\"owner\":\"actor:Worker\""), "{found}");
+    }
+    let mail = of_kind(&facts, "binding");
+    assert_eq!(mail.len(), 1);
+    assert!(mail[0].contains(r#""type":"bool","mutable":false,"role":"mail""#));
+
+    let dir = dir("failing-map", source);
+    for command in [
+        "emit-coverage-nominal-object-v1",
+        "emit-profile-nominal-object-v1",
+    ] {
+        let out = compiler(&dir, &[command, "p.atto", "p.atto", "m"]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(error.contains("E_COVERAGE_UNSUPPORTED"), "{error}");
+        assert!(!dir.0.join("m").exists());
+    }
 }
 
 /// A `for ... of` loop takes a guard number (atto.tool-hooks.v1), and coverage
