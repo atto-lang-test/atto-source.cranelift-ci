@@ -70,7 +70,7 @@ mod mail;
 mod migration;
 #[path = "nominal_namespace.rs"]
 mod namespace;
-pub(crate) use namespace::shared_names;
+pub(crate) use namespace::{published_names, shared_names};
 #[path = "nominal_stream.rs"]
 mod stream;
 #[path = "nominal_targets.rs"]
@@ -606,6 +606,11 @@ struct RawUnit {
     named: namespace::Named,
     /// What the file publishes from other files.
     reexports: Vec<export::Reexport>,
+    /// An imported namespace, which holds only names that its importer may use:
+    /// declarations of files in `named`, and no own ones.
+    facade: bool,
+    /// The words of the source, until its imports are bound.
+    words: HashSet<String>,
     provider: Option<cli::Provider>,
     uses_http: bool,
 }
@@ -628,6 +633,7 @@ fn binary_rank(op: &str) -> Option<u8> {
     })
 }
 struct Parser {
+    words: HashSet<String>,
     tokens: Vec<String>,
     at: usize,
     /// Names that the bodies parsed so far return or take.
@@ -676,6 +682,7 @@ impl Parser {
         imports: &'a [LinkedUnit],
         shared: impl Iterator<Item = &'a str>,
     ) -> Result<Self, String> {
+        let members = namespace::members(imports);
         let modules = imports
             .iter()
             .filter(|unit| {
@@ -685,9 +692,24 @@ impl Parser {
                 )
             })
             .map(|unit| unit.local_name.as_str())
-            .chain(shared);
+            .chain(shared)
+            .map(str::to_owned)
+            .chain(members);
+        let modules: Vec<String> = modules.collect();
+        let modules = modules.iter().map(String::as_str);
+        let tokens = lex(source)?;
+        // Only a namespace import asks which of its names the file uses.
+        let namespaces = imports
+            .iter()
+            .any(|unit| unit.kind == LinkedImportKind::Namespace);
+        let words = if namespaces {
+            namespace::words(&tokens)
+        } else {
+            HashSet::new()
+        };
         Ok(Self {
-            tokens: crate::module_names::normalize(lex(source)?, modules).map_err(error)?,
+            words,
+            tokens: crate::module_names::normalize(tokens, modules).map_err(error)?,
             at: 0,
             guard_binding: None,
             targets: Vec::new(),
@@ -2959,6 +2981,8 @@ impl Parser {
             imports: HashMap::new(),
             named: namespace::Named::default(),
             reexports,
+            facade: false,
+            words: std::mem::take(&mut self.words),
             provider: None,
         };
         unit.apply(&exports)?;
@@ -2976,6 +3000,7 @@ impl Parser {
         {
             let mut library = unit.file_modules.remove(0);
             library.namespace = unit.namespace;
+            library.words = unit.words;
             return Ok(library);
         }
         Ok(unit)
@@ -3203,11 +3228,6 @@ impl ModuleGraph {
             return Ok(());
         }
         if unit.kind != LinkedImportKind::Module {
-            if unit.kind == LinkedImportKind::Namespace && modules {
-                return Err(error(
-                    "a file that declares modules cannot be imported as a namespace yet",
-                ));
-            }
             if unit.kind != LinkedImportKind::Namespace {
                 return match unit.expected_namespace.as_deref() {
                     Some(expected) => Self::check_namespace(parsed, expected),
@@ -3253,7 +3273,14 @@ impl ModuleGraph {
     }
     /// Loads the files that `user` imports and binds the local names.
     fn bind_imports(&mut self, user: &mut RawUnit, imports: &[LinkedUnit]) -> Result<(), String> {
+        let words = std::mem::take(&mut user.words);
         for unit in imports {
+            if unit.kind == LinkedImportKind::Namespace && unit.package_namespace() {
+                let files = unit.imports.iter().map(|file| self.imported(file));
+                let files = files.collect::<Result<Vec<_>, _>>()?;
+                self.bind_namespace(user, unit, &files, &words)?;
+                continue;
+            }
             let index = self.imported(unit)?;
             let local = unit.local_name.clone();
             if let Some(line) = local.strip_prefix("$export") {
@@ -3274,6 +3301,10 @@ impl ModuleGraph {
             // No import can spell the name of a file loaded for its namespace.
             if !local.starts_with('$') {
                 self.bound.insert(index);
+                if unit.kind == LinkedImportKind::Namespace && self.needs_facade(index) {
+                    self.bind_namespace(user, unit, &[index], &words)?;
+                    continue;
+                }
             }
             if user.imports.insert(local, index).is_some() {
                 return Err(error("duplicate module binding"));
@@ -6906,7 +6937,7 @@ impl<'d> Checker<'d> {
             && (self.signature.copy
                 || matches!(
                     binding.ty,
-                    Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_)
+                    Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_)
                 ))
         {
             if self
@@ -7339,6 +7370,18 @@ impl<'d> Checker<'d> {
         })
     }
 
+    /// Whether an expression gives a loan, also as an arm of a conditional or a match.
+    /// A guard gives out copies only, even of a type for which a loan would be a copy.
+    fn writes_loan(expr: &Expr) -> bool {
+        match expr {
+            Expr::Prefix(op, _) => matches!(op.as_str(), "borrow!" | "borrow! mut"),
+            Expr::Choose(_, yes, no) => Self::writes_loan(yes) || Self::writes_loan(no),
+            Expr::Match(_, _, arms) => arms.iter().any(|(_, arm)| Self::writes_loan(arm)),
+            Expr::Cover(_, value) => Self::writes_loan(value),
+            _ => false,
+        }
+    }
+
     fn lower_state_guard(
         &mut self,
         scope: &mut Scope,
@@ -7362,6 +7405,9 @@ impl<'d> Checker<'d> {
         }
         if self.signature.actor.is_none() {
             return Err(error("state guard outside actor"));
+        }
+        if result.is_some_and(Self::writes_loan) {
+            return Err(error("critical state arm cannot leak borrowed state"));
         }
         let effects = self.state_effects();
         if (write && !effects.1) || (!write && !effects.0) {
