@@ -5486,7 +5486,9 @@ impl<'d> Checker<'d> {
             ));
         }
         let lent = match arg {
-            Expr::Name(_) | Expr::Member(..) | Expr::Index(..) => true,
+            // `None` is a fresh value that only looks like a name.
+            Expr::Name(name) => name != "None",
+            Expr::Member(..) | Expr::Index(..) => true,
             Expr::Prefix(op, _) => op == "borrow!",
             _ => false,
         };
