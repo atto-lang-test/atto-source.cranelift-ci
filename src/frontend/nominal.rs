@@ -5872,6 +5872,7 @@ impl Declarations {
                 }
             }
         }
+        result.refuse_kept_handles()?;
         result.infer_kept_parameters();
         result.infer_receivers();
         result.check_implementations()?;
@@ -5971,6 +5972,7 @@ impl Declarations {
             let checks = |owned: HashSet<usize>| {
                 let mut checker = Checker::new(self, signature);
                 checker.owned_parameters = owned;
+                checker.inferring = true;
                 if signature.implicit_receiver {
                     checker.receiver_effects = Some(ReceiverEffects::default());
                 }
@@ -6156,6 +6158,8 @@ struct Checker<'a> {
     /// Parameters to read as owned, only while `infer_kept_parameters` reads
     /// the body.
     owned_parameters: HashSet<usize>,
+    /// Which parameters a callee keeps is not known yet.
+    inferring: bool,
     /// The statement being checked, if the source has a plan.
     site: Option<u32>,
 }
@@ -6220,6 +6224,7 @@ impl<'d> Checker<'d> {
             checked_rows: HashSet::new(),
             receiver_effects: None,
             owned_parameters: HashSet::new(),
+            inferring: false,
             site: None,
         }
     }
@@ -6394,6 +6399,9 @@ impl<'d> Checker<'d> {
             return Err(error(
                 "E_BORROW: take! requires a consuming formal, not a read or write loan; declare the parameter mut or rebind",
             ));
+        }
+        if loan == Loan::Take && formal.loan != Loan::Take {
+            self.require_kept(formal)?;
         }
         let lent = match arg {
             // `None` is a fresh value that only looks like a name.
@@ -9535,6 +9543,7 @@ impl<'d> Checker<'d> {
         let ty = signature.result;
         if signature.suspends {
             if !immediately_awaited {
+                self.require_awaited(&signature, ty)?;
                 Self::no_rows(&actuals)?;
                 if let Some(audit) = &mut self.audit {
                     audit.unsupported("kept suspending call outside observed ownership profile");

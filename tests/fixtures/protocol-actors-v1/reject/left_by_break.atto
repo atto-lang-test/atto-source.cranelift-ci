@@ -33,9 +33,9 @@ define actor Counter implements Counting as
   }
 end
 susp fnc talk(): Result<int, RequestError> {
-  for (let int i = 0; i < 3; set i <- i + 1) {
+  for (let int i = 0; i < 2; set i <- i + 1) {
     val idle = await spawn Counter();
-    if i == 1 do break; fi
+    if i == 0 do break; fi
     idle.abort_protocol();
   }
   return Ok(42);

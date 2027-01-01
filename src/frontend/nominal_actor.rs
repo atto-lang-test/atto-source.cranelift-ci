@@ -826,6 +826,7 @@ impl Checker<'_> {
             checked_rows: HashSet::new(),
             receiver_effects: None,
             owned_parameters: HashSet::new(),
+            inferring: false,
             site: self.site,
         };
         let (mut instructions, returned) = inner.statements(&mut task_scope, body)?;

@@ -1,4 +1,4 @@
-// expect: E_
+// expect: must be deeply immutable
 define protocol Counting as
   initial Idle
   state Idle as

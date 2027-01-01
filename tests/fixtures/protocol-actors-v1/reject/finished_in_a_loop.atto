@@ -1,4 +1,4 @@
-// expect: E_
+// expect: loop-carried owner move
 define protocol Counting as
   initial Idle
   state Idle as

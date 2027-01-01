@@ -526,6 +526,31 @@ impl Declarations {
             _ => None,
         }
     }
+    /// No object keeps a handle, also not through a type parameter or a name
+    /// for its type.
+    pub(super) fn refuse_kept_handles(&self) -> Result<(), String> {
+        let handle = |ty: Ty| {
+            self.must_use(ty)
+                .is_some_and(|unused| unused.starts_with("E_PROTOCOL"))
+        };
+        for (id, class) in self.classes.iter().enumerate() {
+            if self.protocol_class(Ty::Class(id)).is_none()
+                && let Some(field) = class.fields.iter().find(|field| handle(field.ty))
+            {
+                return Err(refuse(
+                    "HANDLE",
+                    format!(
+                        "field {} of {} cannot keep a handle",
+                        field.name, class.name
+                    ),
+                ));
+            }
+        }
+        if (0..self.enums.len()).any(|id| self.enum_fields(id).any(handle)) {
+            return Err(refuse("HANDLE", "an enum cannot keep a handle"));
+        }
+        Ok(())
+    }
     /// Why a handle or the result of a step cannot be dropped.
     pub(super) fn unfinished(&self, ty: Ty) -> Option<&'static str> {
         Some(match self.protocol_class(ty)? {
@@ -547,6 +572,31 @@ impl Checker<'_> {
             step.is_some() && handle == Some((actor, state, None))
         });
         (!finishes).then_some(unused)
+    }
+    /// A function that only looks at the value it is given would lose it.
+    pub(super) fn require_kept(&self, formal: &Formal) -> Result<(), String> {
+        match self.declarations.must_use(formal.ty) {
+            Some(unused) if !self.inferring && !formal.name.starts_with('$') => {
+                Err(error(format!(
+                    "{unused}, and the body does not keep parameter {}",
+                    formal.name
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+    /// A kept call that nobody awaits never runs, and its arguments are lost.
+    pub(super) fn require_awaited(&self, called: &Signature, result: Ty) -> Result<(), String> {
+        let lost = called.params.iter().find_map(|formal| {
+            let unused = self.declarations.must_use(formal.ty)?;
+            (formal.loan == Loan::Take).then_some((unused, &formal.name))
+        });
+        match lost {
+            Some((unused, name)) if self.declarations.must_use(result).is_none() => Err(error(
+                format!("{unused}: await the call that takes parameter {name} where it is made"),
+            )),
+            _ => Ok(()),
+        }
     }
     /// Only its start function spawns an actor with a protocol. Another file
     /// would get an `ActorRef`, and could send without a handle.

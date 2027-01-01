@@ -1,4 +1,4 @@
-// expect: E_
+// expect: object copy requires
 define protocol Counting as
   initial Idle
   state Idle as

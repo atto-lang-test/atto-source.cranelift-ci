@@ -1,4 +1,4 @@
-// expect: E_
+// expect: nonexhaustive actor message match
 define protocol Counting as
   initial Idle
   state Idle as
