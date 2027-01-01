@@ -51,7 +51,7 @@ fn a_failed_check_stops_construction() {
 fn an_unfinished_or_escaping_object_is_rejected() {
     let class = |fields: &str, body: &str| {
         format!(
-            "fnc eat(take! C c): int {{ return 1; }}
+            "fnc eat(rebind C c): int {{ return 1; }}
              define class C as {fields} pub constructor(int n) {{ {body} }}
              pub bump(mut self)(): void {{ self.b = self.b + 1; return; }} end
              pub fnc main(): int {{ val c = new C(1); return c.b; }}"

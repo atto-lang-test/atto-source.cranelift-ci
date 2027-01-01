@@ -648,6 +648,22 @@ fn is_minimum_magnitude(token: &str) -> bool {
             .is_ok_and(|digits| digits.parse() == Ok(i64::MIN.unsigned_abs()))
 }
 
+/// The ownership operator that starts here, and the declaration to write in its
+/// place on a parameter. Operators are written at call sites only (atto-spec,
+/// decision of 2026-12-31).
+fn signature_operator(token: &str, next: Option<&str>) -> Option<(&'static str, &'static str)> {
+    const TAKEN: &str = "'rebind T x', or 'mut T x' to write through it";
+    Some(match (token, next) {
+        ("borrow!", Some("mut")) => ("borrow! mut", "'mut T x'"),
+        ("borrow!", _) => ("borrow!", "'T x'"),
+        ("take!", _) => ("take!", TAKEN),
+        ("move", Some("!")) => ("move!", TAKEN),
+        ("share!", _) => ("share!", "'Shared<T> x'"),
+        ("copy!", _) => ("copy!", "'T x' and copy at the call"),
+        ("copy!!", _) => ("copy!!", "'T x' and copy at the call"),
+        _ => return None,
+    })
+}
 impl Parser {
     fn new(source: &str, imports: &[LinkedUnit]) -> Result<Self, String> {
         Self::with_modules(source, imports, std::iter::empty())
@@ -867,17 +883,16 @@ impl Parser {
             lifetime: None,
         })
     }
-    /// `Type name` or `name: Type`. Both declare the same parameter. An owned
-    /// one may also be written `Type mut name`.
-    fn typed_name(&mut self, owned: bool) -> Result<(TypeSyntax, String), String> {
+    /// `Type name` or `name: Type`. Both declare the same parameter.
+    fn typed_name(&mut self) -> Result<(TypeSyntax, String), String> {
         if self.tokens.get(self.at + 1).is_some_and(|next| next == ":") {
             let name = self.name()?;
             self.need(":")?;
             return Ok((self.ty(0)?, name));
         }
         let ty = self.ty(0)?;
-        if self.eat("mut") && !owned {
-            return Err(error("post-type mut requires explicit owned formal"));
+        if self.peek() == "mut" {
+            return Err(error("write mut before the parameter type"));
         }
         Ok((ty, self.name()?))
     }
@@ -919,25 +934,20 @@ impl Parser {
                     && token(self, 1) != Some(":")
                     && !matches!(token(self, 2), Some("," | ")") | None);
                 self.at += usize::from(rebind);
-                let loan = if self.eat("borrow!") {
-                    if self.eat("mut") {
-                        Loan::BorrowMut
-                    } else {
-                        Loan::Borrow
-                    }
-                } else if self.eat("mut") {
+                // `take! T x`, `take! x: T` and `x: take! T`.
+                let typed = 2 * usize::from(token(self, 1) == Some(":"));
+                let at = token(self, typed).unwrap_or_default();
+                if let Some((operator, instead)) = signature_operator(at, token(self, typed + 1)) {
+                    return Err(error(format!(
+                        "E_SIGNATURE: {operator} belongs at the call, not on a parameter; write {instead}"
+                    )));
+                }
+                let loan = if self.eat("mut") {
                     Loan::BorrowMut
-                } else if self.eat("take!") {
-                    Loan::Take
                 } else {
                     Loan::Default
                 };
-                if rebind && matches!(loan, Loan::Borrow | Loan::Take) {
-                    return Err(error(
-                        "an ownership operator belongs at the call, not in a rebind parameter",
-                    ));
-                }
-                let (ty, name) = self.typed_name(loan == Loan::Take)?;
+                let (ty, name) = self.typed_name()?;
                 params.push(Parameter {
                     name,
                     ty,
@@ -4875,7 +4885,7 @@ impl Declarations {
     fn formal(param: Parameter, ty: Ty, copy: bool) -> Option<Formal> {
         let mut declared = param.loan;
         if !ty.owner() {
-            // `take! T value` and `mut T value` take a copy of a scalar.
+            // `rebind T value` and `mut T value` take a copy of a scalar.
             if declared != Loan::Default && !(copy && declared != Loan::Borrow) {
                 return None;
             }
@@ -6392,11 +6402,6 @@ impl<'d> Checker<'d> {
             let formal = &formals[slot];
             let before = self.suspension_count;
             let loan = formal.loan_for(arg);
-            if loan != formal.loan
-                && let Some(audit) = &mut self.audit
-            {
-                audit.unsupported("transfer into a parameter that only borrows");
-            }
             let value = self.call_argument(scope, arg, formal, synchronous)?;
             if prior_loan && before != self.suspension_count {
                 return Err(error(
@@ -6439,6 +6444,13 @@ impl<'d> Checker<'d> {
         {
             return Err(error("duplicate, shadowed or excessive local"));
         }
+        // A local that holds a socket owns it, so it may read and write. A
+        // parameter does what its signature says.
+        let flavor = if ty.nio_capability() && self.locals >= self.signature.params.len() {
+            BindingFlavor::MutableValue
+        } else {
+            flavor
+        };
         let index = self.locals;
         self.locals += 1;
         self.local_types.push(ty);
@@ -11413,11 +11425,11 @@ mod library_checks {
             await process.sleep_async(10);
             return p.value;
           }
-          susp fnc take_later(take! Parcel p): int {
+          susp fnc take_later(rebind Parcel p): int {
             await process.sleep_async(10);
             return p.value;
           }
-          fnc combine(borrow! Parcel p, int n): int { return p.value + n; }
+          fnc combine(Parcel p, int n): int { return p.value + n; }
         "#;
         let main = |body: &str| format!("{decl} pub susp fnc main(): int {{ {body} }}");
         for body in [
@@ -11556,7 +11568,7 @@ mod library_checks {
         let report = |body: &str| {
             borrow_report(
                 &format!(
-                    "define class Parcel as pub val int value; end fnc eat(take! Parcel p): int {{ return p.value; }} fnc risky(): int {{ throw! new Error(\"x\"); }} pub susp fnc main(): int {{ {body} }}"
+                    "define class Parcel as pub val int value; end fnc eat(rebind Parcel p): int {{ return p.value; }} fnc risky(): int {{ throw! new Error(\"x\"); }} pub susp fnc main(): int {{ {body} }}"
                 ),
                 "source.atto",
                 &"a".repeat(64),
@@ -11592,7 +11604,7 @@ mod library_checks {
     #[test]
     fn borrow_report_drops_condition_moves_on_both_arms() {
         let report = borrow_report(
-            "define class Parcel as pub val int value; end fnc eat(take! Parcel p): bool { return p.value eq 21; } pub fnc main(): int { val p = new Parcel(21); if eat(take! p) do return 42; fi return 0; }",
+            "define class Parcel as pub val int value; end fnc eat(rebind Parcel p): bool { return p.value eq 21; } pub fnc main(): int { val p = new Parcel(21); if eat(take! p) do return 42; fi return 0; }",
             "source.atto",
             &"a".repeat(64),
             &"b".repeat(40),
@@ -11795,7 +11807,7 @@ mod library_checks {
             define class Item as pub val int value; end
             fnc combine(int first, int second): int { return first*10+second; }
             fnc read(Item first, Item second): int { return first.value+second.value; }
-            fnc consume(take! Item first, Item second): int { return first.value+second.value; }
+            fnc consume(rebind Item first, Item second): int { return first.value+second.value; }
         "#;
         let source = |body: &str| format!("{declarations} pub fnc main(): int {{ {body} }}");
         for body in [
@@ -12115,11 +12127,11 @@ mod library_checks {
             set target.value <- 42;
             return;
           }
-          fnc inspect(borrow! Cell target): int { return target.value; }
-          fnc conflict(mut Cell target, borrow! Cell other): int {
+          fnc inspect(Cell target): int { return target.value; }
+          fnc conflict(mut Cell target, Cell other): int {
             return target.value + other.value;
           }
-          fnc reverse(borrow! Cell other, mut Cell target): int {
+          fnc reverse(Cell other, mut Cell target): int {
             return target.value + other.value;
           }
         "#;
@@ -12231,7 +12243,7 @@ mod library_checks {
         assert!(diagnostic.contains("E_OWNERSHIP"), "{diagnostic}");
         let independent_future = format!(
             r#"{declarations}
-              fnc response(mut Cell target, take! HttpExchange mut exchange): Future<void> {{
+              fnc response(mut Cell target, rebind mut HttpExchange exchange): Future<void> {{
                 set target.value <- 42;
                 return exchange.respond(200, "text/plain", "ok");
               }}
@@ -12461,11 +12473,70 @@ pub susp fnc main() -> int {
         }
         assert!(
             check(
-                "susp fnc bad(borrow! NioReader input): void { await input.close_async(); }",
+                "susp fnc bad(NioReader input): void { await input.close_async(); }",
                 &[]
             )
             .is_err()
         );
+    }
+    #[test]
+    fn reading_or_writing_a_socket_parameter_needs_mut() {
+        let read = "val b = await input.read_owned_bytes_async(8); b.close();";
+        let write = "await output.write_owned_bytes_async(Bytes.empty());";
+        let both =
+            "val b = await c.read_owned_bytes_async(8); await c.write_owned_bytes_async(take! b);";
+        let close = |name: &str| format!("await {name}.close_async();");
+        let split = "val (input, output) = c.split();";
+        let in_task = format!(
+            "val t = task<int> {{ {read} {} return 0; }}; await t;",
+            close("input")
+        );
+        let cases = [
+            ("NioReader input", format!("{read} {}", close("input"))),
+            ("NioWriter output", format!("{write} {}", close("output"))),
+            ("NioConnection c", format!("{both} {}", close("c"))),
+            ("NioReader input", in_task),
+        ];
+        for (parameter, body) in &cases {
+            let source =
+                |mode: &str| format!("susp fnc use_it({mode} {parameter}): void {{ {body} }}");
+            let accepted = check(&source("mut"), &[]);
+            assert!(accepted.is_ok(), "{body}: {accepted:?}");
+            let refused = check(&source("rebind"), &[]).unwrap_err();
+            assert!(refused.contains("E_MUTABILITY"), "{body}: {refused}");
+        }
+        // Closing and splitting consume the socket, so `rebind` is enough. The
+        // halves of a split and an accepted connection are locals that own them.
+        let halves = format!(
+            "{split} {read} {write} {} {}",
+            close("input"),
+            close("output")
+        );
+        for (parameter, body) in [
+            ("rebind NioReader input", close("input")),
+            ("rebind NioConnection c", close("c")),
+            ("rebind NioConnection c", halves),
+        ] {
+            let source = format!("susp fnc use_it({parameter}): void {{ {body} }}");
+            assert!(
+                check(&source, &[]).is_ok(),
+                "{body}: {:?}",
+                check(&source, &[])
+            );
+        }
+        for declared in ["val", "let"] {
+            let source = format!(
+                "pub susp fnc main(): int {{ val l = await network.listen_async(\"127.0.0.1\", 0);
+                 {declared} c = await l.accept_async(); {both} {} {} return 0; }}",
+                close("c"),
+                close("l")
+            );
+            assert!(
+                check(&source, &[]).is_ok(),
+                "{declared}: {:?}",
+                check(&source, &[])
+            );
+        }
     }
     #[test]
     fn explicit_shared_val_loans_keep_rooted_read_only_permission() {
