@@ -194,14 +194,14 @@ fn a_nested_payload_can_be_matched_passed_and_returned() {
 const BOX: &str = "
 define pub class Packet as
   pub val Array<int> data;
-  pub constructor(take! Array<int> data) { self.data = take! data; }
+  pub constructor(rebind Array<int> data) { self.data = take! data; }
 end
 fnc filled(int count): Array<int> {
   let mut Array<int> made = new Array<int>();
   for (let int i = 0; i < count; set i <- i + 1) { made.add(i + 5); }
   return take! made;
 }
-fnc keep(take! Option<Array<int>> gone): int { return 0; }
+fnc keep(rebind Option<Array<int>> gone): int { return 0; }
 ";
 
 #[test]
