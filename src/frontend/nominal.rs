@@ -10217,7 +10217,6 @@ impl<'d> Checker<'d> {
                     };
                     if let Some(audit) = &mut self.audit
                         && access == Access::Own
-                        && !shared
                         && let Value::Local(source) = &value.value
                     {
                         audit.next_bind_from = Some(*source);

@@ -25,7 +25,7 @@ fnc compose<A, B, C>(rebind (fnc(B) => C) outer, rebind (fnc(A) => B) inner): (f
 }
 fnc each(Array<int> items, (fnc(int) => int) f): int {
   let int sum = 0;
-  for (val int item of items) { sum = sum + f(item); }
+  for (const item of items) { sum = sum + f(item); }
   return sum;
 }
 fnc longer(String name): fnc(String) => int { return |String word| -> word.length + name.length; }
