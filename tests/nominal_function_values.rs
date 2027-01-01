@@ -104,7 +104,7 @@ fn a_kept_function_is_given_away() {
 /// A function value never changes, so a function may return one that it only borrows.
 /// The lender keeps its own, and both names may be called.
 #[test]
-fn a_borrowed_function_can_be_returned() {
+fn an_owned_function_can_be_returned() {
     for ty in [
         "fnc(int, int) => int",
         "fnc(int, int) -> int",
@@ -120,8 +120,8 @@ fn a_borrowed_function_can_be_returned() {
     ] {
         let source = format!(
             "fnc add(int a, int b): int {{ return a * 10 + b; }}
-             fnc keep({ty} f): fnc(int, int) => int {{ return f; }}
-             fnc pick(bool first, {ty} f, {ty} g): fnc(int, int) => int {{
+             fnc keep(rebind ({ty}) f): fnc(int, int) => int {{ return f; }}
+             fnc pick(bool first, rebind ({ty}) f, rebind ({ty}) g): fnc(int, int) => int {{
                if first do return f; fi
                return g;
              }}
@@ -129,8 +129,9 @@ fn a_borrowed_function_can_be_returned() {
                val int k = 2;
                val {ty} f = keep(add);
                val {ty} g = |a, b| -> a * k + b;
-               val {ty} h = pick(false, f, g);
-               if pick(true, f, g)(1, 2) != 12 || g(20, 1) != 41 do return 0; fi
+               if f(1, 2) != 12 || g(20, 1) != 41 do return 0; fi
+               val {ty} h = pick(false, take! f, take! g);
+               if pick(true, add, |a, b| -> 0)(1, 2) != 12 do return 0; fi
                return h(20, 2);
              }}"
         );
@@ -265,6 +266,7 @@ fn a_function_value_has_one_owner() {
     define class Shelf as pub let int n; pub constructor(int n) { self.n = n; } pub fnc grow(): void { self.n = self.n + 1; } end
     fnc keep(rebind Shelf shelf): int { return shelf.n; }";
     let f = "val fnc(int) => int f = |x| -> x;";
+    let mut wrong = Vec::new();
     let shelf = "val shelf = new Shelf(1);";
     for (name, before, body, expected) in [
         (
@@ -376,6 +378,24 @@ fn a_function_value_has_one_owner() {
             "Shared",
         ),
         (
+            "a channel of an object with a function",
+            "",
+            "val c = Channel<Button>.bounded(1); return 1;".into(),
+            "Sendable",
+        ),
+        (
+            "a task that gives an Option with a function",
+            "susp fnc t(): int { val x = task { val Option<fnc(int) => int> o = Some(|int n| -> n); ^ o; }; return 1; }",
+            "return 1;".into(),
+            "Sendable",
+        ),
+        (
+            "actor state with a function inside",
+            "define actor Worker as let Option<fnc(int) => int> f = None; receive(ActorMail<int> mail): void { } end",
+            "return 1;".into(),
+            "E_",
+        ),
+        (
             "a message with a function inside",
             "define class Job as pub val (fnc(int) => int) f; pub constructor() { self.f = |x| -> x; } end
              define actor Worker as receive(ActorMail<Job> mail): void { } end",
@@ -384,10 +404,15 @@ fn a_function_value_has_one_owner() {
         ),
     ] {
         let source = format!("{button}\n{before}\npub fnc main(): int {{ {body} }}");
-        let error = compile(&source).expect_err(name);
-        assert!(error.contains(expected), "{name}: {error}");
-        assert!(!error.contains("panicked"), "{name}: {error}");
+        match compile(&source) {
+            Ok(_) => wrong.push(format!("{name}: accepted")),
+            Err(error) if !error.contains(expected) || error.contains("panicked") => {
+                wrong.push(format!("{name}: {error}"));
+            }
+            Err(_) => {}
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A stored row can lend its fields and its methods to a function value, but not
@@ -467,7 +492,7 @@ fn coverage_and_index_refuse_a_lambda_and_take_a_named_function() {
 }
 
 #[test]
-fn a_second_name_shares_a_function() {
+fn a_second_name_borrows_a_function() {
     let source = "
         fnc keep(rebind (fnc(int) => int) f): (fnc(int) => int) { return take! f; }
         fnc both((fnc(int) => int) f): int { val g = f; val h = g; return g(1) + h(2) + f(3); }
@@ -475,8 +500,36 @@ fn a_second_name_shares_a_function() {
           val int k = 10;
           val (fnc(int) => int) a = |int x| -> x + k;
           val b = a;
+          val first = b(1) + both(b);
           val c = keep(take! a);
-          return b(1) + c(1) + both(b) - 16;
+          return first + c(1);
         }";
-    assert_eq!(run(source), Some(11 + 11 + 36 - 16));
+    assert_eq!(run(source), Some(11 + 36 + 11));
+}
+
+/// The suite stored-function-values-v1 of atto-platform-conformance, without its
+/// `print("ran")`, which the small host here does not have.
+#[test]
+fn the_conformance_programs_give_their_answer() {
+    let folder = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/stored-function-values-v1"
+    );
+    let mut counts = [0, 0];
+    for file in fs::read_dir(folder).unwrap() {
+        let path = file.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let source = fs::read_to_string(&path).unwrap();
+        let source = source.replace("print(\"ran\");", "");
+        let refused = name.starts_with("reject-");
+        counts[usize::from(refused)] += 1;
+        if refused {
+            let error = compile(&source).expect_err(name);
+            assert!(!error.contains("panicked"), "{name}: {error}");
+            println!("{name}: {error}");
+        } else {
+            assert_eq!(run(&source), Some(42), "{name}");
+        }
+    }
+    assert_eq!(counts, [6, 10]);
 }
