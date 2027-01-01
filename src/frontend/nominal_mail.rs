@@ -1036,7 +1036,23 @@ impl Checker<'_> {
         let mut all_return = true;
         let mut continuing: Option<Scope> = None;
         let mut ends = Vec::new();
+        let (mut left, mut audit_ends) = (arms.len(), Vec::new());
+        if let Some(audit) = &mut self.audit {
+            audit.statement_end();
+        }
         for (condition, bindings, body) in arms.into_iter().rev() {
+            left -= 1;
+            // One of the arms runs, so the last one needs no branch of its own.
+            let other = self.audit.as_mut().filter(|_| left > 0).map(|audit| {
+                let (arm, other) = audit.split();
+                audit.enter(arm);
+                other
+            });
+            if let Some(audit) = &mut self.audit
+                && bindings.iter().any(|(ty, _, _)| ty.owner())
+            {
+                audit.unsupported("match on an owned part outside bounded ownership observation");
+            }
             let mut arm_scope = scope.clone();
             let mut selected = Vec::new();
             let payload = self.locals;
@@ -1071,6 +1087,12 @@ impl Checker<'_> {
                 ));
             }
             self.state_taken = taken;
+            if let Some(audit) = &mut self.audit {
+                audit_ends.push(audit.leave_branch(&arm_scope, scope));
+                if let Some(other) = other {
+                    audit.enter(other);
+                }
+            }
             selected.extend(body);
             all_return &= returned;
             if !returned {
@@ -1082,6 +1104,9 @@ impl Checker<'_> {
                 continuing = Some(arm_scope);
             }
             chain = vec![Instruction::If(condition, selected, chain)];
+        }
+        if let Some(audit) = &mut self.audit {
+            audit.join_all(&audit_ends);
         }
         Self::join_arms(scope, ends.into_iter());
         code.extend(chain);
