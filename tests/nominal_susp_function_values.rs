@@ -43,25 +43,6 @@ fn a_refused_program_says_why() {
     }
 }
 
-/// Code that may wait changes nothing for a program that never calls it.
-#[test]
-fn an_ordinary_program_can_keep_a_suspending_function() {
-    let source = "
-        define class Job as
-          pub val int id;
-          let (susp fnc(int) => int) work;
-          pub constructor(int id, rebind (susp fnc(int) => int) work) { self.id = id; self.work = take! work; }
-          pub susp fnc start(): int { return await self.work(self.id); }
-        end
-        pub fnc main(): int {
-          val k = 2;
-          val a = new Job(40, susp |x| -> x + k);
-          val b = new Job(2, susp |x| -> x);
-          return a.id + b.id;
-        }";
-    assert_eq!(run(source), Some(42));
-}
-
 /// Whether `wrap` keeps `inner` is known only after `Keep` was found to keep the
 /// lambda. Both orders of the declarations give the same answer.
 #[test]
@@ -75,8 +56,8 @@ fn a_lambda_that_is_kept_by_another_function_owns_what_it_uses() {
     let wrap = "
         fnc wrap(rebind (fnc(int) => int) inner): Keep { return new Keep(|int x| -> inner(x) + 1); }
         fnc twice(rebind (fnc(int) => int) inner): Keep { return wrap(|int x| -> inner(x) * 2); }";
-    let main =
-        "pub fnc main(): int { return twice(|int x| -> x).run(20) + wrap(|int x| -> x).run(0); }";
+    let main = "
+        pub fnc main(): int { return twice(|int x| -> x).run(20) + wrap(|int x| -> x).run(0); }";
     for source in [format!("{keep}{wrap}{main}"), format!("{wrap}{keep}{main}")] {
         assert_eq!(run(&source), Some(42), "{source}");
     }

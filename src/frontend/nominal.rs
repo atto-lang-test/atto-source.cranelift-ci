@@ -11550,8 +11550,9 @@ fn checked_units(
     // names a CLI operation.
     if root_suspends && !uses_http {
         uses_cli = true;
-        uses_text = true;
     }
+    // Errors that pass an `await` have a text, also when `main` is ordinary.
+    uses_text |= uses_cli;
     // A function joins the tasks it started before it returns. That scope is
     // part of the typed task runtime, which also carries array access.
     if functions
