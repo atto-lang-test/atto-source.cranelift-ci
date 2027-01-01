@@ -814,7 +814,6 @@ impl Checker<'_> {
             handler_needs: Default::default(),
             cleanup_suspends: true,
             uses_cleanup: false,
-            uses_task_scopes: false,
             in_cleanup: false,
             loan_control_depth: 0,
             temporary_loans: HashSet::new(),

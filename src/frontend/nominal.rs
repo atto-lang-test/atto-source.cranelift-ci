@@ -430,6 +430,8 @@ enum Expr {
     Caught(String, Option<TypeSyntax>),
     /// The value of a match arm, after its coverage counter.
     Cover(u32, Box<Expr>),
+    /// The value of an `if` arm, after the arm's own bindings and discarded values.
+    Arm(Vec<Stmt>, Box<Expr>),
 }
 /// Hosted migration profile: selection is resolved authority, not a value
 /// that the guest can fabricate or send through a DATA channel.
@@ -1532,12 +1534,12 @@ impl Parser {
             condition = Expr::Prefix("!".into(), Box::new(condition));
         }
         self.need("then")?;
-        let yes = self.expr(0, depth + 1)?;
+        let yes = self.value_arm(depth + 1)?;
         let no = if self.eat("elif") {
             self.value_if(false, depth + 1)?
         } else {
             self.need("else")?;
-            let no = self.expr(0, depth + 1)?;
+            let no = self.value_arm(depth + 1)?;
             self.need("fi")?;
             no
         };
@@ -1546,6 +1548,32 @@ impl Parser {
             Box::new(yes),
             Box::new(no),
         ))
+    }
+    /// One arm of a value `if`: immutable bindings and expressions, separated by `;` or
+    /// `,`. The last expression is the value, and a `;` after it changes nothing.
+    fn value_arm(&mut self, depth: usize) -> Result<Expr, String> {
+        let mut before = Vec::new();
+        loop {
+            if before.len() >= MAX_LOCALS {
+                return Err(error("statement limit"));
+            }
+            if matches!(self.peek(), "val" | "const") {
+                before.push(self.binding_decl()?);
+                self.need(";")?;
+                continue;
+            }
+            let value = self.expr(0, depth + 1)?;
+            let comma = self.eat(",");
+            let more = comma || self.eat(";");
+            if !more || (!comma && matches!(self.peek(), "elif" | "else" | "fi")) {
+                return Ok(if before.is_empty() {
+                    value
+                } else {
+                    Expr::Arm(before, Box::new(value))
+                });
+            }
+            before.push(Stmt::Eval(value));
+        }
     }
     /// `do`, or `; do`. A semicolon can only be followed by `do`.
     fn block_do(&mut self) -> Result<bool, String> {
@@ -3828,7 +3856,6 @@ pub(crate) struct Program {
     pub(crate) uses_channel_probe: bool,
     pub(crate) uses_nio: bool,
     pub(crate) uses_cleanup: bool,
-    pub(crate) uses_task_scopes: bool,
     pub(crate) uses_pop: bool,
     pub(crate) uses_codepoints: bool,
     pub(crate) uses_double_text: bool,
@@ -6136,7 +6163,6 @@ struct Checker<'a> {
     /// False inside a cleanup that must finish without suspending.
     cleanup_suspends: bool,
     uses_cleanup: bool,
-    uses_task_scopes: bool,
     /// Inside a cleanup, which may not return from its function.
     in_cleanup: bool,
     loan_control_depth: usize,
@@ -6205,7 +6231,6 @@ impl<'d> Checker<'d> {
             handler_needs: Default::default(),
             cleanup_suspends: true,
             uses_cleanup: false,
-            uses_task_scopes: false,
             in_cleanup: false,
             loan_control_depth: 0,
             temporary_loans: HashSet::new(),
@@ -6948,7 +6973,6 @@ impl<'d> Checker<'d> {
         let open = Value::Cli(CliOp::TaskScopeOpen, Vec::new());
         result.push(Instruction::Let(handle, open));
         self.uses_cli = true;
-        self.uses_task_scopes = true;
         self.uses_arrays = true; // the typed task runtime has the scopes
         let cleanup = Cleanup {
             captures: Vec::new(),
@@ -6992,6 +7016,11 @@ impl<'d> Checker<'d> {
                 condition.clone(),
                 Box::new(self.returned(scope, yes)),
                 Box::new(self.returned(scope, no)),
+            ),
+            // An arm with its own bindings decides in its own scope.
+            Expr::Arm(before, arm) => Expr::Arm(
+                before.clone(),
+                Box::new(Expr::Prefix("return".into(), arm.clone())),
             ),
             // An arm binds names of its own, so its scope decides.
             Expr::Match(result, subject, arms) => Expr::Match(
@@ -7330,6 +7359,9 @@ impl<'d> Checker<'d> {
                 None => Ok(value),
             };
         }
+        if let Expr::Arm(before, arm) = expr {
+            return self.value_arm_block(scope, before, arm, expected);
+        }
         if let Expr::Choose(condition, yes, no) = expr
             && expected.is_some()
         {
@@ -7347,6 +7379,29 @@ impl<'d> Checker<'d> {
         } else {
             Ok(value)
         }
+    }
+    /// The arm's bindings end with the arm, so its value may not borrow from them.
+    fn value_arm_block(
+        &mut self,
+        scope: &mut Scope,
+        before: &[Stmt],
+        arm: &Expr,
+        expected: Option<Ty>,
+    ) -> Result<TypedValue, String> {
+        let mut inner = scope.clone();
+        let first = self.locals;
+        let code = self.arm_bindings(&mut inner, before, arm)?;
+        let value = self.expression_expected(&mut inner, arm, expected)?;
+        if value.root.is_some_and(|root| root >= first) {
+            return Err(error(
+                "E_LIFETIME: the value of an if arm cannot borrow a binding of that arm",
+            ));
+        }
+        Self::merge_moves(scope, &inner);
+        Ok(TypedValue {
+            value: Value::Block(code, Box::new(value.value)),
+            ..value
+        })
     }
     fn choose_expected(
         &mut self,
@@ -7844,7 +7899,9 @@ impl<'d> Checker<'d> {
             return Ok(value);
         }
         let result = match expr {
-            Expr::Match(..) => return self.expression_expected(scope, expr, None),
+            Expr::Match(..) | Expr::Arm(..) => {
+                return self.expression_expected(scope, expr, None);
+            }
             Expr::Type(_) | Expr::Generic(..) => {
                 return Err(error("a generic type is not a value"));
             }
@@ -11388,7 +11445,6 @@ fn checked_units(
     let mut uses_channel_probe = false;
     let mut uses_nio = false;
     let mut uses_cleanup = false;
-    let mut uses_task_scopes = false;
     let mut tasks = Vec::new();
     let mut lambdas = Vec::new();
     let mut uses_pop = false;
@@ -11478,7 +11534,6 @@ fn checked_units(
         uses_channel_probe |= checker.uses_channel_probe;
         uses_nio |= checker.uses_nio;
         uses_cleanup |= checker.uses_cleanup;
-        uses_task_scopes |= checker.uses_task_scopes;
         tasks.extend(checker.tasks);
         lambdas.extend(checker.lambdas);
         if let Some(task) = mail_task {
@@ -11570,7 +11625,6 @@ fn checked_units(
         uses_channel_probe,
         uses_nio,
         uses_cleanup,
-        uses_task_scopes,
         uses_pop,
         uses_codepoints,
         uses_double_text,
