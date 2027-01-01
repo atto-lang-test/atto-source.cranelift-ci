@@ -333,6 +333,8 @@ fn same_effect(expected: bool, found: bool) -> Result<(), String> {
     }
 }
 
+pub(super) const ONLY_LENT: &str =
+    "is only lent here, so a function value that is kept cannot own it";
 const STAYS_HERE: &str = "E_FUNCTION_TYPE: a function value cannot be a member of a union, actor state, or something that a message, channel, task or Future carries";
 
 /// Refuses a function where a value leaves its actor or waits for another task.
@@ -428,9 +430,9 @@ impl Declarations {
     }
     fn function_type(&self, suspends: bool, params: Vec<Ty>, result: Ty) -> Ty {
         let mut types = self.function_types.borrow_mut();
-        let known = types.iter().position(|ty| {
-            ty.suspends == suspends && ty.result == result && ty.params == params
-        });
+        let known = types
+            .iter()
+            .position(|ty| ty.suspends == suspends && ty.result == result && ty.params == params);
         Ty::Function(known.unwrap_or_else(|| {
             types.push(FunctionType {
                 suspends,
@@ -878,11 +880,13 @@ impl Checker<'_> {
             let value = self.expression_expected(scope, value, result)?;
             let result = result.unwrap_or(value.ty);
             let value = self.expect_value(value, result, result.owner())?;
-            let code = if result == Ty::Void {
-                vec![Instruction::Eval(value), Instruction::Return(None)]
+            let mut code = Vec::new();
+            let value = self.hoist_numeric_continuations(value, &mut code)?;
+            if result == Ty::Void {
+                code.extend([Instruction::Eval(value), Instruction::Return(None)]);
             } else {
-                vec![Instruction::Return(Some(value))]
-            };
+                code.push(Instruction::Return(Some(value)));
+            }
             return Ok((code, result));
         }
         let Some(result) = result else {
@@ -950,7 +954,7 @@ impl Checker<'_> {
                 self.consume(scope, &name)?.expect(ty, true)?
             } else {
                 return Err(error(format!(
-                    "E_CAPTURE: {name} is only lent here, so a function value that is kept cannot own it; take it as a rebind parameter"
+                    "E_CAPTURE: {name} {ONLY_LENT}; take it as a rebind parameter"
                 )));
             };
             captures.push(Capture { name, ty, value });

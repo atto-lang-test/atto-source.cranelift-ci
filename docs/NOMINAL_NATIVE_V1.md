@@ -165,6 +165,13 @@ type argument, and something that another lambda keeps. Every spelling of a
 function type in the spec is accepted: `fnc(A) => R`, `(A) => R`, `(A) -> R`,
 `(A). => R`, `|A|. => R` and `Fnc<R, (A)>`.
 
+With `susp` or `suspends` before it, each of them is the type of a function that may
+wait, which is another type: an ordinary function is not accepted for it, nor the
+other way round (`E_EFFECT`). `susp |x| -> await read(x)` makes such a value, and so
+does the name of a `susp fnc`. Write `await f(1)` in a function that may wait
+itself. The call borrows the value and its arguments until it ends, so the `await`
+stands directly before it. Such a lambda can start tasks.
+
 A call can name the place: `self.on_press(1)` calls the function in the field
 `on_press`, and `handlers[i](1)` calls an array element. The place is borrowed until
 the call ends. A class cannot have a method and a function field with one name.
@@ -182,7 +189,9 @@ What a lambda uses from outside is decided where it is written:
 
 A function value is one immutable record. Its schema names the compiled body, and
 its fields are the captured values. A call selects the body by schema, as an
-interface call does, so there are no function pointers and no run-time code.
+interface call does, so there are no function pointers and no run-time code. All
+calls of one suspending type go through one function that makes this choice, so the
+rest of the compiler sees an ordinary suspending call.
 
 These limits are checked and give `E_CAPTURE`, `E_BORROW` or `E_FUNCTION_TYPE`:
 
@@ -192,7 +201,7 @@ These limits are checked and give `E_CAPTURE`, `E_BORROW` or `E_FUNCTION_TYPE`:
   `InvertedArray`.
 - A function value cannot be a member of a union, or be kept in actor state.
   Messages, channels, tasks, threads and futures cannot carry one at any depth.
-- The function cannot suspend.
+- A call of a suspending function is awaited where it is written.
 - A parameter of a class type inside a function type is a read loan.
 
 Coverage and index facts refuse a program with a lambda. Passing a named function

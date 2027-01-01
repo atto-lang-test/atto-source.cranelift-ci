@@ -1739,7 +1739,9 @@ impl Parser {
             }
             Expr::Binary("+".into(), Box::new(target.clone()), Box::new(Expr::Int(1)))
         } else {
-            self.need(if arrow { "<-" } else { "=" })?;
+            if !(arrow && self.eat("<-")) {
+                self.need("=")?;
+            }
             self.expr(0, 0)?
         };
         Ok(Stmt::Set(target, value))
@@ -1836,12 +1838,17 @@ impl Parser {
                 let start = self.at;
                 let condition = self.expr(0, 0)?;
                 self.cover_guard("while", self.cover_condition(start), start);
-                if !self.block_do()? {
-                    self.need("do")?;
-                }
-                let body = self.statements(&["done"], depth + 1)?;
+                let end = if self.eat("{") {
+                    "}"
+                } else {
+                    if !self.block_do()? {
+                        self.need("do")?;
+                    }
+                    "done"
+                };
+                let body = self.statements(&[end], depth + 1)?;
                 self.cover_close();
-                self.need("done")?;
+                self.need(end)?;
                 let mut loop_body = vec![Stmt::If(
                     Expr::Prefix("!".into(), Box::new(condition)),
                     vec![Stmt::Break],
@@ -5894,12 +5901,28 @@ impl Declarations {
     /// Find the `mut` and `rebind` parameters whose body keeps the value: it
     /// checks when the value is owned, but not when it is lent. A body that
     /// fails both ways keeps the loan as written, and the ordinary check
-    /// reports the error. The answer never depends on another function, because
-    /// passing `take!` on needs an owned value however the callee uses it.
+    /// reports the error. Passing `take!` on needs an owned value however the callee
+    /// uses it, so the answer depends on another function in one case only: a
+    /// lambda borrows what it uses when the callee does not keep the lambda.
+    /// Functions with a lambda are therefore asked again after each new answer.
     fn infer_kept_parameters(&mut self) {
+        let mut ask: Vec<_> = (0..self.functions.len()).collect();
+        while !ask.is_empty() {
+            let (kept, lambdas) = self.kept_parameters(&ask);
+            for (index, position) in &kept {
+                self.functions[*index].params[*position].loan = Loan::Take;
+            }
+            ask = if kept.is_empty() { vec![] } else { lambdas };
+        }
+    }
+    /// The kept parameters of the functions in `ask`, and which of these functions
+    /// have a lambda.
+    fn kept_parameters(&mut self, ask: &[usize]) -> (Vec<(usize, usize)>, Vec<usize>) {
         let marks = self.structural_marks();
         let mut kept = Vec::new();
-        for (index, signature) in self.functions.iter().enumerate() {
+        let mut lambdas = Vec::new();
+        for &index in ask {
+            let signature = &self.functions[index];
             let open = signature
                 .params
                 .iter()
@@ -5910,20 +5933,34 @@ impl Declarations {
             if open.is_empty() || signature.actor.is_some() {
                 continue;
             }
+            let makes_lambda = Cell::new(false);
             let checks = |owned: HashSet<usize>| {
                 let mut checker = Checker::new(self, signature);
                 checker.owned_parameters = owned;
                 if signature.implicit_receiver {
                     checker.receiver_effects = Some(ReceiverEffects::default());
                 }
-                checker.callable(&mut None).is_ok()
+                let checked = checker.callable(&mut None).map(|_| ());
+                makes_lambda.set(makes_lambda.get() | !checker.lambdas.is_empty());
+                checked
             };
-            if checks(HashSet::new()) || !checks(open.iter().copied().collect()) {
+            let lent = checks(HashSet::new());
+            if makes_lambda.get() {
+                lambdas.push(index);
+            }
+            let Err(lent) = lent else {
+                continue;
+            };
+            if checks(open.iter().copied().collect()).is_err() {
+                // The body has to own them, so the error to report is the other one.
+                if lent.contains(function::ONLY_LENT) {
+                    kept.extend(open.iter().map(|position| (index, *position)));
+                }
                 continue;
             }
             for &lent in &open {
                 let others = open.iter().copied().filter(|other| *other != lent);
-                if open.len() == 1 || !checks(others.collect()) {
+                if open.len() == 1 || checks(others.collect()).is_err() {
                     kept.push((index, lent));
                 }
             }
@@ -5931,9 +5968,7 @@ impl Declarations {
         self.restore_structural(marks);
         // A row variant copies the loans of its function as well.
         self.variants = inverted::Variants::default();
-        for (index, position) in kept {
-            self.functions[index].params[position].loan = Loan::Take;
-        }
+        (kept, lambdas)
     }
     /// Whether a method may stand behind an interface parameter: it accepts
     /// every loan and every transfer that the interface accepts.
@@ -7166,9 +7201,8 @@ impl<'d> Checker<'d> {
         if field.ty.owner() {
             value.root = receiver.root;
             value.place = receiver.place;
-            value.writable = receiver.writable
-                && field.writable_ref
-                && !matches!(field.ty, Ty::Shared(_));
+            value.writable =
+                receiver.writable && field.writable_ref && !matches!(field.ty, Ty::Shared(_));
         }
         Ok(value)
     }
