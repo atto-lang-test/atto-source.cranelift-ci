@@ -37,12 +37,17 @@ mod enums;
 #[path = "nominal_function.rs"]
 mod function;
 pub(crate) use function::Targets;
+#[allow(unused_imports)] // Used by the copy in atto-source.rs.
+pub(crate) use interface::{ActorInterface, ActorKind, ActorType};
 #[path = "nominal_actor.rs"]
 mod generic_actor;
 #[path = "nominal_generics.rs"]
 mod generics;
 #[path = "nominal_held.rs"]
 mod held;
+#[allow(dead_code)]
+#[path = "nominal_interface.rs"]
+mod interface;
 #[path = "nominal_inverted.rs"]
 mod inverted;
 #[path = "nominal_mail.rs"]
@@ -3234,6 +3239,9 @@ pub(crate) struct Program {
     pub(crate) threads: Vec<ThreadEntry>,
     pub(crate) serve_callbacks: Vec<usize>,
     pub(crate) mail_actors: Vec<MailActorProgram>,
+    /// The actors another host could run, in source order.
+    #[allow(dead_code)]
+    pub(crate) actor_interfaces: Vec<ActorInterface>,
 }
 struct TypedValue {
     ty: Ty,
@@ -10120,10 +10128,12 @@ fn checked_root(
         ));
     }
     let mail_actors = declarations.mail_programs(&mail_tasks);
+    let actor_interfaces = declarations.actor_interfaces()?;
     let array_free = declarations.array_free_types();
     let threads = declarations.thread_entries.take();
     Ok(entry.map(|entry| Program {
         mail_actors,
+        actor_interfaces,
         functions,
         array_free,
         entry,
@@ -10165,6 +10175,48 @@ mod library_checks {
         return;
       }
     end"#;
+
+    #[test]
+    fn a_host_learns_the_types_an_actor_takes_keeps_and_answers() {
+        let program = parse(
+            r#"
+            define enum Job { Write { text: String }, Stop }
+            define actor Clerk as
+              let Job last = Job.Stop;
+              let Array<int> seen = new Array<int>();
+              init(String first): void { }
+              receive(ActorMail<Job | String> mail): void { }
+            end
+            define class Ask implements UnaryRequest<int> as pub val int value; end
+            define unary actor Adder receives Ask sends int as
+              receive(ActorMail<Ask> mail): int { return mail.value.value; }
+            end
+            pub fnc main(): int { return 0; }
+            "#,
+            &[],
+        )
+        .unwrap();
+        let names = |types: &[ActorType]| {
+            let names: Vec<_> = types.iter().map(|ty| ty.name.clone()).collect();
+            names.join(" ")
+        };
+        let [clerk, adder] = &program.actor_interfaces[..] else {
+            panic!("two actors")
+        };
+        assert_eq!((clerk.actor, clerk.name.as_str()), (0, "Clerk"));
+        assert!(matches!(clerk.kind, ActorKind::Mail(0)));
+        assert_eq!(names(&clerk.init), "String");
+        assert_eq!(clerk.messages.len(), 2);
+        assert!(clerk.messages[0].name.contains("Job"));
+        assert_eq!(clerk.messages[1].name, "String");
+        assert!(clerk.replies.is_empty());
+        let state: Vec<_> = clerk.state.iter().flatten().collect();
+        assert_eq!(state[0].name, clerk.messages[0].name);
+        assert_eq!(state[1].name, "[int]");
+        assert!(matches!(adder.kind, ActorKind::Request));
+        assert!(names(&adder.messages).contains("Ask"));
+        assert_eq!(names(&adder.replies), "int");
+    }
 
     #[test]
     fn spawn_supervisor_selection_is_explicit_and_authenticated() {
