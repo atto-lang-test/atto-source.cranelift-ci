@@ -355,13 +355,8 @@ pub(super) fn resolve(
     for function in &mut bodies {
         walk(&mut function.body, &mut |_, value| {
             held.extend(target(value));
-            runtime |= matches!(
-                value,
-                Value::Http(..)
-                    | Value::TaskSpawn(..)
-                    | Value::TaskSpawnV2(..)
-                    | Value::TaskSpawnV3(..)
-            );
+            // A task has a type of its own, so only a response is also a `Future`.
+            runtime |= matches!(value, Value::Http(..));
             Ok(())
         })?;
     }
