@@ -215,3 +215,43 @@ fn another_package_offers_its_namespaces() {
         assert!(error.contains(message), "{import}: {error}");
     }
 }
+
+/// The object holds the message type as text, which a hot upgrade compares.
+#[test]
+fn actors_and_their_messages_come_from_other_files() {
+    let message = "pub define enum Msg as Add { by: int }, Stop end";
+    let worker = "pub define actor Worker as
+        let int total = 0;
+        receive(ActorMail<Msg> mail): void using state.write {
+          match mail.value over
+            on Msg.Add as r -> { self.handle_state(critical-write |s| -> { s.total = s.total + r.by; }); }
+            on Msg.Stop -> { return; }
+          end
+          return;
+        }
+      end";
+    let main = "pub fnc main(): int {
+        val w = spawn Worker(); w.send(Msg.Add { by: 2 }); return 0; }";
+    let text = b"enum Msg{";
+    let contract = |object: Vec<u8>| {
+        let at = object.windows(text.len()).position(|part| part == text);
+        let rest = object[at.expect("the contract")..].iter();
+        rest.take_while(|byte| **byte != 0)
+            .copied()
+            .collect::<Vec<u8>>()
+    };
+    let one_file = compile_package(&format!("{message}\n{worker}\n{main}"), &[]).unwrap();
+    let apart = [("msg.atto", message), ("worker.atto", worker)];
+    let same_folder = compile_package(main, &apart).unwrap();
+    let imported = format!(
+        "import actor Worker from \"./worker.atto\";\nimport enum Msg from \"./msg.atto\";\n{main}"
+    );
+    let imported = compile_package(&imported, &apart).unwrap();
+    let expected = contract(one_file);
+    assert_eq!(contract(same_folder), expected);
+    assert_eq!(contract(imported), expected);
+    let hidden = worker.replace("pub define", "define");
+    let source = format!("import actor Worker from \"./lib/w.atto\";\n{main}");
+    let error = refused(&source, &[("lib/w.atto", &hidden), ("msg.atto", message)]);
+    assert!(error.contains("private actor Worker"), "{error}");
+}
