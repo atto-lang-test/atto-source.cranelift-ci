@@ -176,6 +176,8 @@ fn reject_before_publication() {
             ("c.add_int(c.automatic_int(),3);", "immutable local"),
             ("let x=c.new_int(1);", "top-level val"),
             ("val x=new ShardedCounter<int>();", "expected identifier"),
+            ("val bool x=1;", "invalid binding type"),
+            ("val int x: int=1;", "expected"),
             ("h.set_parallelism(0);", "invalid counter method"),
             (
                 "val x=c.new_float(2); c.add_int(x,1);",
