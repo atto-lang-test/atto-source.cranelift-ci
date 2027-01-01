@@ -203,6 +203,29 @@ fn columns_that_grow_are_read_where_they_are_now() {
 }
 
 #[test]
+fn function_values_and_columns_go_together() {
+    // What a lambda captures is read like a field, but of no declared class.
+    check(
+        &format!(
+            "{PARTICLE}
+             fnc total(borrow! InvertedArray<Particle> ps, (fnc(int) => int) f): int {{
+               let int sum = 0;
+               for (let int i = 0; i < ps.size; i++) {{ sum = sum + f(ps[i].x); }}
+               return sum;
+             }}
+             pub fnc main(): int {{
+               const mut ps = new InvertedArray<Particle>();
+               for (let int i = 0; i < 4; i++) {{ ps.push(new Particle(i, 1, i)); }}
+               val int by = ps[3].x; val bool up = true;
+               return total(borrow! ps, |int n| -> up ? n * by : n) * 100
+                 + total(borrow! ps, |n| -> n + 1);
+             }}"
+        ),
+        18 * 100 + 10,
+    );
+}
+
+#[test]
 fn a_method_body_decides_whether_a_row_is_written() {
     let source = |main: &str| {
         format!(
