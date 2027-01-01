@@ -6844,7 +6844,7 @@ impl<'d> Checker<'d> {
             && (self.signature.copy
                 || matches!(
                     binding.ty,
-                    Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_)
+                    Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_)
                 ))
         {
             if self
@@ -7276,6 +7276,18 @@ impl<'d> Checker<'d> {
         })
     }
 
+    /// Whether an expression gives a loan, also as an arm of a conditional or a match.
+    /// A guard gives out copies only, even of a type for which a loan would be a copy.
+    fn lends(expr: &Expr) -> bool {
+        match expr {
+            Expr::Prefix(op, _) => matches!(op.as_str(), "borrow!" | "borrow! mut"),
+            Expr::Choose(_, yes, no) => Self::lends(yes) || Self::lends(no),
+            Expr::Match(_, _, arms) => arms.iter().any(|(_, arm)| Self::lends(arm)),
+            Expr::Cover(_, value) => Self::lends(value),
+            _ => false,
+        }
+    }
+
     fn lower_state_guard(
         &mut self,
         scope: &mut Scope,
@@ -7299,6 +7311,9 @@ impl<'d> Checker<'d> {
         }
         if self.signature.actor.is_none() {
             return Err(error("state guard outside actor"));
+        }
+        if result.is_some_and(Self::lends) {
+            return Err(error("critical state arm cannot leak borrowed state"));
         }
         let effects = self.state_effects();
         if (write && !effects.1) || (!write && !effects.0) {
