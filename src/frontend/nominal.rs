@@ -605,6 +605,8 @@ struct RawUnit {
     /// What the file publishes from other files.
     reexports: Vec<export::Reexport>,
     provider: Option<cli::Provider>,
+    /// The name of a file that comes with the compiler, such as `atto.std/fs`.
+    library: Option<String>,
     uses_http: bool,
 }
 /// Passed as the precedence, reads one operand and stops at any binary operator.
@@ -2958,6 +2960,7 @@ impl Parser {
             named: namespace::Named::default(),
             reexports,
             provider: None,
+            library: None,
         };
         unit.apply(&exports)?;
         // A file holding one module and nothing else is that module's library.
@@ -3007,7 +3010,6 @@ impl ModuleGraph {
             }
             let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(true, false)?;
             parsed.provider = match unit.exported_name.as_str() {
-                "fs" => Some(cli::Provider::Fs),
                 "http" => Some(cli::Provider::HttpClient),
                 "sqlite" => Some(cli::Provider::Sqlite),
                 "stream" => Some(cli::Provider::Stream),
@@ -3055,6 +3057,11 @@ impl ModuleGraph {
         self.bind_imports(&mut parsed, &unit.imports)?;
         parsed.reach.scope.clone_from(&unit.scope);
         parsed.reach.package.clone_from(&unit.package);
+        // A file of a package always has an absolute path.
+        parsed.library = (!path.is_absolute()).then(|| path.display().to_string());
+        if parsed.library.as_deref() == Some("atto.std/fs") {
+            parsed.provider = Some(cli::Provider::Fs);
+        }
         for mut inner in std::mem::take(&mut parsed.file_modules) {
             inner.namespace.clone_from(&parsed.namespace);
             let Some((name, _)) = inner.module.clone() else {
@@ -3087,6 +3094,8 @@ impl ModuleGraph {
         module.named = file.named.clone();
         module.reach.scope.clone_from(&file.reach.scope);
         module.reach.package.clone_from(&file.reach.package);
+        module.library.clone_from(&file.library);
+        module.provider = file.provider;
         let index = self.units.len();
         if let Some((name, _)) = &module.module
             && file.imports.insert(name.clone(), index).is_some()
@@ -3731,6 +3740,7 @@ pub(crate) struct Program {
     pub(crate) uses_cli: bool,
     pub(crate) uses_channel_probe: bool,
     pub(crate) uses_nio: bool,
+    pub(crate) uses_files: bool,
     pub(crate) uses_cleanup: bool,
     pub(crate) uses_task_scopes: bool,
     pub(crate) uses_pop: bool,
@@ -4382,9 +4392,11 @@ impl Declarations {
             _ => return Err(error("unsupported nominal type path")),
         };
         if let Some(provider) = self.units[owner].provider {
-            return provider
-                .ty(name)
-                .ok_or_else(|| error("unknown provider type"));
+            match provider.ty(name) {
+                Some(ty) => return Ok(ty),
+                None if provider.has_source() => {}
+                None => return Err(error("unknown provider type")),
+            }
         }
         if let Some(class) = self.class_names.get(&(owner, name.clone())).copied() {
             if !self.admits((owner, name, None), unit, self.classes[class].public) {
@@ -5208,8 +5220,9 @@ impl Declarations {
                     .insert(result.actor_names[&(unit, actor.name.clone())]);
             }
         }
-        result.register_errors()?;
+        let errors = result.register_errors()?;
         result.register_enums()?;
+        result.register_error_fields(&errors)?;
         result.check_equalities()?;
         result.register_targets()?;
         for unit in 0..result.units.len() {
@@ -5970,6 +5983,7 @@ struct Checker<'a> {
     uses_cli: bool,
     uses_channel_probe: bool,
     uses_nio: bool,
+    uses_files: bool,
     tail_initial_reads: usize,
     channel_reads: usize,
     tasks: Vec<TaskSignature>,
@@ -6041,6 +6055,7 @@ impl<'d> Checker<'d> {
             uses_cli: false,
             uses_channel_probe: false,
             uses_nio: false,
+            uses_files: false,
             tail_initial_reads: 0,
             channel_reads: 0,
             tasks: Vec::new(),
@@ -11111,6 +11126,7 @@ fn checked_units(
     let mut uses_cli = false;
     let mut uses_channel_probe = false;
     let mut uses_nio = false;
+    let mut uses_files = false;
     let mut uses_cleanup = false;
     let mut uses_task_scopes = false;
     let mut tasks = Vec::new();
@@ -11198,6 +11214,7 @@ fn checked_units(
         uses_cli |= checker.uses_cli;
         uses_channel_probe |= checker.uses_channel_probe;
         uses_nio |= checker.uses_nio;
+        uses_files |= checker.uses_files;
         uses_cleanup |= checker.uses_cleanup;
         uses_task_scopes |= checker.uses_task_scopes;
         tasks.extend(checker.tasks);
@@ -11290,6 +11307,7 @@ fn checked_units(
         uses_cli,
         uses_channel_probe,
         uses_nio,
+        uses_files,
         uses_cleanup,
         uses_task_scopes,
         uses_pop,

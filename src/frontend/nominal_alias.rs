@@ -155,7 +155,10 @@ fn place(
                 return Ok(());
             };
             let other = &units[*owner];
-            if other.provider.is_none() && !other.admits_type(name, &units[unit].reach) {
+            let provided = other
+                .provider
+                .is_some_and(|provider| !provider.has_source() || provider.ty(name).is_some());
+            if !provided && !other.admits_type(name, &units[unit].reach) {
                 return Err(error(format!("private type {module}.{name}")));
             }
             (*owner, name)
