@@ -1,0 +1,5 @@
+// reject: E_BORROW
+// The loan is used once more after its owner moved.
+define class P as pub val int v; end
+fnc f(): int { val p = new P(1); val b = borrow! p; val moved = Some(take! p); return b.v; }
+pub susp fnc main(): int { return f(); }
