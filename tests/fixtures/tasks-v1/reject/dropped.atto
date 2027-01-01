@@ -1,0 +1,5 @@
+// expect: X
+pub susp fnc main(): int {
+  val a = task<int> { return 1; };
+  return 2;
+}
