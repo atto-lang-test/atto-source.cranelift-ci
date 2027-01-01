@@ -16,7 +16,7 @@ const I32: cranelift_codegen::ir::Type = types::I32;
 const I64: cranelift_codegen::ir::Type = types::I64;
 
 fn declare(
-    module: &mut ObjectModule,
+    module: &mut impl Module,
     name: &str,
     linkage: Linkage,
     params: &[cranelift_codegen::ir::Type],
@@ -385,7 +385,7 @@ fn emit_receive(
 }
 
 fn emit_metadata(
-    module: &mut ObjectModule,
+    module: &mut impl Module,
     name: &str,
     ty: cranelift_codegen::ir::Type,
     number: i64,
@@ -423,7 +423,7 @@ pub(crate) struct Descriptor<'a> {
 }
 
 pub(crate) fn emit_descriptor_table(
-    module: &mut ObjectModule,
+    module: &mut impl Module,
     descriptors: &[Descriptor<'_>],
 ) -> Result<(), String> {
     // Exactly the shared runtime-private OresSourceHttpActorDescriptorV1

@@ -8,6 +8,8 @@ struct Effects<'a> {
     effect: Option<&'static str>,
     /// First operation that only the program root or its tasks may run.
     rooted: Option<&'static str>,
+    /// First operation that needs the scheduler, which a native thread has not.
+    scheduled: Option<&'static str>,
     calls: BTreeSet<usize>,
     dispatched: BTreeSet<usize>,
     conditionals: Vec<&'a Value>,
@@ -17,6 +19,8 @@ struct Effects<'a> {
     covers: Vec<u32>,
     /// Every call in the code, with its site and what it can reach.
     placed: Vec<(Option<u32>, Reach)>,
+    /// Every spawn and send, with its site and the one the checker gave it.
+    mail: Vec<(Option<u32>, Option<u32>)>,
 }
 pub(super) enum Reach {
     /// The function, or each implementation of an interface method.
@@ -45,12 +49,20 @@ pub(super) fn calls(body: &[Instruction]) -> Vec<(Option<u32>, Reach)> {
     effects.statements(body);
     effects.placed
 }
+/// The spawns and sends of one checked body: the coverage site each one is
+/// under, and the statement that the checker gave it.
+pub(super) fn mail(body: &[Instruction]) -> Vec<(Option<u32>, Option<u32>)> {
+    let mut effects = Effects::default();
+    effects.statements(body);
+    effects.mail
+}
 impl<'a> Effects<'a> {
     fn mark(&mut self, operation: &'static str) {
         self.effect.get_or_insert(operation);
     }
     fn root_only(&mut self, operation: &'static str) {
         self.rooted.get_or_insert(operation);
+        self.scheduled.get_or_insert(operation);
         self.mark(operation);
     }
     fn values(&mut self, values: &'a [Value]) {
@@ -66,7 +78,9 @@ impl<'a> Effects<'a> {
                     self.site = Some(*site);
                     self.covers.push(*site);
                 }
-                Instruction::Let(_, value) | Instruction::Eval(value) => self.value(value),
+                Instruction::Let(_, value)
+                | Instruction::Eval(value)
+                | Instruction::DropArray(value) => self.value(value),
                 Instruction::Set(_, value) => {
                     self.mark("local assignment");
                     self.value(value);
@@ -88,9 +102,15 @@ impl<'a> Effects<'a> {
                 }
                 Instruction::Loop(body, _) => self.statements(body),
                 Instruction::Break | Instruction::Continue => {}
-                Instruction::Panic(value) | Instruction::Throw(value) => {
+                Instruction::Panic(value)
+                | Instruction::Throw(value)
+                | Instruction::Raise(value) => {
                     self.mark("explicit failure");
                     self.value(value);
+                }
+                Instruction::Protect(body, _, _, cleanup) => {
+                    self.statements(body);
+                    self.statements(cleanup);
                 }
                 Instruction::Try(body, _, catch) => {
                     self.statements(body);
@@ -121,7 +141,7 @@ impl<'a> Effects<'a> {
     }
     fn value(&mut self, value: &'a Value) {
         match value {
-            Value::Int(_) | Value::Text(_) | Value::Local(_) => {}
+            Value::Int(_) | Value::Text(_) | Value::Local(_) | Value::Viewed(_) => {}
             Value::Unary(_, operand)
             | Value::Field(_, _, operand)
             | Value::TextField(_, _, operand)
@@ -129,6 +149,7 @@ impl<'a> Effects<'a> {
             | Value::TextCodepoints(operand)
             | Value::TextFromCodepoints(_, operand)
             | Value::ArraySize(operand)
+            | Value::ArrayView(operand)
             | Value::SumTest(_, _, operand)
             | Value::SumUnwrap(_, _, operand)
             | Value::InterfaceCast(operand)
@@ -201,10 +222,12 @@ impl<'a> Effects<'a> {
             }
             Value::Print(_, _, _, operand) => {
                 self.mark("stdio output");
+                self.scheduled.get_or_insert("stdio output");
                 self.value(operand);
             }
             Value::Process(_) => self.mark("ambient process operation"),
             Value::Http(op, args) => {
+                self.scheduled.get_or_insert("an HTTP operation");
                 if !pure_http(*op) {
                     self.mark("HTTP capability effect");
                 }
@@ -215,15 +238,24 @@ impl<'a> Effects<'a> {
                     self.rooted
                         .get_or_insert("a file, database, channel, network or request operation");
                 }
+                if !thread_cli(*op) {
+                    self.scheduled
+                        .get_or_insert("an operation of the scheduler");
+                }
                 if !pure_cli(*op) {
                     self.mark("hosted capability effect");
                 }
                 match op {
-                    CliOp::MailSpawn(actor, _) => {
+                    CliOp::MailSpawn(actor, _, site) => {
+                        self.mail.push((self.site, *site));
                         self.placed.push((self.site, Reach::Spawn(*actor)));
                     }
-                    CliOp::MailSend(actor, _, _) => {
+                    CliOp::MailSend(actor, _, _, site) => {
+                        self.mail.push((self.site, *site));
                         self.placed.push((self.site, Reach::Send(*actor)));
+                    }
+                    CliOp::MailStart(site) | CliOp::MailBroadcast(site) => {
+                        self.mail.push((self.site, *site));
                     }
                     _ => {}
                 }
@@ -260,6 +292,7 @@ impl<'a> Effects<'a> {
                 self.calls.insert(*function);
                 self.values(args);
             }
+            Value::TrapCall(_, _, value) | Value::TrapFlat(_, value) => self.value(value),
             Value::HeldAwait(future, _, calls) => {
                 self.mark("await");
                 self.calls
@@ -327,6 +360,11 @@ fn pure_http(op: HttpOp) -> bool {
             | HttpOp::ClientHeaderValueAt
     )
 }
+/// Operations on values alone, which also work on a native thread.
+fn thread_cli(op: CliOp) -> bool {
+    pure_cli(op) && !matches!(op, CliOp::ArgsCount | CliOp::Arg)
+        || matches!(op, CliOp::Bytes(..) | CliOp::ByteOptionSet(_))
+}
 /// Operations the runtime admits on a general actor's own lane.
 fn actor_cli(op: CliOp) -> bool {
     pure_cli(op) && !matches!(op, CliOp::ArgsCount | CliOp::Arg)
@@ -342,11 +380,11 @@ fn actor_cli(op: CliOp) -> bool {
                 | CliOp::MailSpawn(..)
                 | CliOp::MailSend(..)
                 | CliOp::MailReserve(_)
-                | CliOp::MailRestarted(_)
-                | CliOp::MailStart
+                | CliOp::MailRestarted
+                | CliOp::MailStart(..)
                 | CliOp::MailSlotDrop
                 | CliOp::MailTargets
-                | CliOp::MailBroadcast
+                | CliOp::MailBroadcast(..)
                 | CliOp::MailReport
                 | CliOp::MailStateGet(_)
                 | CliOp::MailStateSet(_)
@@ -472,6 +510,23 @@ pub(super) fn check(
                 &summaries,
                 declarations,
             )?;
+        }
+    }
+    for thread in declarations.thread_entries.borrow().iter() {
+        let mut visited = BTreeSet::new();
+        let mut pending = vec![thread.function];
+        while let Some(index) = pending.pop() {
+            if !visited.insert(index) {
+                continue;
+            }
+            if let Some(operation) = summaries[index].scheduled {
+                return Err(error(format!(
+                    "E_THREAD: {} runs on a thread and reaches {operation} in {}, which needs the scheduler",
+                    declarations.callable_name(thread.function),
+                    declarations.callable_name(index)
+                )));
+            }
+            pending.extend(&summaries[index].calls);
         }
     }
     for task in tasks {

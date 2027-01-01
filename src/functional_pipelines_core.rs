@@ -1,5 +1,8 @@
 // Shared bounded scalar syntax and direct-function graph parser.
-use crate::frontend::{skip_block_comment, validate_source_envelope};
+use crate::frontend::{
+    primitive_spelling::{canonical_after, is_type_name},
+    skip_block_comment, validate_source_envelope,
+};
 use std::collections::{HashMap, HashSet};
 
 const MAX_SOURCE: usize = 16 * 1024;
@@ -173,6 +176,7 @@ fn lex_scalar(text: &str, linked_text: bool) -> Result<Vec<String>, String> {
         if reserved_sum_name(token) {
             return Err("E_PIPE_TAGGED_SUM_UNSUPPORTED: typed Option/Result/trap is unsupported by the Cranelift scalar backend".into());
         }
+        let token = canonical_after(tokens.last().map(String::as_str), token);
         tokens.push(token.to_owned());
     }
     // Reserved fnc tokens identify declaration boundaries in valid source.
@@ -483,6 +487,7 @@ impl<'a> Parser<'a> {
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
             || !word.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
+            || is_type_name(word)
             || matches!(
                 word,
                 "pub"
@@ -1591,6 +1596,9 @@ pub(crate) enum LinkedImportKind {
     Module,
     /// The public declarations of a file that declares no module.
     Namespace,
+    /// One type of a file, with the keyword that declares it.
+    #[allow(dead_code)] // Constructed by the CLI, like `Function`.
+    Type(&'static str),
 }
 
 pub(crate) struct LinkedUnit {
@@ -1717,6 +1725,9 @@ impl ScalarGraph {
             }
             if *kind == LinkedImportKind::Namespace {
                 return Err("E_LINK_UNSUPPORTED_IMPORT_KIND: importing a file as a namespace needs the nominal front end".into());
+            }
+            if let LinkedImportKind::Type(keyword) = kind {
+                return Err(format!("E_LINK_UNSUPPORTED_IMPORT_KIND: importing one {keyword} needs the nominal front end"));
             }
             validate_source_envelope(text)?;
             let prefix = format!("$module_{}", self.next_id);

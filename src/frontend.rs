@@ -8,6 +8,8 @@ mod closed_option;
 pub(crate) mod http_actor;
 #[path = "ordered_scalar_helpers.rs"]
 mod ordered_scalar_helpers;
+#[path = "primitive_spelling.rs"]
+pub(crate) mod primitive_spelling;
 #[path = "quantity_scalar.rs"]
 mod quantity_scalar;
 #[path = "quoted_source.rs"]
@@ -22,7 +24,7 @@ const E_BANG_KEYWORD_WHITESPACE: &str = "E_BANG_KEYWORD_WHITESPACE";
 const E_REMOVED_RT_FAIL: &str = "E_REMOVED_RT_FAIL";
 /// atto-spec decisions/2026-12-31-int-division.md: a backend gives a `double` or
 /// refuses. It must not truncate.
-pub(crate) const INT_DIVISION: &str = "E_INT_DIVISION: int / int gives a double, which this compiler does not support yet; use Integer.div_trunc(a, b) for whole-number division";
+pub(crate) const INT_DIVISION: &str = "E_INT_DIVISION: '/' on two integers gives a double, which this compiler does not support yet; use Integer.div_trunc(a, b) for whole-number division";
 
 // Use the same line boundaries as the Java/Rust source lexer and the
 // quoted-template scanner. Keep byte offsets stable for all diagnostics.
@@ -156,6 +158,7 @@ fn is_java_v1_reserved_parameter_name(name: &str) -> bool {
     JAVA_V1_RESERVED_PARAMETER_NAMES
         .binary_search(&name)
         .is_ok()
+        || primitive_spelling::is_type_name(name)
 }
 
 pub(crate) fn integer_digits(token: &str) -> Result<String, String> {
@@ -596,8 +599,19 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let word = expected.as_bytes();
-            return b.get(at..at.saturating_add(word.len())) == Some(word)
-                && identifier_part_width(self.input, at + word.len()) == 0;
+            if b.get(at..at.saturating_add(word.len())) == Some(word)
+                && identifier_part_width(self.input, at + word.len()) == 0
+            {
+                return true;
+            }
+            let mut end = at;
+            while identifier_part_width(self.input, end) != 0 {
+                end += identifier_part_width(self.input, end);
+            }
+            return self
+                .input
+                .get(at..end)
+                .is_some_and(|found| primitive_spelling::canonical(found) == expected);
         }
     }
 
@@ -620,6 +634,7 @@ impl<'a> Parser<'a> {
         let b = self.input.as_bytes();
         let preceded_by_sync = self.current == Token::Word("sync");
         let preceded_by_as = self.current == Token::Word("as");
+        let preceded_by_dot = self.current == Token::Punct(b'.');
         let allow_aggregate_wrapper = std::mem::take(&mut self.allow_aggregate_wrapper_once);
         loop {
             while self.pos < b.len() {
@@ -772,7 +787,7 @@ impl<'a> Parser<'a> {
             self.current = Token::Word(if spelling == "susp" {
                 "suspends"
             } else {
-                spelling
+                primitive_spelling::canonical_after(preceded_by_dot.then_some("."), spelling)
             });
             // Look ahead with the existing trivia-aware cursor before the parser
             // can consume or reject the reserved rt token on its own.
@@ -8012,22 +8027,69 @@ pub fn durable_counter_descriptor(source: &str) -> Result<Vec<u8>, String> {
     }
     expect(
         &mut p,
+        &[Punct(b'-'), Punct(b'>'), Word("void"), Punct(b'{')],
+    )?;
+    // Every actor, durable ones included, reaches its state through handle_state.
+    let mut scan = Parser::new(source)?;
+    let mut seen = [End; 3];
+    while scan.current != End {
+        seen = [seen[1], seen[2], scan.current];
+        if seen == [Word("self"), Punct(b'.'), Word(field)] {
+            return Err(format!(
+                "E_SEALED: actor state '{field}' is reachable only through self.handle_state"
+            ));
+        }
+        scan.next()?;
+    }
+    // One guarded update: self.handle_state(critical-write |s| -> { s.f = s.f + mail.value; });
+    if p.current == Word("self") {
+        expect(&mut p, &[Word("self"), Punct(b'.')])?;
+    }
+    expect(
+        &mut p,
+        &[
+            Word("handle_state"),
+            Punct(b'('),
+            Word("critical"),
+            Punct(b'-'),
+            Word("write"),
+            Punct(b'|'),
+        ],
+    )?;
+    let guard = match p.current {
+        Word(v)
+            if v != field
+                && v != mail
+                && !["self", "handle_state", "critical", "read", "write", "value"].contains(&v) =>
+        {
+            v
+        }
+        _ => return Err(deny()),
+    };
+    expect(&mut p, &[Word(guard), Punct(b'|')])?;
+    if p.current != Punct(b'-') || source.as_bytes().get(p.pos) != Some(&b'>') {
+        return Err(deny());
+    }
+    expect(
+        &mut p,
         &[
             Punct(b'-'),
             Punct(b'>'),
-            Word("void"),
             Punct(b'{'),
-            Word("self"),
+            Word(guard),
             Punct(b'.'),
             Word(field),
             Punct(b'='),
-            Word("self"),
+            Word(guard),
             Punct(b'.'),
             Word(field),
             Punct(b'+'),
             Word(mail),
             Punct(b'.'),
             Word("value"),
+            Punct(b';'),
+            Punct(b'}'),
+            Punct(b')'),
             Punct(b';'),
             Punct(b'}'),
             Word("end"),

@@ -1,16 +1,16 @@
 name: Nominal native guests
 on:
   pull_request:
-    paths: ['src/**','Cargo.*','tests/native_nominal_identity.py','scripts/compile-nominal-aot.sh','.github/workflows/nominal-native-guests.yml']
+    paths: ['src/**','Cargo.*','tests/native_nominal_identity.py','tests/fixtures/threads-v1/**','scripts/test-native-threads.sh','scripts/compile-nominal-aot.sh','.github/workflows/nominal-native-guests.yml']
   push:
     branches: [main]
-    paths: ['src/**','Cargo.*','tests/native_nominal_identity.py','scripts/compile-nominal-aot.sh','.github/workflows/nominal-native-guests.yml']
+    paths: ['src/**','Cargo.*','tests/native_nominal_identity.py','tests/fixtures/threads-v1/**','scripts/test-native-threads.sh','scripts/compile-nominal-aot.sh','.github/workflows/nominal-native-guests.yml']
 permissions:
   contents: read
 # A newer push to a branch or pull request replaces the older run. Runs on main are kept.
 concurrency:
-  group: nominal-native-guests-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
-  cancel-in-progress: true
+  group: nominal-native-guests-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   guests:
@@ -23,8 +23,8 @@ jobs:
           persist-credentials: false
       - name: Run emitted guests against the pinned native record and array runtime
         env:
-          # A commit of atto-source.llvm#2629. Move this to main once it has merged.
-          RUNTIME_COMMIT: e4b51a3b4fce35136a7a12ecfae82b7c42506ae6
+          # A commit of atto-source.llvm main. Compiled code calls its array views and error functions.
+          RUNTIME_COMMIT: efd562aeb2843d3591554ad9515d4a80dda7719a
         run: |
           set -euo pipefail
           git init -q "$RUNNER_TEMP/native"
@@ -47,8 +47,8 @@ jobs:
         env:
           # Commits of atto-common-source and atto-source.llvm. Move COMMON_COMMIT when
           # contracts/stdlib-guests-v1/results/cranelift.tsv is recorded again.
-          COMMON_COMMIT: 05022a0a21ab81c8d634b66393526ed8a1b0c7d8
-          RUNTIME_COMMIT: e4b51a3b4fce35136a7a12ecfae82b7c42506ae6
+          COMMON_COMMIT: 3b237f16d97e8b1c50db8bc9112689a3b8f62c6f
+          RUNTIME_COMMIT: efd562aeb2843d3591554ad9515d4a80dda7719a
         run: |
           set -euo pipefail
           fetch() {
@@ -67,3 +67,31 @@ jobs:
           guests="$RUNNER_TEMP/guests/release/atto-guests"
           "$guests" run --backend cranelift --compiler "$compiler" --revision "$GITHUB_SHA" --jobs 4 --timeout 120 --out "$RUNNER_TEMP/cranelift.tsv"
           "$guests" gate --baseline contracts/stdlib-guests-v1/results/cranelift.tsv --results "$RUNNER_TEMP/cranelift.tsv"
+  threads:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        sanitize: ['0', '1', thread]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Run the thread programs on real threads
+        env:
+          # A commit of atto-source.llvm, which holds the runtime.
+          RUNTIME_COMMIT: db0c12cedf5b9e54ed8108d762da7c99bbe2f638
+          SANITIZE: ${{ matrix.sanitize }}
+        run: |
+          set -euo pipefail
+          git init -q "$RUNNER_TEMP/native"
+          GIT_TERMINAL_PROMPT=0 git -C "$RUNNER_TEMP/native" -c credential.helper= fetch --depth=1 --no-tags https://github.com/atto-lang/atto-source.llvm.git "$RUNTIME_COMMIT"
+          test "$(git -C "$RUNNER_TEMP/native" rev-parse FETCH_HEAD)" = "$RUNTIME_COMMIT"
+          git -C "$RUNNER_TEMP/native" checkout -q FETCH_HEAD
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libsqlite3-dev
+          cargo build --locked --bin attoc-cranelift
+          ATTO_LLVM_ROOT="$RUNNER_TEMP/native" scripts/test-native-threads.sh target/debug/attoc-cranelift "$RUNNER_TEMP/threads"
