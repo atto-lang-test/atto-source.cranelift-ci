@@ -242,7 +242,7 @@ fn check_index(args: Vec<std::ffi::OsString>) -> Result<(), String> {
             return Err("source exceeds 1 MiB limit".to_string());
         }
         let source = std::str::from_utf8(&bytes).map_err(|_| "source is not valid UTF-8")?;
-        let checked = index_nominal_v1::check(source, unit, revision)?;
+        let checked = index_nominal_v1::check(std::path::Path::new(path), source, unit, revision)?;
         std::fs::File::create_new(facts)
             .and_then(|mut file| file.write_all(checked.0.as_bytes()))
             .map_err(|e| format!("index file: {e}"))?;

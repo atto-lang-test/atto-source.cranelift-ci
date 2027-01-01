@@ -20,7 +20,7 @@ mod cli;
 mod coverage;
 pub(crate) use coverage::{
     CallTarget, CoverGuard, CoverSite, Inventory, actor_sites, entry_sites, parse_covered,
-    resolved_calls,
+    parse_linked, resolved_calls,
 };
 pub(crate) use double::DoubleOp;
 #[path = "nominal_nio.rs"]
@@ -1437,17 +1437,21 @@ impl Parser {
             if self.variant_clause(&mut value)? {
                 continue;
             }
+            let after = self.at;
             if let Some(arguments) = self.call_type_arguments(&value) {
                 value = Expr::Generic(Box::new(value), arguments);
             }
             if self.peek() == "(" {
-                let open = self.at;
                 let mut args = self.arguments(depth + 1)?;
+                let called = match &value {
+                    Expr::Generic(called, _) => called,
+                    called => called,
+                };
                 // A method is reported at its dot.
-                let (token, name) = match &value {
-                    Expr::Name(name) => (open - 1, name.as_str()),
-                    Expr::Member(_, name) => (open - 2, name.as_str()),
-                    _ => (open, ""),
+                let (token, name) = match called {
+                    Expr::Name(name) => (after - 1, name.as_str()),
+                    Expr::Member(_, name) => (after - 2, name.as_str()),
+                    _ => (after, ""),
                 };
                 let written = format!("{name}/{}", args.len());
                 self.cover_call(token, written, args.len());
@@ -2291,7 +2295,7 @@ impl Parser {
                 .chain([Stmt::Return(Some(value))])
                 .collect()
         };
-        self.cover_resume(None);
+        self.cover_end();
         body.splice(0..0, entry);
         if !type_parameters.is_empty() {
             self.no_targets_since(targets)?;
@@ -2402,6 +2406,7 @@ impl Parser {
                 body.splice(0..0, entry);
                 self.in_constructor = false;
                 self.need("}")?;
+                self.cover_end();
                 constructor = Some(RawConstructor {
                     public: member_public,
                     class_only,
@@ -2420,6 +2425,7 @@ impl Parser {
                 let mut function = self.function(method, member_public, !static_method, false)?;
                 function.static_method = static_method;
                 function.suspends = suspends;
+                self.cover_suspends(suspends);
                 methods.push(function);
                 if methods.len() >= MAX_FUNCTIONS {
                     return Err(error("method limit"));
@@ -2629,6 +2635,8 @@ impl Parser {
             let mut body = self.statements(&["}"], 0)?;
             body.splice(0..0, entry);
             self.need("}")?;
+            self.cover_end();
+            self.cover_suspends(suspends);
             let function = mail::actor_function(name, suspends, params, result, body);
             let slot = match hook.as_str() {
                 "receive" => &mut receive,
@@ -2799,6 +2807,7 @@ impl Parser {
             self.need("module")?;
             let name = self.name()?;
             self.need("as")?;
+            self.cover_module(Some(&name));
             // Every file of the package may use a plain module as well.
             Some((name, public == Visibility::Public))
         } else {
@@ -2836,6 +2845,7 @@ impl Parser {
                 let outer = std::mem::take(&mut self.targets);
                 let outer_stores = std::mem::take(&mut self.stores);
                 let mut module = self.unit_body(true, false)?;
+                self.cover_module(None);
                 module.internal_module = internal_module;
                 file_modules.push(module);
                 self.targets = outer;
@@ -2935,6 +2945,7 @@ impl Parser {
                 };
                 let mut function = self.function(name, public, false, routine)?;
                 function.suspends = suspends;
+                self.cover_suspends(suspends);
                 functions.push(function);
             }
             if functions.len()
@@ -3059,6 +3070,8 @@ struct ModuleGraph {
     dotted: namespace::DottedModules,
     /// Files that an import binds as a whole.
     bound: HashSet<usize>,
+    /// Numbers the functions of imported files too, for the index.
+    cover: Option<coverage::Plan>,
 }
 impl ModuleGraph {
     /// Adds the program's file and the modules declared in it.
@@ -3112,7 +3125,12 @@ impl ModuleGraph {
         }
         let mut parsed = {
             let shared = self.dotted.seen_from(unit.scope.as_deref());
-            Parser::with_modules(&unit.source, &unit.imports, shared)?.unit(false, true)?
+            let mut parser = Parser::with_modules(&unit.source, &unit.imports, shared)?;
+            parser.cover_file(&mut self.cover, path);
+            let parsed = parser.unit_body(false, true)?;
+            parser.need("<eof>")?;
+            self.cover = parser.cover.take();
+            parsed
         };
         let mut modules = parsed.file_modules.iter();
         let exported = modules.find(|inner| inner.is_module(&module.1));
@@ -11138,7 +11156,7 @@ fn checked(
         .find_map(|unit| unit.importer_scope.as_deref());
     let root = Parser::with_modules(source, imports, dotted.seen_from(scope))?
         .unit(false, !require_entry)?;
-    checked_root(root, imports, require_entry, report)
+    checked_root(root, imports, require_entry, report, &mut None)
 }
 
 fn checked_root(
@@ -11146,8 +11164,10 @@ fn checked_root(
     imports: &[LinkedUnit],
     require_entry: bool,
     mut report: Option<&mut BorrowReport<'_>>,
+    cover: &mut Option<coverage::Plan>,
 ) -> Result<Option<Program>, String> {
     let mut graph = ModuleGraph {
+        cover: cover.take(),
         dotted: namespace::DottedModules::of(imports)?,
         ..ModuleGraph::default()
     };
@@ -11165,6 +11185,7 @@ fn checked_root(
     }
     targets::wrap_result_main(&mut root);
     graph.bind_imports(&mut root, imports)?;
+    *cover = graph.cover.take();
     root.reach.scope = imports.iter().find_map(|unit| unit.importer_scope.clone());
     root.reach.package = imports
         .iter()
