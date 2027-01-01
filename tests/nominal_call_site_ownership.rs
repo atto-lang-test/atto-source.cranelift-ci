@@ -58,6 +58,33 @@ fn a_parameter_that_keeps_its_value_needs_a_transfer() {
 }
 
 #[test]
+fn none_is_a_fresh_value_and_needs_no_transfer() {
+    let source = |body: &str| {
+        format!(
+            "fnc keep(rebind Option<int> x): Option<int> {{ return take! x; }}
+             fnc size(Option<int> x): int {{
+               match x over on Some(v) -> {{ return v; }} on None -> {{ return 1; }} end
+             }}
+             pub fnc main(): int {{ {body} }}"
+        )
+    };
+    for (body, expected) in [
+        ("return size(keep(None));", 1),
+        ("return size(keep(Some(7)));", 7),
+        (
+            "val Option<int> a = Some(7); return size(keep(take! a));",
+            7,
+        ),
+    ] {
+        assert_eq!(run(&source(body)), Some(expected), "{body}");
+    }
+    refuses(
+        &source("val Option<int> a = None; return size(keep(a));"),
+        "E_OWNERSHIP: the body keeps parameter x",
+    );
+}
+
+#[test]
 fn a_parameter_that_only_borrows_accepts_both() {
     returns("return look(a) + look(borrow! a) + a.x;", 123);
     returns("return look(take! a);", 41);
