@@ -214,7 +214,6 @@ fn what_is_not_supported_is_rejected() {
         )
     };
     for (source, message) in [
-        (call("return id(1);"), "write the type arguments of id"),
         (call("return id<int, int>(1);"), "id takes 1 type arguments, found 2"),
         (call("return id<Nothing>(1);"), "unknown type Nothing"),
         (call("return main<int>();"), "no generic function main"),
@@ -228,7 +227,8 @@ fn what_is_not_supported_is_rejected() {
             "int is already a type",
         ),
         (class("fnc id<T, T>(T v): T { return v; }"), "duplicate type parameter T"),
-        (class("fnc id<T: Any>(T v): T { return v; }"), "bounds and defaults"),
+        (class("fnc id<T: Any>(T v): T { return v; }"), "Eq is the only limit"),
+        (class("fnc id<T = int>(T v): T { return v; }"), "defaults of type parameters"),
         (
             class("define class T as pub val int x; end fnc id<T>(T v): T { return v; }"),
             "type parameter T is also a declared type",
