@@ -36,6 +36,8 @@ mod alias;
 mod arrow;
 #[path = "nominal_columns.rs"]
 mod columns;
+#[path = "nominal_const.rs"]
+mod constant;
 #[path = "nominal_double.rs"]
 mod double;
 #[path = "nominal_enum.rs"]
@@ -601,6 +603,8 @@ struct RawUnit {
     stores: Vec<TypeSyntax>,
     /// Type aliases and whether each is public, until `alias::expand`.
     aliases: Vec<(String, TypeSyntax, Visibility)>,
+    /// Top-level constants, until `constant::expand`.
+    consts: Vec<constant::Constant>,
     imports: HashMap<String, usize>,
     /// Imports of one declaration.
     named: namespace::Named,
@@ -2697,6 +2701,7 @@ impl Parser {
     /// The name of the declaration that follows `internal`.
     fn internal_name(&self) -> Result<String, String> {
         let mut words = self.tokens[self.at..].iter().map(String::as_str);
+        let mut constant = false;
         let named = match words.next() {
             Some("fnc" | "routine" | "class" | "type") => true,
             Some("susp") => words.next() == Some("fnc"),
@@ -2708,14 +2713,23 @@ impl Parser {
                     )
                 })
                 .is_some_and(|word| {
-                    matches!(
-                        word,
-                        "class" | "struct" | "interface" | "enum" | "actor" | "type"
-                    )
+                    constant = word == "const";
+                    constant
+                        || matches!(
+                            word,
+                            "class" | "struct" | "interface" | "enum" | "actor" | "type"
+                        )
                 }),
             _ => false,
         };
-        match words.next() {
+        // `const int limit = 5;` or `const limit: int = 5;`.
+        let name = if constant {
+            let head = words.take_while(|word| !matches!(*word, "=" | "as" | ":" | ";"));
+            head.last()
+        } else {
+            words.next()
+        };
+        match name {
             Some(name) if named && name != "<eof>" => Ok(name.to_owned()),
             _ => Err(error(
                 "`internal` comes before a top-level declaration and cannot be combined with `pub`",
@@ -2784,6 +2798,7 @@ impl Parser {
         let mut actors: Vec<RawActor> = Vec::new();
         let mut functions = Vec::new();
         let mut aliases = Vec::new();
+        let mut consts = Vec::new();
         // Parts declared outside their owner bind to it once the unit is read.
         let mut declared = Vec::new();
         let mut attached = Vec::new();
@@ -2825,6 +2840,12 @@ impl Parser {
                 internal.insert(self.internal_name()?);
             }
             let mut public = self.visibility()?;
+            if matches!(self.peek(), "let" | "val" | "var" | "const") {
+                return Err(error(format!(
+                    "E_GLOBAL_MUTABLE: `{}` cannot declare a top-level name; write `define const`",
+                    self.peek()
+                )));
+            }
             if self.eat("declare") {
                 self.need("actor")?;
                 declared.push(self.name()?);
@@ -2851,6 +2872,8 @@ impl Parser {
                     attached.push((actor, fields));
                 } else if self.eat("type") {
                     aliases.push(self.type_alias("as", public)?);
+                } else if self.eat("const") {
+                    consts.push(self.constant(public)?);
                 } else if self.eat("enum") {
                     enums.push(self.enumeration(public)?);
                 } else if self.eat("interface") {
@@ -2911,6 +2934,7 @@ impl Parser {
                 + attached.len()
                 + methods.len()
                 + aliases.len()
+                + consts.len()
                 > MAX_FUNCTIONS
             {
                 return Err(error("declaration limit"));
@@ -2979,6 +3003,7 @@ impl Parser {
             targets: std::mem::take(&mut self.targets),
             stores: std::mem::take(&mut self.stores),
             aliases,
+            consts,
             imports: HashMap::new(),
             named: namespace::Named::default(),
             reexports,
@@ -2993,6 +3018,7 @@ impl Parser {
             && unit.classes.is_empty()
             && unit.errors.is_empty()
             && unit.aliases.is_empty()
+            && unit.consts.is_empty()
             && unit.enums.is_empty()
             && unit.interfaces.is_empty()
             && unit.actors.is_empty()
@@ -3175,12 +3201,14 @@ impl ModuleGraph {
             let actors = unit.actors.iter().map(|actor| actor.name.as_str());
             let errors = unit.errors.iter().map(errors::RawError::name);
             let aliases = unit.aliases.iter().map(|(name, _, _)| name.as_str());
+            let consts = unit.consts.iter().map(|item| item.name.as_str());
             let types = classes
                 .chain(interfaces)
                 .chain(enums)
                 .chain(actors)
                 .chain(errors)
-                .chain(aliases);
+                .chain(aliases)
+                .chain(consts);
             let functions = unit.functions.iter().map(|function| {
                 let types: Vec<_> = function.params.iter().map(|formal| &formal.ty).collect();
                 (
@@ -5138,6 +5166,7 @@ impl Declarations {
         found: Rc<RefCell<inference::Answers>>,
     ) -> Result<Self, String> {
         alias::expand(&mut units)?;
+        constant::expand(&mut units)?;
         let templates = generics::expand(&mut units, answers)?;
         targets::add_builder_classes(&mut units);
         inverted::add_store_classes(&mut units);
@@ -7897,6 +7926,16 @@ impl<'d> Checker<'d> {
                         HttpOp::StateReadScalar,
                         vec![Value::Int(index as i64)],
                     ));
+                }
+                if let Expr::Name(module) = receiver.as_ref()
+                    && !scope.contains_key(module)
+                    && self.declarations.units[self.signature.unit]
+                        .imports
+                        .contains_key(module)
+                {
+                    return Err(error(format!(
+                        "E_UNBOUND: {module} has no constant {name} that this file may use"
+                    )));
                 }
                 let direct = if let Expr::Name(local) = receiver.as_ref() {
                     Self::local(scope, local)
