@@ -25,6 +25,7 @@ mod sequence_native;
 mod functional_pipelines;
 mod http_actor_native;
 mod index_declarations_v1;
+mod index_nominal_v1;
 mod index_scalar_cfg;
 pub mod layout;
 mod linked_native;
@@ -367,7 +368,11 @@ fn run() -> Result<(), String> {
     }
     // Host-only declaration facts use the same bounded file admission as the
     // ordinary compiler, without creating executable code.
-    if mode == "--index-facts-v1" || mode == "--index-call-graph-v1" || mode == "--index-cfg-v1" {
+    if mode == "--index-facts-v1"
+        || mode == "--index-nominal-facts-v1"
+        || mode == "--index-call-graph-v1"
+        || mode == "--index-cfg-v1"
+    {
         let path = std::path::PathBuf::from(argv.next().ok_or("missing source file")?);
         let unit = argv
             .next()
@@ -390,6 +395,8 @@ fn run() -> Result<(), String> {
             index_scalar_cfg::emit(source, &unit)?
         } else if mode == "--index-call-graph-v1" {
             index_declarations_v1::emit_call_graph(source, &unit)?
+        } else if mode == "--index-nominal-facts-v1" {
+            index_nominal_v1::emit(source, &unit)?
         } else {
             index_declarations_v1::emit(source, &unit)?
         };
@@ -976,19 +983,22 @@ fn run() -> Result<(), String> {
     // Any linked-native validation failure is returned by run_linked_native;
     // it may never fall back to an inliner or a different semantic profile.
     // Keep explicit pipe/inline-arrow syntax on the existing pure pipeline lane.
-    // Retain bounded scalar admission diagnostics only if all existing
-    // fallback lanes reject. This is diagnostic-only: never grant admission,
+    // Retain bounded scalar admission diagnostics, and the reason why int / int
+    // is refused, only if all existing fallback lanes reject. This is diagnostic-only: never grant admission,
     // suppress successful fallback, or raise a parser resource limit.
-    let mut standalone_budget_error = None;
+    let mut linked_error = None;
     if generic_program.is_none()
         && path.extension().and_then(|ext| ext.to_str()) == Some("atto")
         && let Ok((functions, source_tuple_or_named)) =
             functional_pipelines::parse_cli_linked_native(source).inspect_err(|reason| {
                 if matches!(
                     reason.as_str(),
-                    "E_PIPE_SOURCE_LIMIT" | "E_PIPE_TOKEN_LIMIT" | "E_PIPE_FUNCTION_LIMIT"
+                    "E_PIPE_SOURCE_LIMIT"
+                        | "E_PIPE_TOKEN_LIMIT"
+                        | "E_PIPE_FUNCTION_LIMIT"
+                        | frontend::INT_DIVISION
                 ) {
-                    standalone_budget_error = Some(reason.clone());
+                    linked_error = Some(reason.clone());
                 }
             })
         && selects_linked_lane(source, &functions, source_tuple_or_named)
@@ -1042,7 +1052,7 @@ fn run() -> Result<(), String> {
                     .map_err(|reason| format!("{reason} (stage-0: {original})"))?
             }
             Err(original) => {
-                return Err(match standalone_budget_error {
+                return Err(match linked_error {
                     Some(reason) => format!("{reason} (stage-0: {original})"),
                     None => original,
                 });
