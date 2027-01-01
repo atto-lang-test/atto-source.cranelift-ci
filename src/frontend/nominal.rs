@@ -27,6 +27,8 @@ pub(crate) use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHE
 pub(crate) use nio::{BytesOp, NIO_PAIR_SCHEMA, NioOp};
 #[path = "nominal_alias.rs"]
 mod alias;
+#[path = "nominal_arrow.rs"]
+mod arrow;
 #[path = "nominal_columns.rs"]
 mod columns;
 #[path = "nominal_enum.rs"]
@@ -1509,7 +1511,7 @@ impl Parser {
         }
         let annotation = self.tokens.get(self.at + 1).map(String::as_str);
         let (name, ty) = match annotation {
-            Some("=") => (self.name()?, None),
+            Some("=" | "<-") => (self.name()?, None),
             Some(":") => {
                 let name = self.name()?;
                 self.need(":")?;
@@ -1520,6 +1522,11 @@ impl Parser {
                 (self.name()?, Some(ty))
             }
         };
+        // `let a <- b` lends an object, where `let a = b` asks for an owner.
+        if flavor.rebinds() && self.eat("<-") {
+            let value = self.expr(0, 0)?;
+            return Ok(Stmt::Let(name, ty, arrow::source(value), flavor));
+        }
         self.need("=")?;
         let value = self.expr(0, 0)?;
         Ok(Stmt::Let(name, ty, value, flavor))
@@ -5354,7 +5361,13 @@ struct Binding {
     task_result_consumed: bool,
     flavor: BindingFlavor,
     loan_root: Option<usize>,
+    /// Every lender, when paths that left different values here have joined.
+    /// The binding is then its own `loan_root`, so that a further loan keeps
+    /// it from being set.
+    lenders: BTreeSet<usize>,
     loan_expired: bool,
+    /// It borrowed a local that has gone out of scope.
+    lender_gone: bool,
     returned_read_loan: bool,
 }
 type Scope = HashMap<String, Binding>;
@@ -5869,7 +5882,9 @@ impl<'d> Checker<'d> {
                 task_result_consumed: false,
                 flavor,
                 loan_root,
+                lenders: BTreeSet::new(),
                 loan_expired: false,
+                lender_gone: false,
                 returned_read_loan: false,
             },
         );
@@ -5889,6 +5904,11 @@ impl<'d> Checker<'d> {
         }
         if binding.moved {
             return Err(error(format!("E_MOVED: use after move: {name}")));
+        }
+        if binding.lender_gone {
+            return Err(error(format!(
+                "E_LIFETIME: {name} borrows a local that went out of scope; move the value with take!"
+            )));
         }
         Ok(binding)
     }
@@ -5918,7 +5938,7 @@ impl<'d> Checker<'d> {
             // of its owner. Its loan still prevents mutation or transfer.
             if binding.loan_root.is_some() && !name.starts_with("$array") {
                 binding.loan_expired = true;
-                binding.loan_root = None;
+                binding.end_loans();
             }
         }
         // The awaited operation reports its failure when it resumes.
@@ -5926,12 +5946,6 @@ impl<'d> Checker<'d> {
             audit.may_throw(scope);
         }
         Ok(())
-    }
-    fn merge_loan_expiration(binding: &mut Binding, other: &Binding) {
-        if other.loan_expired {
-            binding.loan_expired = true;
-            binding.loan_root = None;
-        }
     }
     fn check_loop_loan(original: &Binding, after: &Binding) -> Result<(), String> {
         if !original.loan_expired && after.loan_expired {
@@ -5942,13 +5956,25 @@ impl<'d> Checker<'d> {
         Ok(())
     }
     fn consume(&mut self, scope: &mut Scope, name: &str) -> Result<TypedValue, String> {
-        if let (Some(audit), Some(binding)) = (&mut self.audit, scope.get(name)) {
+        if let (Some(audit), Some(binding)) = (&mut self.audit, scope.get(name))
+            && binding.ty.owner()
+        {
             audit.take(binding);
         }
         let binding = Self::local(scope, name)?.clone();
-        // In a copy with `T` = int, `take! value` still ends the use of `value`.
-        if self.signature.copy && binding.access == Access::Copy {
+        // `take!` ends the use of a value too, such as a string or an int.
+        if binding.access == Access::Copy
+            && (self.signature.copy
+                || matches!(binding.ty, Ty::Int | Ty::Bool | Ty::Text | Ty::Enum(_)))
+        {
+            if self
+                .capture_limit
+                .is_some_and(|limit| binding.index < limit)
+            {
+                self.external_reads.insert(binding.index);
+            }
             scope.get_mut(name).expect("checked binding").moved = true;
+            self.record_exceptional_ownership(scope);
             return Ok(TypedValue::plain(binding.ty, Value::Local(binding.index)));
         }
         if !binding.ty.owner()
@@ -5962,7 +5988,7 @@ impl<'d> Checker<'d> {
             || self.temporary_exclusive.contains(&binding.index)
             || scope
                 .values()
-                .any(|other| other.loan_root == Some(binding.index))
+                .any(|other| other.borrows(binding.index))
         {
             return Err(error(
                 "E_BORROW: take requires an owner without any active loans",
@@ -6020,7 +6046,7 @@ impl<'d> Checker<'d> {
                 || self.temporary_exclusive.contains(&root)
                 || scope
                     .values()
-                    .any(|other| other.loan_root == Some(root) && Some(other.index) != value.place)
+                    .any(|other| other.borrows(root) && Some(other.index) != value.place)
             {
                 return Err(error("E_BORROW: conflicting rooted mutable loan"));
             }
@@ -6071,7 +6097,7 @@ impl<'d> Checker<'d> {
         if !field.mutable
             || !self.sees_field(class, field)
             || (field.ty.owner()
-                && !(exchanged && self.exchangeable(field.ty))
+                && !(exchanged && self.replaceable(field.ty))
                 && !matches!(field.ty, Ty::Array(kind) if !self.declarations.array_element(kind).owner()))
         {
             return Err(error(
@@ -6740,7 +6766,7 @@ impl<'d> Checker<'d> {
                     let root = local.loan_root.unwrap_or(local.index);
                     if self.temporary_exclusive.contains(&root)
                         || scope.values().any(|other| {
-                            other.loan_root == Some(root)
+                            other.borrows(root)
                                 && other.access == Access::Write
                                 && other.index != local.index
                         })
@@ -6829,7 +6855,7 @@ impl<'d> Checker<'d> {
                     let root = binding.loan_root.unwrap_or(binding.index);
                     if self.temporary_exclusive.contains(&root)
                         || scope.values().any(|other| {
-                            other.loan_root == Some(root)
+                            other.borrows(root)
                                 && other.access == Access::Write
                                 && other.index != binding.index
                         })
@@ -7193,7 +7219,7 @@ impl<'d> Checker<'d> {
                             || self.temporary_field_loans.contains(&(binding.index, index))
                             || scope
                                 .values()
-                                .any(|other| other.loan_root == Some(binding.index))
+                                .any(|other| other.borrows(binding.index))
                         {
                             return Err(error(
                                 "field move requires exclusive disjoint owner projection",
@@ -7258,8 +7284,9 @@ impl<'d> Checker<'d> {
                         self.temporary_loans.remove(&root);
                         self.temporary_field_loans.insert((root, index));
                     }
-                    if !inner.ty.owner() {
-                        return Err(error("borrow requires an object"));
+                    // Lending a value, such as a string, gives a value.
+                    if inner.access == Access::Copy && !inner.ty.owner() {
+                        return Ok(inner);
                     }
                     inner.access = Access::Read;
                     inner.writable = false;
@@ -8347,6 +8374,7 @@ impl<'d> Checker<'d> {
         })
     }
     fn merge_moves(scope: &mut Scope, alternate: &Scope) {
+        let locals = arrow::locals(scope);
         for (name, binding) in scope {
             if let Some(other) = alternate.get(name)
                 && binding.index == other.index
@@ -8356,7 +8384,8 @@ impl<'d> Checker<'d> {
                     .moved_fields
                     .extend(other.moved_fields.iter().copied());
                 binding.task_result_consumed |= other.task_result_consumed;
-                Self::merge_loan_expiration(binding, other);
+                binding.join_loans(other);
+                binding.end_lost_loans(&locals);
             }
         }
     }
@@ -8432,6 +8461,7 @@ impl<'d> Checker<'d> {
                 continue;
             };
             Self::check_loop_loan(original, next)?;
+            arrow::check_round(name, original, next, before)?;
             if original.ty.owner()
                 && (next.moved != original.moved
                     || next.moved_fields != original.moved_fields
@@ -8720,7 +8750,7 @@ impl<'d> Checker<'d> {
                     .iter()
                     .any(|stmt| Self::statement_may_use(stmt, name))
             {
-                binding.loan_root = None;
+                binding.end_loans();
                 // The alias cannot be read again after releasing the owner.
                 binding.loan_expired = true;
             }
@@ -8891,6 +8921,7 @@ impl<'d> Checker<'d> {
                     result.extend(self.destructure(scope, names, value, *flavor)?)
                 }
                 Stmt::Let(name, annotation, expression, flavor) => {
+                    let (expression, lent) = arrow::lent(expression);
                     let projected = matches!(expression, Expr::Member(..) | Expr::Index(..))
                         || matches!(expression, Expr::Call(callee, _) if matches!(callee.as_ref(), Expr::Member(_, method) if method == "get" || method == "unwrap"));
                     // An explicit shared borrow fixes the permission of a val even
@@ -8948,6 +8979,7 @@ impl<'d> Checker<'d> {
                         && (*flavor == BindingFlavor::Read
                             || projected
                             || explicit_shared_loan
+                            || lent
                             || returned_read_loan)
                         && value.root.is_some()
                     {
@@ -8995,13 +9027,14 @@ impl<'d> Checker<'d> {
                             .get(name)
                             .ok_or_else(|| error(format!("unbound name {name}")))?
                             .clone();
+                        arrow::refuse_self_move(name, value)?;
                         if binding.flavor.rebinds()
                             && binding.access == Access::Own
                             && let Some(schema) = self.declarations.byte_option_schema(binding.ty)
                         {
                             if scope
                                 .values()
-                                .any(|other| other.loan_root == Some(binding.index))
+                                .any(|other| other.borrows(binding.index))
                             {
                                 return Err(error("byte option rebind conflicts with live loan"));
                             }
@@ -9023,7 +9056,7 @@ impl<'d> Checker<'d> {
                         {
                             if scope
                                 .values()
-                                .any(|other| other.loan_root == Some(binding.index))
+                                .any(|other| other.borrows(binding.index))
                             {
                                 return Err(error("byte owner rebind conflicts with live loan"));
                             }
@@ -9049,12 +9082,17 @@ impl<'d> Checker<'d> {
                             self.uses_cli = true;
                             continue;
                         }
-                        if binding.moved || !binding.flavor.rebinds() || binding.ty.owner() {
+                        if binding.flavor.rebinds() && self.replaceable(binding.ty) {
+                            self.set_owner(scope, name, value, &mut result)?;
+                            continue;
+                        }
+                        if !binding.flavor.rebinds() || binding.ty.owner() {
                             return Err(error("set requires a rebindable scalar"));
                         }
                         let value = self.expression(scope, value)?.expect(binding.ty, false)?;
                         let value = self.hoist_numeric_continuations(value, &mut result)?;
                         result.push(Instruction::Set(binding.index, value));
+                        scope.get_mut(name).expect("checked binding").moved = false;
                     }
                     Expr::Member(receiver, name) => {
                         if let Some((index, ty, mutable)) = self.state_member(receiver, name)? {
@@ -9073,8 +9111,7 @@ impl<'d> Checker<'d> {
                                 let rhs = self
                                     .expression_expected(scope, value, Some(ty))?
                                     .expect(ty, ty.owner())?;
-                                let root = Some(MAX_LOCALS + index);
-                                if scope.values().any(|binding| binding.loan_root == root) {
+                                if scope.values().any(|binding| binding.borrows(MAX_LOCALS + index)) {
                                     return Err(error(
                                         "E_BORROW: a borrowed state field cannot be replaced",
                                     ));
@@ -9097,18 +9134,26 @@ impl<'d> Checker<'d> {
                             continue;
                         }
                         let before = self.temporary_loans.clone();
+                        // A field that was moved out may be set again.
+                        let empty = self.emptied_field(scope, receiver, name);
+                        if let Some((local, field)) = &empty {
+                            let binding = scope.get_mut(local).expect("checked binding");
+                            binding.moved_fields.remove(field);
+                        }
                         let receiver = self.expression(scope, receiver)?;
+                        if let Some((local, field)) = &empty {
+                            let binding = scope.get_mut(local).expect("checked binding");
+                            binding.moved_fields.insert(*field);
+                        }
                         if matches!(receiver.ty, Ty::Row(_)) {
                             let code = self.set_row_field(scope, receiver, name, value, &before)?;
                             result.push(code);
                             continue;
                         }
-                        let (class, index, ty) = self.mutable_field(&receiver, name, false)?;
+                        let (class, index, ty) = self.mutable_field(&receiver, name, true)?;
                         // Evaluate the target once. A RHS may read the same
                         // receiver before the write, but cannot move it.
-                        let rhs = self
-                            .expression_expected(scope, value, Some(ty))?
-                            .expect(ty, ty.owner())?;
+                        let rhs = self.field_source(scope, name, value, ty)?;
                         let receiver = self.acquire_write(scope, receiver, &before)?;
                         result.push(Instruction::SetField(
                             class,
@@ -9116,8 +9161,12 @@ impl<'d> Checker<'d> {
                             ty,
                             receiver.value,
                             rhs,
-                            false,
+                            empty.is_some(),
                         ));
+                        if let Some((local, field)) = empty {
+                            let binding = scope.get_mut(&local).expect("checked binding");
+                            binding.moved_fields.remove(&field);
+                        }
                     }
                     Expr::Index(rows, index) => {
                         // `set rows[i] <- row` replaces every column of one row.
@@ -9535,7 +9584,7 @@ impl<'d> Checker<'d> {
                     if !yes_returns && !no_returns {
                         Self::check_request_join(scope, &yes_scope, &no_scope)?;
                     }
-                    for (name, binding) in scope.iter_mut() {
+                    for (name, binding) in scope.iter() {
                         if matches!(binding.ty, Ty::TryWrite(_))
                             && !yes_returns
                             && !no_returns
@@ -9545,23 +9594,13 @@ impl<'d> Checker<'d> {
                                 "immediate write outcome owner must be consumed on both continuing branches",
                             ));
                         }
-                        if !yes_returns {
-                            binding.moved |= yes_scope[name].moved;
-                            binding
-                                .moved_fields
-                                .extend(yes_scope[name].moved_fields.iter().copied());
-                            binding.task_result_consumed |= yes_scope[name].task_result_consumed;
-                            Self::merge_loan_expiration(binding, &yes_scope[name]);
-                        }
-                        if !no_returns {
-                            binding.moved |= no_scope[name].moved;
-                            binding
-                                .moved_fields
-                                .extend(no_scope[name].moved_fields.iter().copied());
-                            binding.task_result_consumed |= no_scope[name].task_result_consumed;
-                            Self::merge_loan_expiration(binding, &no_scope[name]);
-                        }
                     }
+                    let arms = [(yes_returns, yes_scope), (no_returns, no_scope)];
+                    Self::join_arms(
+                        scope,
+                        arms.into_iter()
+                            .filter_map(|(returns, arm)| (!returns).then_some(arm)),
+                    );
                     returned = yes_returns && no_returns;
                     result.push(Instruction::If(condition, yes, no));
                 }
