@@ -323,6 +323,15 @@ impl Declarations {
             types.len() - 1
         }))
     }
+    /// How a message names the compiled function at `index`. Function values come
+    /// after the declared functions and their row variants.
+    pub(super) fn callable_name(&self, index: usize) -> &str {
+        if index < self.functions.len() || self.variant(index).is_some() {
+            &self.callable(index).name
+        } else {
+            "a function value"
+        }
+    }
     /// Adds the bodies of function values behind the declared functions and makes
     /// them the targets of their types. True when a call has to choose.
     pub(super) fn link_lambdas(&self, lambdas: Vec<Lambda>, functions: &mut Vec<Function>) -> bool {
@@ -696,6 +705,7 @@ impl Checker<'_> {
             return Err(error("a function type has no parameter names"));
         }
         let arguments = self.call_arguments(scope, args, &formals, true, None, true)?;
+        Self::no_rows(&arguments)?;
         let value = Value::InterfaceCall(targets, Box::new(receiver.value), arguments);
         Ok(if result.owner() {
             TypedValue::owned(result, value)

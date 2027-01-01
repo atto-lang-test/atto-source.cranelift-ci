@@ -65,8 +65,12 @@ host and refuses each host call in turn.
 It compares the exported words of both compilers, then runs LLVM's unmodified
 hot-deploy and migration test hosts for all four pairings of running image and
 upgrade: canary, promote, supervisor restart, rollback, derived migrations and
-written migration blocks, under ASan and UBSan. CI does not run this script yet, because it needs
-both compilers.
+written migration blocks, under ASan and UBSan.
+
+`.github/workflows/native-actor-image-cross-compiler.yml` builds both compilers
+and runs that script, then atto-polyglot-actors' `scripts/test-native-images.sh`
+with the same two compilers. It pins the other two repositories to exact
+commits. To try newer ones, start it by hand with `llvm_ref` or `polyglot_ref`.
 
 Executed on macOS arm64 against atto-source.llvm `9ce61ffca`, and on Linux
 x86-64 (emulated on an arm64 Mac) against `530f8fe4a`.

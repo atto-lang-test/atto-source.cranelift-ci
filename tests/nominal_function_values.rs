@@ -246,6 +246,33 @@ fn programs_outside_the_profile_are_refused() {
     }
 }
 
+/// A stored row can lend its fields and its methods to a function value, but not
+/// itself, as with a call through an interface.
+#[test]
+fn stored_rows_work_with_function_values() {
+    let class = "define inverted class Particle as
+      pub let int x;
+      pub constructor(int x) { self.x = x; }
+      pub shift((fnc(int) => int) f): int { return f(self.x); }
+    end";
+    let rows = "const mut ps = new InvertedArray<Particle>(); ps.push(new Particle(20)); ps.push(new Particle(1));";
+    let source = format!(
+        "{class} pub fnc main(): int {{ {rows}
+           val (fnc(int) => int) f = |n| -> n * 2;
+           let int sum = 0;
+           for (const p of ps) {{ sum = sum + f(p.x); }}
+           return sum - ps[1].shift(f) + ps[1].shift(|n| -> n + 1);
+         }}"
+    );
+    assert_eq!(run(&source), Some(42));
+    let source = format!(
+        "{class} fnc first((fnc(Particle) => int) f): int {{ {rows} return f(ps[0]); }}
+         pub fnc main(): int {{ return first(|p| -> p.x); }}"
+    );
+    let error = compile(&source).expect_err(&source);
+    assert!(error.contains("E_INVERTED_ESCAPE"), "{error}");
+}
+
 /// Coverage and index facts know no lambdas yet, and say so. A program that only
 /// passes named functions has both.
 #[test]
