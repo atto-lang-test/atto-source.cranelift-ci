@@ -11,6 +11,7 @@ pub(crate) const STATE_ARRAY: u64 = 4;
 pub(crate) struct MailActorSignature {
     pub(crate) messages: Vec<Ty>,
     pub(crate) init_types: Vec<Ty>,
+    init_names: Vec<String>,
     pub(crate) state_kinds: Vec<u64>,
     /// Each state field and its first runtime cell; an enum takes several, and an
     /// `InvertedArray` takes one per column.
@@ -44,6 +45,10 @@ pub(crate) struct MailActorProgram {
     pub(crate) serial: bool,
     pub(crate) messages: Vec<ActorValueLayout>,
     pub(crate) init: Vec<ActorValueLayout>,
+    /// "customer:String,number:int" for an operator who chooses a rollout's
+    /// actors by an argument; any other type is `other`. Two versions that
+    /// differ only in the names are compatible.
+    pub(crate) arguments: String,
     pub(crate) state_kinds: Vec<u64>,
     pub(crate) contract: MailActorContract,
     pub(crate) start: usize,
@@ -55,6 +60,15 @@ pub(crate) struct MailActorProgram {
 }
 
 impl MailActorSignature {
+    fn arguments(&self) -> String {
+        let each = self.init_names.iter().zip(&self.init_types);
+        let each = each.map(|(name, ty)| match ty {
+            Ty::Int => format!("{name}:int"),
+            Ty::Text => format!("{name}:String"),
+            _ => format!("{name}:other"),
+        });
+        each.collect::<Vec<_>>().join(",")
+    }
     /// Position among all arrays of the actor of the one in `cell`.
     fn state_array(&self, cell: usize) -> usize {
         let before = &self.state_kinds[..cell];
@@ -136,7 +150,7 @@ impl Parser {
             (false, false) => ReceiverMode::Implicit,
         };
         self.need(")")?;
-        let name = self.name()?;
+        let name = (self.name()?, self.type_parameters()?);
         let (params, _) = self.parameters(false)?;
         let receiver = Receiver {
             mode,
@@ -150,7 +164,7 @@ impl Parser {
         (owner, type_parameters): (String, Vec<generics::TypeParameter>),
         public: bool,
         receiver: Receiver,
-        name: String,
+        (name, own_parameters): (String, Vec<generics::TypeParameter>),
         params: Vec<Parameter>,
     ) -> Result<OutsideMethod, String> {
         let targets = self.targets.len();
@@ -170,7 +184,7 @@ impl Parser {
         self.need("{")?;
         let body = self.statements(&["}"], 0)?;
         self.need("}")?;
-        if !type_parameters.is_empty() {
+        if !(type_parameters.is_empty() && own_parameters.is_empty()) {
             self.no_targets_since(targets)?;
         }
         Ok(OutsideMethod {
@@ -180,6 +194,7 @@ impl Parser {
             effects,
             function: RawFunction {
                 receiver,
+                type_parameters: own_parameters,
                 ..actor_function(name, false, params, result, body)
             },
         })
@@ -297,6 +312,11 @@ pub(super) fn add_actor_member(
     member: RawFunction,
     effects: (bool, bool),
 ) -> Result<(), String> {
+    if !member.type_parameters.is_empty() {
+        return Err(error(
+            "E_GENERIC: generic functions in an actor are not supported yet",
+        ));
+    }
     if members
         .iter()
         .any(|(known, _)| known.name == member.name && known.params.len() == member.params.len())
@@ -546,6 +566,8 @@ impl Declarations {
             .map(|param| self.resolve_member(unit, &param.ty))
             .collect::<Result<Vec<_>, _>>()?;
         let init_layouts = layouts(&init_types)?;
+        let init_names = first.0.params.iter().map(|param| param.name.clone());
+        let init_names = init_names.collect();
         let mut open: HashMap<String, bool> = actor
             .fields
             .iter()
@@ -653,6 +675,7 @@ impl Declarations {
             mail: Some(MailActorSignature {
                 messages,
                 init_types,
+                init_names,
                 state_kinds,
                 slots,
                 literals,
@@ -1362,9 +1385,7 @@ impl Declarations {
                     **value == id && self.units[*unit].declares_type(name)
                 })
                 .min();
-            found.map_or_else(String::new, |((unit, name), _)| {
-                self.unit_name(*unit) + name
-            })
+            found.map_or_else(String::new, |(key, _)| self.contract_name(key))
         };
         match ty {
             Ty::Int => "int".into(),
@@ -1411,6 +1432,33 @@ impl Declarations {
             _ => "?".into(),
         }
     }
+    /// The name of a declared type. A copy of a generic one is spelled with its
+    /// type arguments. Its own name holds the places of files in the program,
+    /// which an import can move.
+    fn contract_name(&self, key: &(usize, String)) -> String {
+        let Some(((unit, name), arguments)) = self.templates.origins.get(key) else {
+            return self.unit_name(key.0) + &key.1;
+        };
+        let arguments: Vec<_> = arguments
+            .iter()
+            .map(|ty| self.contract_syntax(ty))
+            .collect();
+        format!("{}{name}<{}>", self.unit_name(*unit), arguments.join(", "))
+    }
+    fn contract_syntax(&self, ty: &TypeSyntax) -> String {
+        let name = match ty.name.as_slice() {
+            [marker, unit, name] if marker == generics::UNIT => {
+                let unit = unit.parse().expect("the unit of a resolved type");
+                return self.contract_name(&(unit, name.clone()));
+            }
+            name => name.join("."),
+        };
+        if ty.args.is_empty() {
+            return name;
+        }
+        let args: Vec<_> = ty.args.iter().map(|ty| self.contract_syntax(ty)).collect();
+        format!("{name}<{}>", args.join(", "))
+    }
     fn unit_name(&self, unit: usize) -> String {
         let unit = &self.units[unit];
         let mut name = String::new();
@@ -1436,6 +1484,7 @@ impl Declarations {
                     serial: actor.serial,
                     messages: mail.message_layouts.clone(),
                     init: mail.init_layouts.clone(),
+                    arguments: mail.arguments(),
                     state_kinds: mail.state_kinds.clone(),
                     contract: self.mail_contract(actor, mail),
                     start: tasks[&actor.init.expect("start hook")],
@@ -1477,6 +1526,30 @@ mod tests {
 
     // A changed column must change the text: it is all that keeps an upgrade
     // from reading the arrays of the old code as something else.
+    #[test]
+    fn arguments_are_described_apart_from_the_contract() {
+        let described = |start: &str| {
+            let source = format!(
+                "define enum Tier {{ Basic, Gold }}
+                 define actor Cart as
+                   state {{ let int total = 0; }}
+                   {start}: void using state.write {{ return; }}
+                   receive(ActorMail<int> mail): void using state.write {{
+                     self.handle_state(critical-write |s| -> {{ s.total = mail.value; }});
+                   }}
+                 end
+                 pub fnc main(): int {{ val c = spawn Cart(\"a\", Tier.Basic, 1); c.send(1); return 0; }}"
+            );
+            let mut program = parse(&source, &[]).unwrap();
+            let actor = program.mail_actors.remove(0);
+            (actor.arguments, actor.contract.init)
+        };
+        let (first, contract) = described("init(String customer, Tier tier, int number)");
+        assert_eq!(first, "customer:String,tier:other,number:int");
+        let (renamed, same) = described("init(String buyer, Tier tier, int count)");
+        assert_eq!(renamed, "buyer:String,tier:other,count:int");
+        assert_eq!(contract, same);
+    }
     #[test]
     fn the_contract_names_every_state_array() {
         let source = "define enum Colour { Red, Blue }
