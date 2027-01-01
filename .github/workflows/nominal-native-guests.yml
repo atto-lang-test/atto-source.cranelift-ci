@@ -83,7 +83,7 @@ jobs:
       - name: Run the programs with threads, tasks and isolated actors
         env:
           # A commit of atto-source.llvm, which holds the runtime.
-          RUNTIME_COMMIT: 852b0edd0b4ead677b736dd72fface13c9dad6f6
+          RUNTIME_COMMIT: be7eb2e8a81b2b7bb5d0d7036865954deb437f3a
           SANITIZE: ${{ matrix.sanitize }}
         run: |
           set -euo pipefail
