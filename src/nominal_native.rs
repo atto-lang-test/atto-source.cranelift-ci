@@ -1350,6 +1350,7 @@ impl Lower<'_, '_> {
                     }
                     Binary::Double(op) => self.double(*op, lhs, rhs),
                     Binary::BitAnd => self.builder.ins().band(lhs, rhs),
+                    Binary::BitOr => self.builder.ins().bor(lhs, rhs),
                     Binary::BitXor => self.builder.ins().bxor(lhs, rhs),
                     Binary::Rem | Binary::Mod => {
                         let valid = self.builder.ins().icmp_imm_s(IntCC::NotEqual, rhs, 0);
