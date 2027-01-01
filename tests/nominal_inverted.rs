@@ -435,6 +435,43 @@ fn a_row_never_leaves_its_store() {
     );
 }
 
+/// A `mut` parameter takes a loan or an owned object. Its body decides which
+/// calls are possible, and a stored row can only be lent.
+#[test]
+fn rows_and_parameters_that_accept_ownership() {
+    let source = |declared: &str, main: &str| {
+        format!(
+            "{POINT}{declared}\npub fnc main(): int {{ const mut ps = new InvertedArray<Point>(); ps.push(1, 2); {main} }}"
+        )
+    };
+    let bump = "fnc bump(mut Point p): int { p.x = p.x + 10; return p.x; }
+        fnc grow(mut InvertedArray<Point> all): int { all.push(7, 8); return all.size; }";
+    check(
+        &source(
+            bump,
+            "val a = bump(borrow! mut ps[0]); val b = bump(new Point(3, 4));
+             val c = grow(borrow! mut ps);
+             return a * 10000 + b * 100 + c * 10 + ps[1].x - ps[0].x + 11;",
+        ),
+        111_327,
+    );
+    rejects(
+        &source(
+            "define class Box as val Point p; end
+             fnc keep(mut Point p): Box { return new Box(take! p); }",
+            "val b = keep(borrow! mut ps[0]); return b.p.x;",
+        ),
+        "E_OWNERSHIP",
+    );
+    rejects(
+        &source(
+            "fnc swap(rebind Point p): int { p = new Point(5, 6); return p.x; }",
+            "return swap(ps[0]);",
+        ),
+        "E_INVERTED_ESCAPE",
+    );
+}
+
 #[test]
 fn unsupported_layouts_are_named() {
     let main = "pub fnc main(): int { return 0; }";
