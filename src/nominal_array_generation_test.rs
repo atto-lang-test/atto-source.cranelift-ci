@@ -11,16 +11,21 @@ use programs::programs;
 /// Keeps each value it is given and rejects any handle it did not issue.
 const REGIONS: &str = "#include <stdint.h>
 #include <stdlib.h>
-static struct { int64_t live, size, at[16]; } arrays[262144];
+/* Starts with what compiled code reads through a view. */
+static struct { int64_t *values; uint64_t capacity; int64_t size, live, at[16]; } arrays[262144];
 static int64_t tokens, records[65536][8], record_count, open_regions;
 int32_t oreslang_int_array_try_region_open(int64_t* out) { ++open_regions; *out = 7; return 0; }
 void oreslang_int_array_region_close(int64_t region) { if (region != 7) abort(); --open_regions; }
 int32_t oreslang_int_array_try_new(int64_t region, int64_t* out) {
     if (region != 7 || tokens == 262143) return 1;
-    *out = ++tokens; arrays[tokens].live = 1; return 0;
+    *out = ++tokens; arrays[tokens].live = 1; arrays[tokens].values = arrays[tokens].at; return 0;
 }
 static int owned(int64_t region, int64_t token) {
     return region == 7 && token > 0 && token <= tokens && arrays[token].live;
+}
+const void* atto_int_array_view(int64_t region, int64_t token) {
+    if (!owned(region, token)) abort();
+    return &arrays[token];
 }
 int32_t oreslang_int_array_try_add(int64_t region, int64_t token, int64_t value) {
     if (!owned(region, token) || arrays[token].size == 16) return 1;
@@ -36,7 +41,7 @@ int32_t oreslang_int_array_try_get_copy(int64_t region, int64_t token, int64_t i
 }
 void oreslang_int_array_drop(int64_t region, int64_t token) {
     if (!owned(region, token)) abort();
-    arrays[token].live = 0;
+    arrays[token].live = 0; arrays[token].size = 0;
 }
 int64_t ores_record_region_begin(void) { return 0; }
 int64_t ores_record_region_end(void) { return 0; }
