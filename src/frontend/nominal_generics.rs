@@ -32,7 +32,9 @@ const RESERVED: &[&str] = &[
 
 /// Whether `name` already means a type everywhere.
 pub(super) fn is_type_word(name: &str) -> bool {
-    RESERVED.contains(&name) || primitive_type(name).is_some()
+    RESERVED.contains(&name)
+        || primitive_type(name).is_some()
+        || crate::frontend::primitive_spelling::is_type_name(name)
 }
 
 impl Parser {
@@ -124,7 +126,7 @@ fn walk_function(function: &mut RawFunction, visit: &mut Visit<'_>) -> Result<()
     visit(Node::Type(&mut function.result))?;
     walk_body(&mut function.body, visit)
 }
-fn walk_fields(fields: &mut [RawField], visit: &mut Visit<'_>) -> Result<(), String> {
+pub(super) fn walk_fields(fields: &mut [RawField], visit: &mut Visit<'_>) -> Result<(), String> {
     for field in fields {
         visit(Node::Type(&mut field.ty))?;
         if let Some(init) = &mut field.init {
@@ -182,6 +184,9 @@ pub(super) fn walk_unit(unit: &mut RawUnit, visit: &mut Visit<'_>) -> Result<(),
     for class in &mut unit.classes {
         walk_class(class, visit)?;
     }
+    for class in &mut unit.errors {
+        class.walk(visit)?;
+    }
     for interface in &mut unit.interfaces {
         walk_interface(interface, visit)?;
     }
@@ -214,6 +219,7 @@ fn walk_statement(statement: &mut Stmt, visit: &mut Visit<'_>) -> Result<(), Str
         | Stmt::InitField(_, value)
         | Stmt::Panic(value)
         | Stmt::Throw(value)
+        | Stmt::Raise(value)
         | Stmt::Eval(value) => walk_expr(value, visit),
         Stmt::Set(place, value) => {
             visit(Node::Place(place))?;
@@ -263,6 +269,14 @@ fn walk_statement(statement: &mut Stmt, visit: &mut Visit<'_>) -> Result<(), Str
             walk_body(body, visit)?;
             walk_body(catch, visit)
         }
+        Stmt::Protect(body, cleanup) => {
+            walk_body(body, visit)?;
+            for (_, ty, value) in &mut cleanup.captures {
+                visit(Node::Type(ty))?;
+                walk_expr(value, visit)?;
+            }
+            walk_body(&mut cleanup.body, visit)
+        }
         Stmt::Return(value) => value
             .iter_mut()
             .try_for_each(|value| walk_expr(value, visit)),
@@ -281,7 +295,9 @@ pub(super) fn walk_expr(expr: &mut Expr, visit: &mut Visit<'_>) -> Result<(), St
         | Expr::Text(_)
         | Expr::Name(_)
         | Expr::Sleep(_)
-        | Expr::Symbol(_) => Ok(()),
+        | Expr::Symbol(_)
+        | Expr::Caught(_, None) => Ok(()),
+        Expr::IsError(_, ty) | Expr::Caught(_, Some(ty)) => visit(Node::Type(ty)),
         Expr::Member(value, _)
         | Expr::Prefix(_, value)
         | Expr::Lambda(_, _, value)
