@@ -622,13 +622,14 @@ fn binary_rank(op: &str) -> Option<u8> {
     Some(match op {
         "||" | "or" | "|>" | "pipe" => 10,
         "&&" | "and" => 11,
-        "^^" => 12,
-        "&" => 13,
-        "==" | "!=" | "eq" | "neq" | "is" => 14,
-        "<" | "<=" | ">" | ">=" => 15,
-        "<<<" | ">>>" | "ashr" => 16,
-        "+" | "-" => 17,
-        "*" | "/" => 18,
+        "|" => 12,
+        "^^" | "xor" => 13,
+        "&" => 14,
+        "==" | "!=" | "eq" | "neq" | "is" => 15,
+        "<" | "<=" | ">" | ">=" => 16,
+        "<<<" | ">>>" | "ashr" => 17,
+        "+" | "-" => 18,
+        "*" | "/" => 19,
         _ => return None,
     })
 }
@@ -3534,6 +3535,7 @@ pub(crate) enum Binary {
     /// Euclidean modulus; never negative.
     Mod,
     BitAnd,
+    BitOr,
     BitXor,
     ShiftLeft,
     LogicalShiftRight,
@@ -8468,7 +8470,9 @@ impl<'d> Checker<'d> {
                     ("-", Ty::Int) => (Binary::Sub, Ty::Int),
                     ("*", Ty::Int) => (Binary::Mul, Ty::Int),
                     ("&", Ty::Int) => (Binary::BitAnd, Ty::Int),
+                    ("|", Ty::Int) => (Binary::BitOr, Ty::Int),
                     ("^^", Ty::Int) => (Binary::BitXor, Ty::Int),
+                    ("^^" | "xor", Ty::Bool) => (Binary::Ne, Ty::Bool),
                     ("<<<", Ty::Int) => (Binary::ShiftLeft, Ty::Int),
                     (">>>", Ty::Int) => (Binary::LogicalShiftRight, Ty::Int),
                     ("ashr", Ty::Int) => (Binary::ArithmeticShiftRight, Ty::Int),
@@ -9064,6 +9068,12 @@ impl<'d> Checker<'d> {
                                     Box::new(fallback),
                                 ),
                             ));
+                        }
+                        if name == "expect" {
+                            let [message] = args else {
+                                return Err(error("expect requires one String message"));
+                            };
+                            return self.expect_success(scope, receiver, message);
                         }
                         if !args.is_empty() {
                             return Err(error("sum inspection arity"));
@@ -9670,6 +9680,7 @@ impl<'d> Checker<'d> {
                 | Binary::Mul
                 | Binary::Div
                 | Binary::BitAnd
+                | Binary::BitOr
                 | Binary::LogicalShiftRight
                 | Binary::Eq
                 | Binary::Ne
