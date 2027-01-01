@@ -3026,8 +3026,40 @@ pub(crate) struct TaskSignature {
     pub(crate) captures: Vec<(usize, Ty)>,
     pub(crate) layout: Option<ActorValueLayout>,
 }
+/// Which types can never hold an array, at any depth. A type that is not listed
+/// may hold one.
+#[derive(Default, PartialEq)]
+pub(crate) struct ArrayFreeTypes {
+    /// Per class, whether each field is free of arrays.
+    classes: Vec<Vec<bool>>,
+    options: Vec<bool>,
+    results: Vec<bool>,
+}
+impl ArrayFreeTypes {
+    pub(crate) fn ty(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Int | Ty::Bool | Ty::Text | Ty::Void | Ty::Enum(_) => true,
+            Ty::Class(class) => self.class(class),
+            Ty::Option(index) => self.options.get(index).is_some_and(|free| *free),
+            Ty::Result(index) => self.results.get(index).is_some_and(|free| *free),
+            _ => false,
+        }
+    }
+    pub(crate) fn class(&self, class: usize) -> bool {
+        self.classes
+            .get(class)
+            .is_some_and(|fields| fields.iter().all(|free| *free))
+    }
+    pub(crate) fn field(&self, class: usize, field: usize) -> bool {
+        self.classes
+            .get(class)
+            .and_then(|fields| fields.get(field))
+            .is_some_and(|free| *free)
+    }
+}
 pub(crate) struct Program {
     pub(crate) functions: Vec<Function>,
+    pub(crate) array_free: ArrayFreeTypes,
     pub(crate) entry: usize,
     pub(crate) uses_text: bool,
     pub(crate) uses_arrays: bool,
@@ -3361,6 +3393,39 @@ impl Declarations {
             fields: fields.len() as u64,
             text_mask,
         })
+    }
+    fn array_free_types(&self) -> ArrayFreeTypes {
+        let options = self.option_types.borrow();
+        let results = self.result_types.borrow();
+        // Start with everything free, then remove what reaches another type.
+        // This way a class that only holds itself stays free.
+        let mut free = ArrayFreeTypes {
+            classes: self
+                .classes
+                .iter()
+                .map(|class| vec![true; class.fields.len()])
+                .collect(),
+            options: vec![true; options.len()],
+            results: vec![true; results.len()],
+        };
+        loop {
+            let next = ArrayFreeTypes {
+                classes: self
+                    .classes
+                    .iter()
+                    .map(|class| class.fields.iter().map(|field| free.ty(field.ty)).collect())
+                    .collect(),
+                options: options.iter().map(|ty| free.ty(*ty)).collect(),
+                results: results
+                    .iter()
+                    .map(|(ok, failure)| free.ty(*ok) && free.ty(*failure))
+                    .collect(),
+            };
+            if next == free {
+                return free;
+            }
+            free = next;
+        }
     }
     fn array_element(&self, id: usize) -> Ty {
         self.array_types.borrow()[id]
@@ -4438,6 +4503,7 @@ impl Declarations {
                         // the value, so a call has to transfer it.
                         if formal.rebind && formal.transfer {
                             formal.loan = Loan::Take;
+                            formal.declared = Loan::Take;
                         }
                         params.push(formal);
                     }
@@ -5421,9 +5487,15 @@ impl<'d> Checker<'d> {
             _ => false,
         };
         if formal.transfer && formal.loan == Loan::Take && lent {
+            // Only an interface method declares a transfer without `take!`.
+            let reason = if formal.declared == Loan::Take {
+                "through an interface, rebind parameter {} always receives the value"
+            } else {
+                "the body keeps parameter {}, so a loan is not enough"
+            };
             return Err(error(format!(
-                "E_OWNERSHIP: the body keeps parameter {}, so a loan is not enough; pass it with take!",
-                formal.name
+                "E_OWNERSHIP: {}; pass it with take!",
+                reason.replace("{}", &formal.name)
             )));
         }
         let mut value = self.argument_value(scope, arg, formal.ty, exclusive)?;
@@ -9730,9 +9802,11 @@ fn checked_root(
         ));
     }
     let mail_actors = declarations.mail_programs(&mail_tasks);
+    let array_free = declarations.array_free_types();
     Ok(entry.map(|entry| Program {
         mail_actors,
         functions,
+        array_free,
         entry,
         uses_text,
         uses_arrays,
