@@ -2,11 +2,12 @@ name: Event-sourced durable actors
 on:
   pull_request:
     paths:
-      - shared/event-sourced-reader/**
       - src/event_sourced_native.rs
+      - src/event_sourced_reader/**
       - src/main.rs
       - src/sha256.rs
       - Cargo.lock
+      - scripts/copy-event-sourced-reader.sh
       - tests/event_sourced_*
       - .github/workflows/event-sourced-actors.yml
 permissions:
@@ -35,7 +36,7 @@ jobs:
         with:
           persist-credentials: false
       - id: llvm
-        run: echo "commit=$(cat shared/event-sourced-reader/SOURCE)" >> "$GITHUB_OUTPUT"
+        run: echo "commit=$(cat src/event_sourced_reader/SOURCE)" >> "$GITHUB_OUTPUT"
       # The runtime and its tests are shared with this repository.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -47,12 +48,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '24'
-      - name: The reader is an exact copy
-        run: |
-          set -euo pipefail
-          for file in event_sourced lexer diag; do
-            cmp "shared/event-sourced-reader/src/$file.rs" "llvm/frontend/src/$file.rs"
-          done
+      - name: The reader is an unchanged copy
+        run: scripts/copy-event-sourced-reader.sh llvm && git diff --exit-code
       - name: Build
         run: |
           set -euo pipefail

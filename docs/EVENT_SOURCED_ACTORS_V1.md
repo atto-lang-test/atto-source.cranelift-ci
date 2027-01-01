@@ -26,14 +26,15 @@ first start reads all events again, so it takes longer.
 
 ## The shared reader
 
-`shared/event-sourced-reader` holds the code that reads and checks these actors. It is an
-exact copy from atto-source.llvm, at the commit in its `SOURCE` file. Both compilers accept
-the same programs and store the same type text because of this. To change it:
+`src/event_sourced_reader` holds the code that reads and checks these actors. It is copied
+from atto-source.llvm, at the commit in its `SOURCE` file. Both compilers accept the same
+programs and store the same type text because of this. To change it:
 
 1. Change `frontend/src/event_sourced.rs` in atto-source.llvm.
-2. Copy it here with `lexer.rs` and `diag.rs`, and update `SOURCE`.
+2. Check out the commit that has the change, and run
+   `scripts/copy-event-sourced-reader.sh path/to/atto-source.llvm`.
 
-CI fails if a copy differs. The same commit provides the runtime and the tests.
+CI fails if a copy was edited here. The same commit provides the runtime and the tests.
 
 ## Tests
 

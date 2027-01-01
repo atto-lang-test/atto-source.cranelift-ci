@@ -15,6 +15,7 @@ mod counter;
 mod coverage_v1;
 pub mod critical_gate;
 mod event_sourced_native;
+mod event_sourced_reader;
 mod frontend;
 mod guarded_i32;
 #[cfg(target_has_atomic = "64")]

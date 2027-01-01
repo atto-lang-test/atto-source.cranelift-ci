@@ -9,7 +9,7 @@
 //! is in the i64. A string is its length and its bytes. Strings point into the inputs
 //! or into constants, so the functions do not allocate.
 
-use atto_event_sourced_reader::event_sourced::{
+use crate::event_sourced_reader::event_sourced::{
     self, Actor, Arm, Case, Expr, Op, Scalar, Shape, Stmt, TypeId,
 };
 use cranelift_codegen::ir::{

@@ -6,7 +6,7 @@
 //! Floats, imaginary literals, templates and Symbols are recognised so that
 //! they can be rejected with a precise diagnostic instead of a generic error.
 
-use crate::diag::{Diagnostic, Pos};
+use super::diag::{Diagnostic, Pos};
 
 // Generated subset of atto-common-source diagnostics.rs
 const E_BANG_KEYWORD_WHITESPACE: &str = "E_BANG_KEYWORD_WHITESPACE";
@@ -454,108 +454,3 @@ fn lex_profile(source: &str, regex_guest: bool) -> Result<Vec<Token>, Diagnostic
     Ok(out)
 }
 
-#[cfg(test)]
-mod line_ending_parity_tests {
-    use super::*;
-
-    #[test]
-    fn line_comment_and_positions_match_across_endings() {
-        for newline in ["\n", "\r", "\r\n"] {
-            let source = format!("// fake /*{newline}  next");
-            let tokens = lex(&source).unwrap();
-            assert_eq!(tokens[0].tok, Tok::Ident("next".into()), "{source:?}");
-            assert_eq!(tokens[0].pos, Pos { line: 2, col: 3 });
-            assert_eq!(tokens[1].tok, Tok::Eof);
-            let block = format!("/*{newline}*/ next");
-            assert_eq!(lex(&block).unwrap()[0].pos, Pos { line: 2, col: 4 });
-            let bad = format!("// fake /*{newline}  // \u{202e}");
-            let err = lex(&bad).unwrap_err();
-            assert_eq!(err.code, "E_SOURCE_BIDI");
-            assert_eq!(err.pos, Pos { line: 2, col: 6 });
-        }
-        let tokens = lex("a\r\nb\r\rc\n d").unwrap();
-        let positions: Vec<_> = tokens[..4].iter().map(|t| t.pos).collect();
-        assert_eq!(positions, vec![
-            Pos { line: 1, col: 1 }, Pos { line: 2, col: 1 },
-            Pos { line: 4, col: 1 }, Pos { line: 5, col: 2 },
-        ]);
-    }
-
-    #[test]
-    fn compiler_emits_same_wasm_for_line_comment_endings() {
-        let baseline = crate::compile("pub fnc main(): int { return 42; }").unwrap();
-        assert!(baseline.starts_with(b"\0asm"));
-        for newline in ["\n", "\r", "\r\n"] {
-            let source = format!("// fake /*{newline}pub fnc main(): int {{ return 42; }}");
-            assert_eq!(crate::compile(&source).unwrap(), baseline, "{source:?}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod lexical_refinement_tests {
-    use super::*;
-    fn oracle(prefix: &str) -> Pos {
-        let normalized = prefix.replace("\r\n", "\n").replace('\r', "\n");
-        Pos {
-            line: normalized.chars().filter(|&c| c == '\n').count() as u32 + 1,
-            col: normalized.rsplit('\n').next().unwrap().chars().count() as u32 + 1,
-        }
-    }
-
-    #[test]
-    fn production_positions_refine_normalized_prefixes() {
-        let alphabet = ['x', ' ', '\r', '\n', 'π', '🚀'];
-        let mut cases = 0usize;
-        let mut boundaries = 0usize;
-        for len in 0..=6u32 {
-            for mut code in 0..alphabet.len().pow(len) {
-                let mut source = String::new();
-                let (mut line, mut col, mut prior) = (1u32, 1u32, false);
-                assert_eq!(Pos { line, col }, oracle(&source));
-                boundaries += 1;
-                for _ in 0..len {
-                    let c = alphabet[code % alphabet.len()];
-                    code /= alphabet.len();
-                    source.push(c);
-                    advance_source_position(c, &mut prior, &mut line, &mut col);
-                    assert_eq!(Pos { line, col }, oracle(&source), "{source:?}");
-                    boundaries += 1;
-                }
-                let prefix = format!("/*{source}*/ ");
-                let tokens = lex(&format!("{prefix}next")).unwrap();
-                assert_eq!(tokens[0].tok, Tok::Ident("next".into()));
-                assert_eq!(tokens[0].pos, oracle(&prefix));
-                assert_eq!(tokens[1].tok, Tok::Eof);
-                let raw = format!("/*{source}");
-                let error = lex(&format!("{raw}\u{202e}")).unwrap_err();
-                assert_eq!(error.code, "E_SOURCE_BIDI");
-                assert_eq!(error.pos, oracle(&raw));
-                cases += 1;
-            }
-        }
-        assert_eq!(cases, 55_987);
-        assert_eq!(boundaries, 380_713);
-        println!("LLVM_LEXICAL_REFINEMENT cases={cases} boundaries={boundaries}");
-    }
-}
-
-#[cfg(test)]
-mod removed_rt_fail_v1_tests {
-    use super::*;
-    #[test]
-    fn rejects_removed_operation_across_trivia_and_unreachable_source() {
-        for source in ["rt fail", "rt\tfail", "rt\nfail", "rt /* outer /* nested */ */ fail",
-                       "rt // comment\n fail", "return 42; rt fail"] {
-            let diagnostic = lex(source).expect_err(source);
-            assert_eq!(diagnostic.code, "E_REMOVED_RT_FAIL", "{source}");
-        }
-    }
-    #[test]
-    fn preserves_comments_literals_identifiers_and_punctuation() {
-        for source in ["// rt fail\n42", "/* rt fail /* nested */ */ 42", "\"rt fail\"",
-                       "rt_failure", "fail", "rt + fail", "rt /* fail */ other"] {
-            assert!(lex(source).is_ok(), "{source}");
-        }
-    }
-}

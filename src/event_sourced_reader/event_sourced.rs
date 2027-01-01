@@ -11,8 +11,8 @@
 //! The type text is stored with the data. See "Event-sourced actor storage v2" in
 //! atto-spec before changing anything that [`Type::text`] returns.
 
-use crate::diag::Pos;
-use crate::lexer::{self, Tok, Token};
+use super::diag::Pos;
+use super::lexer::{self, Tok, Token};
 use std::collections::HashMap;
 
 const MAX_SOURCE: usize = 65_536;
