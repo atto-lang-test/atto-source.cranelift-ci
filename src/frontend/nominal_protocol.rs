@@ -615,6 +615,14 @@ impl Checker<'_> {
         }
         Ok(())
     }
+    /// Looking at a value without a name loses it, and the handle in it:
+    /// `(await idle.call(m)).is_ok()`.
+    pub(super) fn require_named(&self, value: &TypedValue) -> Result<(), String> {
+        match self.unfinished(value.ty) {
+            Some(unused) if value.access == Access::Own => Err(error(unused)),
+            _ => Ok(()),
+        }
+    }
     /// A function that only looks at the value it is given would lose it.
     pub(super) fn require_kept(&self, formal: &Formal) -> Result<(), String> {
         match self.declarations.must_use(formal.ty) {

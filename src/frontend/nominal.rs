@@ -9100,6 +9100,7 @@ impl<'d> Checker<'d> {
                 } else {
                     self.expression(scope, receiver)?
                 };
+                self.require_named(&receiver)?;
                 self.note_property(Some(receiver.ty), name);
                 if self.extension(receiver.ty, name).is_some() {
                     return Err(error(format!(
@@ -10330,6 +10331,7 @@ impl<'d> Checker<'d> {
                             _ => None,
                         };
                         if let Some(success) = success {
+                            self.require_named(&receiver)?;
                             return Ok(TypedValue::plain(
                                 Ty::Bool,
                                 Value::SumTest(
