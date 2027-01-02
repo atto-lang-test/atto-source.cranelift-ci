@@ -31,7 +31,7 @@ mod cli;
 use cli::CliImports;
 #[path = "nominal_nio_native.rs"]
 mod nio;
-use nio::NioImports;
+use nio::{FileImports, NioImports};
 #[path = "nominal_actor_native.rs"]
 mod generic_actor;
 #[path = "nominal_thread_native.rs"]
@@ -43,6 +43,11 @@ use crate::nominal_frontend::ActorValueLayout;
 #[path = "nominal_control_native.rs"]
 mod control;
 use control::{Control, Reason};
+#[path = "nominal_actor_code.rs"]
+mod actor_code;
+#[cfg(test)]
+#[path = "nominal_actor_code_test.rs"]
+mod actor_code_test;
 #[path = "nominal_mail_native.rs"]
 mod mail;
 #[path = "nominal_mail_schema_native.rs"]
@@ -227,6 +232,7 @@ struct Imports<T> {
     pipe: Option<PipeImports<T>>,
     channel_probe: Option<ChannelProbeImports<T>>,
     nio: Option<NioImports<T>>,
+    files: Option<FileImports<T>>,
     mail: Option<MailImports<T>>,
 }
 impl Imports<FuncId> {
@@ -323,6 +329,10 @@ impl Imports<FuncId> {
         let nio = program
             .uses_nio
             .then(|| NioImports::declare(module))
+            .transpose()?;
+        let files = program
+            .uses_files
+            .then(|| FileImports::declare(module))
             .transpose()?;
         let mail = (!program.mail_actors.is_empty())
             .then(|| MailImports::declare(module, program))
@@ -458,6 +468,7 @@ impl Imports<FuncId> {
             pipe,
             channel_probe,
             nio,
+            files,
             mail,
         })
     }
@@ -479,6 +490,10 @@ impl Imports<FuncId> {
             .channel_probe
             .map(|probe| probe.references(module, ctx));
         let nio = self.nio.as_ref().map(|nio| nio.references(module, ctx));
+        let files = self
+            .files
+            .as_ref()
+            .map(|files| files.references(module, ctx));
         let mail = self.mail.map(|mail| mail.references(module, ctx));
         let mut reference = |id| module.declare_func_in_func(id, &mut ctx.func);
         Imports {
@@ -490,6 +505,7 @@ impl Imports<FuncId> {
             pipe,
             channel_probe,
             nio,
+            files,
             mail,
             begin: reference(self.begin),
             end: reference(self.end),
@@ -593,6 +609,8 @@ fn tail_output(function: &Function) -> Option<PreparedOutput> {
 
 struct FunctionGraph<'a> {
     program: &'a Program,
+    /// The functions that each function calls itself.
+    edges: &'a [Vec<usize>],
     lifetimes: &'a array_lifetime::ArrayLifetimes,
     handles: &'a array_lifetime::ArrayLifetimes,
     ids: &'a [Option<FuncId>],
@@ -3118,11 +3136,33 @@ pub(crate) fn emit_uncounted(program: &Program) -> Result<Vec<u8>, String> {
     emit_with(program, |_| Ok(Counters::Skipped))
 }
 
+/// One line for the code outside the actors and one for each actor type: its
+/// name and the SHA-256 of its code, as in `atto_source_mail_code_v1`.
+#[allow(dead_code)] // used by the CLI, not the library build
+pub(crate) fn actor_code(program: &Program) -> Result<String, String> {
+    let (_, code) = build(program, |_| Ok(Counters::Refused))?;
+    Ok(code
+        .ok_or("E_ACTOR_CODE: the program has no general actors")?
+        .to_string())
+}
+
 fn emit_with<'a>(
     program: &Program,
     counters: impl FnOnce(&mut ObjectModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
 ) -> Result<Vec<u8>, String> {
+    let (mut module, _) = build(program, counters)?;
+    module.close()?;
+    module.finish().emit().map_err(|e| e.to_string())
+}
+
+fn build<'a>(
+    program: &Program,
+    counters: impl FnOnce(&mut ObjectModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
+) -> Result<(ObjectModule, Option<actor_code::ActorCode>), String> {
     let mut module = object_module()?;
+    if !program.mail_actors.is_empty() {
+        module.record();
+    }
     if module.target_config().pointer_type() != I64 {
         return Err("E_NOMINAL_TARGET: 64-bit hosted target required".into());
     }
@@ -3363,6 +3403,7 @@ fn emit_with<'a>(
     let lifetimes = array_lifetime::ArrayLifetimes::new(program, array_lifetime::Kind::Arrays);
     let graph = FunctionGraph {
         program,
+        edges: &edges,
         lifetimes: &lifetimes,
         handles: &handles,
         ids: &ids,
@@ -3383,11 +3424,13 @@ fn emit_with<'a>(
                 .map_err(|error| format!("{error} in native callable {index}"))?;
         }
     }
+    let mut code = None;
     if hosted {
         http_program::emit_entries(&mut module, &imports, &graph, program, &texts)?;
         thread::emit_entries(&mut module, &imports, &graph)?;
         if !program.mail_actors.is_empty() {
             mail::emit_descriptors(&mut module, &graph, program)?;
+            code = Some(mail::emit_code(&mut module, program)?);
         }
     } else {
         emit_wrapper(
@@ -3396,6 +3439,5 @@ fn emit_with<'a>(
             ids[program.entry].ok_or("E_NOMINAL_ENTRY")?,
         )?;
     }
-    module.close()?;
-    module.finish().emit().map_err(|e| e.to_string())
+    Ok((module, code))
 }
