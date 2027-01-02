@@ -20,7 +20,7 @@ mod cli;
 mod coverage;
 pub(crate) use coverage::{
     CallTarget, Called, CoverCall, CoverGuard, CoverSite, Inventory, Says, actor_sites,
-    named_values, parse_covered, parse_linked, placed_sites, resolved_calls,
+    named_values, parse_covered, parse_covered_files, parse_linked, placed_sites, resolved_calls,
 };
 pub(crate) use double::DoubleOp;
 #[path = "nominal_nio.rs"]
@@ -3658,10 +3658,10 @@ impl ModuleGraph {
         let mut parsed = {
             let shared = self.dotted.seen_from(unit.scope.as_deref());
             let mut parser = Parser::with_modules(&unit.source, &unit.imports, shared)?;
-            parser.cover_file(&mut self.cover, path);
+            parser.cover_file(&mut self.cover, path, &unit.source)?;
             let parsed = parser.unit_body(false, true)?;
             parser.need("<eof>")?;
-            self.cover = parser.cover.take();
+            self.cover = parser.cover.take().or(self.cover.take());
             parsed
         };
         let mut modules = parsed.file_modules.iter();
