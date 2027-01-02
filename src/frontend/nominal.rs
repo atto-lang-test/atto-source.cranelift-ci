@@ -68,6 +68,8 @@ mod inverted;
 mod liveness;
 #[path = "nominal_mail.rs"]
 mod mail;
+#[path = "nominal_messages.rs"]
+mod messages;
 #[path = "nominal_migration.rs"]
 mod migration;
 #[path = "nominal_namespace.rs"]
@@ -87,6 +89,8 @@ pub(crate) use generic_actor::{
     PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
 };
 pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
+#[allow(unused_imports)] // used by the CLI, not the library build
+pub(crate) use messages::actor_messages;
 pub(crate) use migration::{MailDefault, MailField};
 pub(crate) use stream::StreamStage;
 
@@ -377,6 +381,11 @@ struct RawActor {
     isolated: bool,
     serial: bool,
     unary: bool,
+    /// The host stores its state; nothing but the host starts it.
+    durable: bool,
+    /// Calls `self.send`, which only a host can take.
+    outputs: bool,
+    has_state: bool,
     receive: RawFunction,
     fields: Vec<RawField>,
     receive_effects: (bool, bool),
@@ -2555,6 +2564,8 @@ impl Parser {
         })
     }
     fn actor(&mut self, public: Visibility) -> Result<RawActor, String> {
+        let first = self.at;
+        let mut durable = self.durable_modifier()?;
         let isolated = self.eat("isolated");
         let serial = if isolated { false } else { self.eat("serial") };
         let unary = !isolated && !serial && self.eat("unary");
@@ -2562,11 +2573,22 @@ impl Parser {
         if !isolated && !serial && !unary {
             self.eat("shared");
         }
+        if self.durable_modifier()? {
+            if durable {
+                return Err(mail::one_persistence_modifier());
+            }
+            durable = true;
+        }
+        if durable && self.peek() != "actor" {
+            return Err(error(
+                "E_ACTOR_PERSISTENCE_MODIFIER: `durable` and `persistent` are only for actors",
+            ));
+        }
         self.need("actor")?;
         let name = self.name()?;
         self.cover_type(Some(("actor", &name)));
         let implemented = if self.eat("implements") {
-            if isolated || unary {
+            if isolated || unary || durable {
                 return Err(error(
                     "E_TYPE: an actor with a protocol is `define actor` or `define serial actor`",
                 ));
@@ -2658,6 +2680,7 @@ impl Parser {
         let mut fields = Vec::new();
         let mut members = Vec::new();
         let mut migrations = Vec::new();
+        let mut has_state = false;
         let (mut init, mut on_start, mut receive, mut retire) = (None, None, None, None);
         while !self.eat("end") {
             if self.at_migration() {
@@ -2666,6 +2689,7 @@ impl Parser {
             }
             if self.peek() == "state" && self.tokens.get(self.at + 1).is_some_and(|t| t == "{") {
                 self.at += 2;
+                has_state = true;
                 while !self.eat("}") {
                     let field = self.actor_field(false)?;
                     mail::add_actor_field(&mut fields, field)?;
@@ -2673,6 +2697,7 @@ impl Parser {
                 continue;
             }
             if matches!(self.peek(), "let" | "val") {
+                has_state = true;
                 let field = self.actor_field(false)?;
                 mail::add_actor_field(&mut fields, field)?;
                 continue;
@@ -2688,7 +2713,13 @@ impl Parser {
                     self.eat("private");
                 }
                 self.eat("fnc");
-                self.name()?
+                let name = self.name()?;
+                if durable && matches!(name.as_str(), "load_state" | "save_state") {
+                    return Err(error(format!(
+                        "E_DURABLE_HOOK_OVERRIDE: the runtime stores the state of a durable actor; remove {name}"
+                    )));
+                }
+                name
             } else if private {
                 return Err(error("actor hooks cannot be private"));
             } else {
@@ -2748,6 +2779,11 @@ impl Parser {
             init = on_start.take();
         }
         self.cover_type(None);
+        let own_send = members.iter().any(|(member, _)| member.name == "send");
+        let outputs = !own_send
+            && self.tokens[first..self.at]
+                .windows(4)
+                .any(|words| words == ["self", ".", "send", "("]);
         Ok(RawActor {
             name,
             public,
@@ -2756,6 +2792,9 @@ impl Parser {
             isolated,
             serial,
             unary,
+            durable,
+            outputs,
+            has_state,
             receive,
             fields,
             receive_effects,
@@ -2808,7 +2847,13 @@ impl Parser {
                 .find(|word| {
                     !matches!(
                         *word,
-                        "inverted" | "isolated" | "serial" | "unary" | "shared"
+                        "inverted"
+                            | "isolated"
+                            | "serial"
+                            | "unary"
+                            | "shared"
+                            | "durable"
+                            | "persistent"
                     )
                 })
                 .is_some_and(|word| {
@@ -2987,7 +3032,7 @@ impl Parser {
                     ));
                 } else if matches!(
                     self.peek(),
-                    "actor" | "isolated" | "serial" | "unary" | "shared"
+                    "actor" | "isolated" | "serial" | "unary" | "shared" | "durable" | "persistent"
                 ) {
                     actors.push(self.actor(public)?);
                 } else {
@@ -5616,6 +5661,11 @@ impl Declarations {
                     result.register_mail_actor(unit, qualified, actor)?;
                     continue;
                 }
+                if actor.durable {
+                    return Err(error(
+                        "E_ACTOR_PERSISTENCE_MODIFIER: a durable actor receives ActorMail of a value type",
+                    ));
+                }
                 if !actor.migrations.is_empty() {
                     return Err(error(format!(
                         "actor {qualified}: only a general actor, whose receive takes ActorMail<T>, can migrate its state yet"
@@ -6239,6 +6289,9 @@ struct Checker<'a> {
     needs: liveness::Needs,
     arm_needs: liveness::Needs,
     handler_needs: liveness::Needs,
+    /// What is needed after this statement, until the `if` or `match` that is
+    /// its whole value starts.
+    value_needs: Option<BTreeSet<String>>,
     /// False inside a cleanup that must finish without suspending.
     cleanup_suspends: bool,
     uses_cleanup: bool,
@@ -6261,6 +6314,47 @@ struct Checker<'a> {
     inferring: bool,
     /// The statement being checked, if the source has a plan.
     site: Option<u32>,
+}
+/// The loans of the calls that are being written: reads, reads of fields and
+/// exclusive ones.
+type CallLoans = (HashSet<usize>, HashSet<(usize, usize)>, HashSet<usize>);
+/// Only one arm of a value runs, so a loan that one makes cannot be in the way
+/// of another arm.
+struct ArmLoans {
+    before: CallLoans,
+    arms: CallLoans,
+}
+impl ArmLoans {
+    fn before(checker: &Checker) -> Self {
+        Self {
+            before: (
+                checker.temporary_loans.clone(),
+                checker.temporary_field_loans.clone(),
+                checker.temporary_exclusive.clone(),
+            ),
+            arms: CallLoans::default(),
+        }
+    }
+    /// An arm ends here. The next one starts like the first.
+    fn next_arm(&mut self, checker: &mut Checker) {
+        let (reads, fields, writes) = self.before.clone();
+        let reads = std::mem::replace(&mut checker.temporary_loans, reads);
+        let fields = std::mem::replace(&mut checker.temporary_field_loans, fields);
+        let writes = std::mem::replace(&mut checker.temporary_exclusive, writes);
+        self.arms.0.extend(reads);
+        self.arms.1.extend(fields);
+        self.arms.2.extend(writes);
+    }
+    /// The last arm ends here, and all of them have a value of type `ty`. One
+    /// that may be a loan keeps the loans of every arm.
+    fn after(mut self, checker: &mut Checker, ty: Ty) {
+        self.next_arm(checker);
+        if ty.owner() {
+            checker.temporary_loans = self.arms.0;
+            checker.temporary_field_loans = self.arms.1;
+            checker.temporary_exclusive = self.arms.2;
+        }
+    }
 }
 impl<'d> Checker<'d> {
     fn new(declarations: &'d Declarations, signature: &'d Signature) -> Self {
@@ -6311,6 +6405,7 @@ impl<'d> Checker<'d> {
             needs: Default::default(),
             arm_needs: Default::default(),
             handler_needs: Default::default(),
+            value_needs: None,
             cleanup_suspends: true,
             uses_cleanup: false,
             in_cleanup: false,
@@ -7474,14 +7569,23 @@ impl<'d> Checker<'d> {
         arm: &Expr,
         expected: Option<Ty>,
     ) -> Result<TypedValue, String> {
+        if let Some(audit) = &mut self.audit
+            && audit.pending() > 0
+        {
+            // The arm's statements would end what the whole one still holds.
+            audit.unsupported("statements inside an argument outside ownership graph profile");
+        }
         let mut inner = scope.clone();
         let first = self.locals;
         let code = self.arm_bindings(&mut inner, before, arm)?;
-        let value = self.expression_expected(&mut inner, arm, expected)?;
+        let value = self.value_arm(&mut inner, arm, expected, &None)?;
         if value.root.is_some_and(|root| root >= first) {
             return Err(error(
                 "E_LIFETIME: the value of an if arm cannot borrow a binding of that arm",
             ));
+        }
+        if let Some(audit) = &mut self.audit {
+            audit.leave_scope(&inner, scope);
         }
         Self::merge_moves(scope, &inner);
         Ok(TypedValue {
@@ -7497,12 +7601,34 @@ impl<'d> Checker<'d> {
         no: &Expr,
         expected: Option<Ty>,
     ) -> Result<TypedValue, String> {
+        let after = self.value_needs.take();
         let condition = self.expression(scope, condition)?.expect(Ty::Bool, false)?;
         let mut alternate = scope.clone();
+        let paths = self.audit.as_mut().map(|audit| {
+            let moves = audit.pending();
+            let (yes, no) = audit.split();
+            audit.enter(yes);
+            (moves, no)
+        });
+        let mut loans = ArmLoans::before(self);
         let taken = self.state_taken.clone();
-        let yes = self.expression_expected(scope, yes, expected)?;
+        let yes = self.value_arm(scope, yes, expected, &after)?;
+        loans.next_arm(self);
         let yes_taken = std::mem::replace(&mut self.state_taken, taken);
-        let no = self.expression_expected(&mut alternate, no, expected.or(Some(yes.ty)))?;
+        let yes_end = match (&mut self.audit, paths) {
+            (Some(audit), Some((moves, no))) => {
+                let end = audit.leave_value(moves);
+                audit.enter(no);
+                end
+            }
+            _ => None,
+        };
+        let no = self.value_arm(&mut alternate, no, expected.or(Some(yes.ty)), &after)?;
+        if let (Some(audit), Some((moves, _))) = (&mut self.audit, paths) {
+            let no_end = audit.leave_value(moves);
+            audit.join(yes_end, no_end);
+        }
+        loans.after(self, yes.ty);
         let no_taken = std::mem::take(&mut self.state_taken);
         self.join_state_taken(yes_taken, false, no_taken, false)?;
         if yes.ty != no.ty
@@ -7951,6 +8077,9 @@ impl<'d> Checker<'d> {
                     | Expr::StateGuard(..)
                     | Expr::IsError(..)
                     | Expr::Caught(..)
+                    | Expr::Choose(..)
+                    | Expr::Match(..)
+                    | Expr::Arm(..)
             ) {
                 audit.unsupported("expression outside bounded ownership observation");
             }
@@ -9007,6 +9136,9 @@ impl<'d> Checker<'d> {
         if let Some(value) = self.stream_global(scope, callee, args)? {
             return Ok(value);
         }
+        if let Some(value) = self.mail_output(scope, callee, args)? {
+            return Ok(value);
+        }
         if let Some(method) = self.mail_method_callee(callee, args.len())? {
             return self.call(scope, &method, args, immediately_awaited);
         }
@@ -9712,7 +9844,7 @@ impl<'d> Checker<'d> {
         let ty = signature.result;
         if signature.suspends {
             if !immediately_awaited {
-                self.require_awaited(&signature, ty)?;
+                self.require_awaited(signature, ty)?;
                 Self::no_rows(&actuals)?;
                 if let Some(audit) = &mut self.audit {
                     audit.unsupported("kept suspending call outside observed ownership profile");
@@ -10323,6 +10455,14 @@ impl<'d> Checker<'d> {
             self.end_unused_loans(scope, &body[statement_index..]);
             self.enter_statement(scope, &body[statement_index..]);
             self.widen_for_rounds(scope, statement);
+            if let Some(audit) = &mut self.audit
+                && scope.values().any(|binding| binding.widened)
+            {
+                // It may borrow before the graph gets to what makes it borrow.
+                audit.unsupported(
+                    "local that borrows after a round outside ownership graph profile",
+                );
+            }
             self.temporary_loans.clear();
             self.temporary_field_loans.clear();
             self.temporary_exclusive.clear();
@@ -11353,7 +11493,7 @@ pub(crate) fn borrow_report(
         || !compiler_git_sha.bytes().all(|b| b.is_ascii_hexdigit())
         || source_sha256.len() != 64
         || !source_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-        || !matches!(backend, "llvm" | "cranelift")
+        || !matches!(backend, "llvm" | "cranelift" | "rs")
     {
         return Err(error("invalid borrow report identity"));
     }
