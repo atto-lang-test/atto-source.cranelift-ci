@@ -242,13 +242,15 @@ impl Parser {
                 && self.tokens.get(self.at + 1).is_some_and(|next| bar(next)))
     }
     pub(super) fn lambda(&mut self, depth: usize) -> Result<Expr, String> {
-        self.cover_refuse("a lambda");
+        let (names, start) = (self.names_begin(), self.at);
+        self.names_lambda();
         let suspends = self.eat_suspends();
         let mut params = Vec::new();
         if !self.eat("||") {
             self.need("|")?;
             loop {
-                let next = self.tokens.get(self.at + 1).map(String::as_str);
+                let at = self.at;
+                let next = self.tokens.get(at + 1).map(String::as_str);
                 params.push(match next {
                     Some("," | "|") => (None, self.name()?),
                     Some(":") => {
@@ -261,6 +263,9 @@ impl Parser {
                         (Some(ty), self.name()?)
                     }
                 });
+                if let Some((_, name)) = params.last() {
+                    self.names_parameter(at, name);
+                }
                 if params.len() > MAX_FIELDS {
                     return Err(error("lambda parameter limit"));
                 }
@@ -281,14 +286,20 @@ impl Parser {
             self.need("}")?;
             body
         } else {
-            vec![Stmt::Return(Some(self.expr(0, depth + 1)?))]
+            // The value counts as a statement of the function around it.
+            let value = self.cover_value(self.at, true, |parser| parser.expr(0, depth + 1))?;
+            vec![Stmt::Return(Some(value))]
         };
+        self.names_lambda_end(names, start);
         // The stages of a stream take this form and read its type off the stream.
         if let ([(None, name)], None, [Stmt::Return(Some(_))]) =
             (params.as_slice(), &result, body.as_slice())
             && let Some(Stmt::Return(Some(value))) = body.pop()
         {
             return Ok(Expr::Lambda(name.clone(), suspends, Box::new(value)));
+        }
+        if let [Stmt::Return(Some(Expr::Cover(site, value)))] = body.as_slice() {
+            body = counted(*site, value);
         }
         Ok(Expr::Function(Box::new(LambdaSyntax {
             suspends,
@@ -298,13 +309,20 @@ impl Parser {
         })))
     }
 }
+/// The body of `|| -> value` with the counter in its place.
+fn counted(site: u32, value: &Expr) -> Vec<Stmt> {
+    vec![Stmt::Cover(site), Stmt::Return(Some(value.clone()))]
+}
 /// `|name| -> body` in the general form.
 fn short_lambda(name: &str, suspends: bool, body: &Expr) -> LambdaSyntax {
     LambdaSyntax {
         suspends,
         params: vec![(None, name.to_owned())],
         result: None,
-        body: vec![Stmt::Return(Some(body.clone()))],
+        body: match body {
+            Expr::Cover(site, value) => counted(*site, value),
+            value => vec![Stmt::Return(Some(value.clone()))],
+        },
     }
 }
 /// The names of `fnc(A) => R` and `susp fnc(A) => R` in the syntax of a type,
@@ -672,6 +690,7 @@ impl Checker<'_> {
                 "E_FUNCTION_TYPE: {name} is a routine, and a function value cannot be one yet"
             )));
         }
+        let index = *index;
         same_effect(suspends, target.suspends)?;
         let matches = target.named_lifetime.is_none()
             && target.result == result
@@ -685,6 +704,7 @@ impl Checker<'_> {
                 "E_FUNCTION_TYPE: the parameters or the result of {name} do not match the function type"
             )));
         }
+        self.note_function_value(callee, index);
         let names: Vec<_> = (0..params.len()).map(|n| format!("${n}")).collect();
         let mut call = Expr::Call(
             Box::new(callee.clone()),
@@ -804,6 +824,8 @@ impl Checker<'_> {
             read,
             None,
         )?;
+        // For the index, a parameter is a local of the statement around the lambda.
+        inner.site = self.site;
         for ((_, name), ty) in syntax.params.iter().zip(&params) {
             let access = if ty.owner() {
                 Access::Read
@@ -812,6 +834,7 @@ impl Checker<'_> {
             };
             inner.bind(&mut inside, name.clone(), *ty, access, read, None)?;
         }
+        inner.site = None;
         let environment = ENVIRONMENT + inner.lambda_base;
         let mut locals = Vec::new();
         let mut variables = BTreeMap::new();
@@ -830,7 +853,7 @@ impl Checker<'_> {
             locals.push((local, *ty));
         }
         let (mut code, result) = inner.lambda_body(&mut inside, syntax, result)?;
-        let tasks = !inner.tasks.is_empty();
+        let tasks = !inner.tasks.is_empty() || inner.starts_channels;
         if inner.uses_http || !inner.serve_callbacks.is_empty() || (tasks && !syntax.suspends) {
             return Err(error(
                 "E_FUNCTION_TYPE: a function value cannot start tasks or serve requests yet",
@@ -897,11 +920,16 @@ impl Checker<'_> {
         syntax: &LambdaSyntax,
         result: Option<Ty>,
     ) -> Result<(Vec<Instruction>, Ty), String> {
-        if let [Stmt::Return(Some(value))] = syntax.body.as_slice() {
+        let (counter, body) = match syntax.body.as_slice() {
+            [Stmt::Cover(site), body @ ..] => (Some(*site), body),
+            body => (None, body),
+        };
+        if let [Stmt::Return(Some(value))] = body {
+            self.site = counter.or(self.site);
             let value = self.expression_expected(scope, value, result)?;
             let result = result.unwrap_or(value.ty);
             let value = self.expect_value(value, result, result.owner())?;
-            let mut code = Vec::new();
+            let mut code: Vec<_> = counter.map(Instruction::Cover).into_iter().collect();
             let value = self.hoist_numeric_continuations(value, &mut code)?;
             if result == Ty::Void {
                 code.extend([Instruction::Eval(value), Instruction::Return(None)]);
@@ -1066,9 +1094,11 @@ impl Checker<'_> {
         self.uses_text |= inner.uses_text;
         self.uses_arrays |= inner.uses_arrays;
         self.uses_channel_probe |= inner.uses_channel_probe;
+        self.starts_channels |= inner.starts_channels;
         self.uses_cleanup |= inner.uses_cleanup;
         self.uses_nio |= inner.uses_nio;
         self.uses_files |= inner.uses_files;
+        self.uses_durable_calls |= inner.uses_durable_calls;
         self.uses_env |= inner.uses_env;
         self.uses_stdout |= inner.uses_stdout;
         self.uses_process |= inner.uses_process;
