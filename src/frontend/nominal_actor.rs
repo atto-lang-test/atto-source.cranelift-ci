@@ -636,7 +636,7 @@ impl Checker<'_> {
                     .as_ref()
                     .ok_or_else(|| error("generic actor reference contract"))?;
                 match name {
-                    "request" => {
+                    "request" | "ask" => {
                         let [message] = args else {
                             return Err(error("actor request arity"));
                         };
@@ -682,7 +682,7 @@ impl Checker<'_> {
                     )),
                 }
             }
-            Ty::GenericMail(_) | Ty::UnionMail(_) if name == "respond_with" => {
+            Ty::GenericMail(_) | Ty::UnionMail(_) if matches!(name, "respond_with" | "reply") => {
                 let actor = self
                     .signature
                     .actor
