@@ -1017,6 +1017,7 @@ impl Checker<'_> {
                 routine: false,
                 suspends: true,
                 spawns_tasks: false,
+                gives_task: false,
                 actor: Some(actor),
                 result: Ty::Void,
                 parameters: 0,
@@ -1355,6 +1356,7 @@ impl Checker<'_> {
     /// which the loan binds first (`bind_state_arrays`).
     pub(super) fn mail_state_array(
         &mut self,
+        scope: &Scope,
         index: usize,
         ty: Ty,
         mutable: bool,
@@ -1369,6 +1371,13 @@ impl Checker<'_> {
             }
         };
         let root = MAX_LOCALS + index;
+        if self.temporary_exclusive.contains(&root)
+            || scope
+                .values()
+                .any(|other| other.borrows(root) && other.access == Access::Write)
+        {
+            return Err(error("E_BORROW: read conflicts with exclusive object loan"));
+        }
         self.temporary_loans.insert(root);
         Ok(TypedValue {
             ty,
