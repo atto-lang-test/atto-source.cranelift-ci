@@ -3244,14 +3244,16 @@ pub(crate) fn emit_actor_sites(
     })
 }
 
-/// The same program with the hooks of a fuzzer (docs/FUZZ_OBJECT_V1.md).
+/// The program with what `add` puts next to it, and with the hooks of a fuzzer if it is for
+/// one (docs/FUZZ_OBJECT_V1.md).
 #[allow(dead_code)] // used by the CLI, not the library build
 pub(crate) fn emit_hooked(
     program: &Program,
     coverage: bool,
     arrays: bool,
+    add: impl FnOnce(&mut dyn Module) -> Result<(), String>,
 ) -> Result<Vec<u8>, String> {
-    emit_with(program, |module| {
+    let (mut module, _) = build(program, |module| {
         if coverage {
             module.cover()?;
         }
@@ -3259,7 +3261,10 @@ pub(crate) fn emit_hooked(
             module.watch_arrays()?;
         }
         Ok(Counters::Refused)
-    })
+    })?;
+    add(&mut module)?;
+    module.close()?;
+    module.finish().emit().map_err(|e| e.to_string())
 }
 
 /// The same object without its counters: exactly the bytes of the plain program.
@@ -3282,6 +3287,12 @@ fn emit_with<'a>(
     program: &Program,
     counters: impl FnOnce(&mut ObjectModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
 ) -> Result<Vec<u8>, String> {
+    if program.uses_durable_calls {
+        return Err(
+            "E_EVENT_SOURCED_CALL: this kind of object cannot have event-sourced actors so far"
+                .into(),
+        );
+    }
     let (mut module, _) = build(program, counters)?;
     module.close()?;
     module.finish().emit().map_err(|e| e.to_string())

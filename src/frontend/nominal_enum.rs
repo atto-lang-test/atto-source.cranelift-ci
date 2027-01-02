@@ -323,15 +323,17 @@ impl Parser {
             None
         };
         let start = self.at;
+        let reported = self.cover_binding(head);
+        let returned = matches!(self.peek_at(head.saturating_sub(1)), "return" | "^");
         let subject = self.expr(0, depth + 1)?;
-        self.cover_value_match(head, start);
+        self.cover_match(reported, start);
         self.need("over")?;
         let mut arms = Vec::new();
         while !self.eat("end") {
             let at = self.at;
             let names = self.names_begin();
             let pattern = self.pattern()?;
-            let value = self.cover_value(at, |parser| parser.expr(0, depth + 1))?;
+            let value = self.cover_value(at, returned, |parser| parser.expr(0, depth + 1))?;
             self.names_end(names);
             self.eat(",");
             arms.push((pattern, value));

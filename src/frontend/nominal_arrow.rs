@@ -277,6 +277,17 @@ impl Checker<'_> {
             )));
         }
         let kept = self.kept_variables.contains(&index);
+        // `f(b, try set b <- c; 1 catch (e) 2 end)`: the call already holds the old
+        // value, and setting an array frees it.
+        let (reads, fields, writes) = &self.enclosing_loans;
+        if reads.contains(&index)
+            || writes.contains(&index)
+            || fields.iter().any(|(root, _)| *root == index)
+        {
+            return Err(error(format!(
+                "E_BORROW: {name} cannot be set here, because the expression around this try still uses it; bind the value of the try to a local first"
+            )));
+        }
         let root = match value.access {
             Access::Own => None,
             Access::Read if kept => {
