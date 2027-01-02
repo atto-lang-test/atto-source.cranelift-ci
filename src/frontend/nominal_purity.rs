@@ -446,6 +446,7 @@ fn actor_cli(op: CliOp) -> bool {
                 | CliOp::ThreadRunResult(_)
                 | CliOp::TaskAwait
                 | CliOp::TaskCancel
+                | CliOp::TaskKeep
                 | CliOp::TaskScopeOpen
                 | CliOp::TaskScopeClose
                 | CliOp::Write(..)

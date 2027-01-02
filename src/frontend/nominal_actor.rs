@@ -58,6 +58,24 @@ fn no_control(name: &str, owner: &str) -> String {
         "E_TASK_CONTROL_TARGET: a Future has no {name}; if {owner} is a task, declare it without a type, or as a TaskFuture"
     ))
 }
+/// An error in a layout. Must match ORES_SOURCE_VALUE_ERROR.
+const ERROR_VALUE: u32 = 11;
+/// A value that is one of several records, such as a function value, in a layout. Must
+/// match ORES_SOURCE_VALUE_FUNCTION.
+const FUNCTION_VALUE: u32 = 12;
+
+/// Where a value goes, which decides what it may be.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Goes {
+    /// To an actor.
+    Mail,
+    /// To or from a task: also errors, products and `Sendable` functions.
+    Task,
+    /// Nowhere. An actor or a waiting function keeps it: also values that are one of
+    /// several records, which are function values, kept calls and objects behind an
+    /// interface.
+    Stays,
+}
 impl Declarations {
     pub(super) fn union_members(&self, ty: Ty) -> Vec<Ty> {
         if let Ty::Union(index) = ty {
@@ -76,15 +94,87 @@ impl Declarations {
         Ty::Channel(id)
     }
     pub(super) fn actor_value_layout(&self, ty: Ty) -> Result<ActorValueLayout, String> {
-        self.value_layout(ty, false)
+        self.value_layout(ty, Goes::Mail)
     }
-    /// With `stays`, also of what an actor can keep but not send: errors, products, and
-    /// values that are one of several records, which are function values, kept calls and
-    /// objects behind an interface.
-    pub(super) fn value_layout(&self, ty: Ty, stays: bool) -> Result<ActorValueLayout, String> {
+    /// What goes to or comes from a task, also through a channel. That may hold
+    /// `Sendable` functions, which `settle_functions` fills in at the end.
+    pub(super) fn task_value_layout(&self, ty: Ty) -> Result<ActorValueLayout, String> {
+        self.value_layout(ty, Goes::Task)
+    }
+    /// Gives each function value and error in `layout` the records that it can be.
+    /// That is known once every function value of the program has been checked.
+    pub(super) fn settle_functions(&self, layout: &mut ActorValueLayout) -> Result<(), String> {
+        let mut known = BTreeMap::new();
+        let mut at = 0;
+        while at < layout.nodes.len() {
+            let node = &layout.nodes[at];
+            let of_errors =
+                node.kind == ERROR_VALUE && node.child_count == 0 && !self.errors.is_empty();
+            let of_functions = node.kind == FUNCTION_VALUE && node.schema != 0;
+            if !of_errors && !of_functions {
+                at += 1;
+                continue;
+            }
+            // `None` stands for errors, which are alike everywhere.
+            let ty = of_functions.then(|| node.schema as usize - 1);
+            if of_functions {
+                layout.nodes[at].schema = 0;
+            }
+            let records = match ty {
+                Some(ty) => (self.records.borrow().iter())
+                    .filter(|record| record.of == Ty::Worker(ty))
+                    .map(|record| (record.class, record.fields.clone()))
+                    .collect(),
+                None => self.error_records(),
+            };
+            if let Some(&(child_begin, child_count)) = known.get(&ty) {
+                layout.nodes[at].child_begin = child_begin;
+                layout.nodes[at].child_count = child_count;
+                at += 1;
+                continue;
+            }
+            let mut children = Vec::new();
+            for (record, fields) in records {
+                let mut edges = Vec::new();
+                for field in fields {
+                    let inner = self.task_value_layout(field)?;
+                    let (nodes, steps) = (layout.nodes.len() as u64, layout.edges.len() as u64);
+                    layout
+                        .edges
+                        .extend(inner.edges.iter().map(|edge| edge + nodes));
+                    layout.nodes.extend(inner.nodes.into_iter().map(|mut node| {
+                        node.child_begin += steps;
+                        node
+                    }));
+                    edges.push(nodes + inner.root);
+                }
+                children.push(layout.nodes.len() as u64);
+                layout.nodes.push(ActorValueNode {
+                    kind: 4,
+                    schema: record as i64 + 1,
+                    child_begin: layout.edges.len() as u64,
+                    child_count: edges.len() as u64,
+                    writable_fields: 0,
+                });
+                layout.edges.extend(edges);
+            }
+            let place = (layout.edges.len() as u64, children.len() as u64);
+            layout.edges.extend(children);
+            (layout.nodes[at].child_begin, layout.nodes[at].child_count) = place;
+            known.insert(ty, place);
+            if layout.nodes.len() > 1024 {
+                return Err(error(
+                    "E_FUNCTION_TYPE: too many function values for one Sendable function type",
+                ));
+            }
+            at += 1;
+        }
+        Ok(())
+    }
+    pub(super) fn value_layout(&self, ty: Ty, goes: Goes) -> Result<ActorValueLayout, String> {
         fn visit(
             d: &Declarations,
-            stays: bool,
+            goes: Goes,
             ty: Ty,
             stack: &mut Vec<Ty>,
             layout: &mut ActorValueLayout,
@@ -93,13 +183,18 @@ impl Declarations {
                 return Err(error("recursive or excessive Sendable value shape"));
             }
             stack.push(ty);
-            if stays && matches!(ty, Ty::Interface(_) | Ty::Function(_) | Ty::Future(_)) {
+            if goes == Goes::Stays
+                && matches!(
+                    ty,
+                    Ty::Interface(_) | Ty::Function(_) | Ty::Worker(_) | Ty::Future(_)
+                )
+            {
                 let children = one_of(d, ty, stack, layout)?;
                 if children.is_empty() {
                     return Err(error("nothing of this type is ever made"));
                 }
                 stack.pop();
-                return Ok(node(layout, (12, 0, children, 0)));
+                return Ok(node(layout, (FUNCTION_VALUE, 0, children, 0)));
             }
             let (kind, schema, children, writable_fields) = match ty {
                 Ty::Int => (1, 0, vec![], 0),
@@ -112,6 +207,8 @@ impl Declarations {
                 Ty::Channel(id) => (10, 0, vec![d.channel_types.borrow()[id]], 0),
                 Ty::Void => (5, 0, vec![], 0),
                 Ty::Enum(_) => (1, 0, vec![], 0),
+                // `settle_functions` turns the number into the records.
+                Ty::Worker(id) if goes == Goes::Task => (FUNCTION_VALUE, id as i64 + 1, vec![], 0),
                 Ty::Data(id) => (
                     4,
                     Declarations::enum_schema(id),
@@ -141,17 +238,19 @@ impl Declarations {
                     (7, Declarations::sum_schema(ty).unwrap(), vec![ok, err], 0)
                 }
                 Ty::Array(id) => (8, 0, vec![d.array_element(id)], 0),
-                Ty::Product(id) if stays => {
+                Ty::Product(id) if goes != Goes::Mail => {
                     let (element, count) = d.product_types.borrow()[id];
                     (4, Declarations::product_schema(id), vec![element; count], 0)
                 }
                 // Its class, which `Program::error_layouts` lists, is in the record.
-                Ty::Error | Ty::ErrorClass(_) if stays => (11, ERROR_SCHEMA, vec![], 0),
+                Ty::Error | Ty::ErrorClass(_) if goes != Goes::Mail => {
+                    (ERROR_VALUE, ERROR_SCHEMA, vec![], 0)
+                }
                 _ => return Err(error("non-Sendable actor/task transfer shape")),
             };
             let mut edges = Vec::new();
             for child in children {
-                edges.push(visit(d, stays, child, stack, layout)?);
+                edges.push(visit(d, goes, child, stack, layout)?);
             }
             stack.pop();
             Ok(node(layout, (kind, schema, edges, writable_fields)))
@@ -183,7 +282,7 @@ impl Declarations {
             if let Ty::Interface(interface) = ty {
                 for class in 0..d.classes.len() {
                     if d.implements.contains(&(class, interface)) {
-                        children.push(visit(d, true, Ty::Class(class), stack, layout)?);
+                        children.push(visit(d, Goes::Stays, Ty::Class(class), stack, layout)?);
                     }
                 }
                 return Ok(children);
@@ -191,7 +290,7 @@ impl Declarations {
             for record in d.records.borrow().iter().filter(|record| record.of == ty) {
                 let fields = record.fields.iter();
                 let fields = fields
-                    .map(|field| visit(d, true, *field, stack, layout))
+                    .map(|field| visit(d, Goes::Stays, *field, stack, layout))
                     .collect::<Result<Vec<_>, _>>()?;
                 children.push(node(layout, (4, record.class as i64 + 1, fields, 0)));
             }
@@ -202,7 +301,7 @@ impl Declarations {
             edges: vec![],
             root: 0,
         };
-        layout.root = visit(self, stays, ty, &mut vec![], &mut layout)?;
+        layout.root = visit(self, goes, ty, &mut vec![], &mut layout)?;
         Ok(layout)
     }
     pub(super) fn actor_index(&self, unit: usize, ty: &TypeSyntax) -> Result<usize, String> {
@@ -837,6 +936,69 @@ impl Checker<'_> {
             _ => Err(error("unknown actor capability method")),
         }
     }
+    /// A task reads scalars, strings and channels of the code around it. Anything
+    /// else that it uses goes through a channel for one value, and so is copied:
+    /// the task has its own memory. An object moves.
+    fn carry_into_task(
+        &mut self,
+        scope: &mut Scope,
+        body: &[Stmt],
+    ) -> Result<(Vec<Instruction>, Vec<(String, String)>), String> {
+        let (mut code, mut carried) = (Vec::new(), Vec::new());
+        for name in function::free_names(std::iter::empty(), body)? {
+            let Some(binding) = scope.get(&name) else {
+                continue;
+            };
+            let ty = binding.ty;
+            if binding.moved || !matches!(ty, Ty::Worker(_)) {
+                continue;
+            }
+            let layout = self.declarations.task_value_layout(ty)?;
+            let holder = self.declarations.channel_type(ty);
+            let channel = format!("$carried{}", self.locals);
+            let local = self.bind(
+                scope,
+                channel.clone(),
+                holder,
+                Access::Copy,
+                BindingFlavor::Read,
+                None,
+            )?;
+            let one = Box::new(Value::Int(1));
+            code.push(Instruction::Let(local, Value::ChannelNew(layout, one)));
+            let write = Expr::TryChannelWrite(
+                Box::new(Expr::Name(channel.clone())),
+                Box::new(Expr::Name(name.clone())),
+            );
+            let written = self.expression(scope, &write)?;
+            code.push(Instruction::Eval(written.value));
+            carried.push((name, channel));
+        }
+        Ok((code, carried))
+    }
+    /// The first step of the task: takes `name` out of its channel.
+    fn receive_carried(
+        &mut self,
+        scope: &mut Scope,
+        name: &str,
+        channel: &str,
+    ) -> Result<Instruction, String> {
+        let read = Expr::Prefix("try readch".into(), Box::new(Expr::Name(channel.into())));
+        let first = Expr::Call(
+            Box::new(Expr::Member(Box::new(read), "unwrap".into())),
+            vec![],
+        );
+        let value = self.expression(scope, &first)?;
+        let local = self.bind(
+            scope,
+            name.to_owned(),
+            value.ty,
+            value.access,
+            BindingFlavor::Read,
+            None,
+        )?;
+        Ok(Instruction::Let(local, value.value))
+    }
     pub(super) fn generic_task(
         &mut self,
         scope: &mut Scope,
@@ -847,7 +1009,7 @@ impl Checker<'_> {
             return Err(error("task admission requires suspendable owner scope"));
         }
         let shape = self.declarations.actor_value_shape(result).ok();
-        let layout = self.declarations.actor_value_layout(result)?;
+        let layout = self.declarations.task_value_layout(result)?;
         let signature = Signature {
             checked_on_call: false,
             copy: false,
@@ -866,6 +1028,7 @@ impl Checker<'_> {
             named_lifetime: None,
             body: vec![],
         };
+        let (before, carried) = self.carry_into_task(scope, body)?;
         let mut task_scope = scope
             .iter()
             .filter(|(_, binding)| {
@@ -958,6 +1121,7 @@ impl Checker<'_> {
             loan_control_depth: 0,
             task_blocks: 0,
             moves_controls: false,
+            reads_part: false,
             temporary_loans: HashSet::new(),
             temporary_field_loans: HashSet::new(),
             temporary_exclusive: HashSet::new(),
@@ -970,7 +1134,14 @@ impl Checker<'_> {
             site: self.site,
             calling: names::Calling::default(),
         };
-        let (mut instructions, returned) = inner.statements(&mut task_scope, body)?;
+        let mut opening = Vec::new();
+        for (name, channel) in &carried {
+            let received = inner.receive_carried(&mut task_scope, name, channel)?;
+            opening.push(received);
+        }
+        let (body, returned) = inner.statements(&mut task_scope, body)?;
+        let mut instructions = opening;
+        instructions.extend(body);
         if !returned {
             if result != Ty::Void {
                 return Err(error("task has no return on all paths"));
@@ -1065,37 +1236,40 @@ impl Checker<'_> {
         let Ty::Future(payload) = self.declarations.future_type(result) else {
             unreachable!()
         };
-        Ok(TypedValue::owned(
-            Ty::TaskFuture(payload),
-            if v3 {
-                Value::TaskSpawnV3(
-                    index,
-                    layout,
-                    actor_mask,
-                    text_mask,
-                    channel_mask,
-                    nio_masks,
-                    indexes.into_iter().map(Value::Local).collect(),
-                )
-            } else if v2 {
-                Value::TaskSpawnV2(
-                    index,
-                    layout,
-                    actor_mask,
-                    text_mask,
-                    channel_mask,
-                    indexes.into_iter().map(Value::Local).collect(),
-                )
-            } else {
-                Value::TaskSpawn(
-                    index,
-                    shape.unwrap(),
-                    actor_mask,
-                    text_mask,
-                    indexes.into_iter().map(Value::Local).collect(),
-                )
-            },
-        ))
+        let started = if v3 {
+            Value::TaskSpawnV3(
+                index,
+                layout,
+                actor_mask,
+                text_mask,
+                channel_mask,
+                nio_masks,
+                indexes.into_iter().map(Value::Local).collect(),
+            )
+        } else if v2 {
+            Value::TaskSpawnV2(
+                index,
+                layout,
+                actor_mask,
+                text_mask,
+                channel_mask,
+                indexes.into_iter().map(Value::Local).collect(),
+            )
+        } else {
+            Value::TaskSpawn(
+                index,
+                shape.unwrap(),
+                actor_mask,
+                text_mask,
+                indexes.into_iter().map(Value::Local).collect(),
+            )
+        };
+        let started = if before.is_empty() {
+            started
+        } else {
+            Value::Block(before, Box::new(started))
+        };
+        Ok(TypedValue::owned(Ty::TaskFuture(payload), started))
     }
     pub(super) fn generic_await(&mut self, value: TypedValue) -> Result<TypedValue, String> {
         if value.access != Access::Own {

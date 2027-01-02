@@ -246,6 +246,7 @@ struct Imports<T> {
     v2: Option<V2Imports<T>>,
     /// Only for a program with a function that returns a task.
     hand_over: Option<T>,
+    keep: Option<T>,
     pipe: Option<PipeImports<T>>,
     channel_probe: Option<ChannelProbeImports<T>>,
     channel_start: Option<ChannelStartImports<T>>,
@@ -344,6 +345,18 @@ impl Imports<FuncId> {
                 declare(
                     module,
                     "ores_source_cli_task_hand_over",
+                    Linkage::Import,
+                    1,
+                    &[I32],
+                )
+            })
+            .transpose()?;
+        let keep = program
+            .keeps_tasks
+            .then(|| {
+                declare(
+                    module,
+                    "ores_source_cli_task_keep",
                     Linkage::Import,
                     1,
                     &[I32],
@@ -512,6 +525,7 @@ impl Imports<FuncId> {
             task,
             v2,
             hand_over,
+            keep,
             pipe,
             channel_probe,
             channel_start,
@@ -529,6 +543,9 @@ impl Imports<FuncId> {
     ) -> Imports<FuncRef> {
         let http = self.http.as_ref().map(|http| http.references(module, ctx));
         let cli = self.cli.as_ref().map(|cli| cli.references(module, ctx));
+        let keep = self
+            .keep
+            .map(|function| module.declare_func_in_func(function, &mut ctx.func));
         let generic_actor = self
             .generic_actor
             .as_ref()
@@ -564,6 +581,7 @@ impl Imports<FuncId> {
             task,
             v2,
             hand_over,
+            keep,
             pipe,
             channel_probe,
             channel_start,
