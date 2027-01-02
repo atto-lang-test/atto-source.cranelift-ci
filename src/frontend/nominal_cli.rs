@@ -80,6 +80,8 @@ pub(crate) enum CliOp {
     TaskAwait,
     TaskCancel,
     TaskDiscard,
+    /// The task is stored in another value, and comes back.
+    TaskKeep,
     TaskScopeOpen,
     /// The scope and how its body ended. Only the last cleanup of a scope.
     TaskScopeClose,
@@ -107,6 +109,12 @@ pub(crate) enum CliOp {
     MailSpawn(usize, SupervisorSelection, Option<u32>, Option<u32>),
     /// The actor, the position of the message in its mail type, and the schema.
     MailSend(usize, usize, i64, Option<u32>),
+    /// A message that waits for its answer: the actor type, the message and the
+    /// statement. Two more operands than a send with a time limit, one without.
+    MailRequest(usize, usize, Option<u32>),
+    /// The answer of the receive that runs: the actor type, the message and the
+    /// schema of the result.
+    MailReply(usize, usize, i64),
     MailReserve(usize),
     /// Whether this start hook follows a restart, and whether its state
     /// writes then outlive the stored state.
@@ -381,7 +389,7 @@ impl Checker<'_> {
             return Err(error("Channel type expected"));
         };
         let payload = self.declarations.channel_types.borrow()[id];
-        let layout = self.declarations.actor_value_layout(payload)?;
+        let layout = self.declarations.task_value_layout(payload)?;
         let capacity = self.expression(scope, capacity)?.expect(Ty::Int, false)?;
         self.uses_cli = true;
         Ok(TypedValue::plain(
