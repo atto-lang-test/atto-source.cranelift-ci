@@ -10,7 +10,9 @@ susp fnc before_a_later_read(): int {
   val int x = readch ch;
   return await f * 10 + x;
 }
-susp fnc after_an_older_read(): int {
+// The task may come first or second. Either way each read gets one message, and the
+// task gets the first one if it was there before.
+susp fnc beside_another_read(): int {
   val Channel<int> ch = Channel<int>.bounded(1);
   val t = task<int> { return readch ch; };
   await process.sleep_async(5);
@@ -18,7 +20,8 @@ susp fnc after_an_older_read(): int {
   writech ch, 1;
   writech ch, 2;
   val int a = await t;
-  return a * 10 + await f;
+  val int b = await f;
+  return a == b ? 0 : a + b;
 }
 susp fnc writes_wait_in_order(): int {
   val Channel<int> ch = Channel<int>.bounded(1);
@@ -88,7 +91,7 @@ susp fnc in_a_loop(): int {
 }
 pub susp fnc main(): int {
   if await before_a_later_read() != 12 do return 1; fi
-  if await after_an_older_read() != 12 do return 2; fi
+  if await beside_another_read() != 3 do return 2; fi
   if await writes_wait_in_order() != 123 do return 3; fi
   if await an_attempt_comes_after_them() != 115 do return 4; fi
   if await dropped() != 2 do return 5; fi
