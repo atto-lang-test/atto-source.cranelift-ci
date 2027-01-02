@@ -190,3 +190,82 @@ fn failed_turns_keep_their_hits() {
     assert_eq!(hits("Bad.receive/1/site/2"), "0");
     assert_eq!(hits("main/0"), "1");
 }
+
+/// The statements of a task count in the function that starts it, each time that
+/// a task reaches them.
+const TASKS: &str = "susp fnc twice(int n): int {
+  return n * 2;
+}
+susp fnc both(int a, bool quick): int {
+  val work = task<int> {
+    val b = a + 1;
+    if quick {
+      return b;
+    }
+    return await twice(b);
+  };
+  return await work;
+}
+define class Ask as
+  pub val int n;
+end
+define actor Worker as
+  susp receive(ActorMail<Ask> mail): void {
+    val n = mail.value.n;
+    val part = task<int> {
+      return await twice(n);
+    };
+    stdio.println(await part);
+  }
+end
+pub susp fnc main(): int {
+  val a = await both(1, true);
+  val b = await both(2, false);
+  task scope {
+    do task<void> {
+      stdio.println(7);
+    };
+  }
+  val worker = await spawn Worker();
+  worker.send(new Ask(a + b));
+  return 0;
+}
+";
+
+/// Without the statements of the other functions.
+const COUNTED_TASKS: [&str; 14] = [
+    "Worker.receive/1 function 18:8 1",
+    "Worker.receive/1/site/0 region 19:5 1",
+    "Worker.receive/1/site/1 region 20:5 1",
+    "Worker.receive/1/site/2 region 21:7 1",
+    "Worker.receive/1/site/3 region 23:5 1",
+    "both/2 function 4:10 2",
+    "both/2/coverage/6 branch 7:5 1",
+    "both/2/g0 branch 7:8 1",
+    "both/2/site/0 region 5:3 2",
+    "both/2/site/1 region 6:5 2",
+    "both/2/site/2 region 7:5 2",
+    "both/2/site/3 region 8:7 1",
+    "both/2/site/4 region 10:5 1",
+    "both/2/site/5 region 12:3 2",
+];
+fn of_tasks(rows: &[String]) -> Vec<&str> {
+    let rows = rows.iter().map(String::as_str);
+    rows.filter(|row| row.starts_with("both/") || row.starts_with("Worker."))
+        .collect()
+}
+
+#[test]
+fn a_task_has_the_sites_of_its_function() {
+    let dir = dir("tasks", TASKS);
+    let (_, _, sites) = objects(&dir);
+    let expected = COUNTED_TASKS.map(|row| row.rsplit_once(' ').unwrap().0);
+    assert_eq!(of_tasks(&sites), expected);
+}
+
+#[test]
+#[ignore = "needs ATTO_NATIVE_BUILDER, the runtime linker of atto-source.llvm"]
+fn tasks_count_on_the_native_runtime() {
+    let rows = counted("tasks", TASKS, 0);
+    assert_eq!(of_tasks(&rows), COUNTED_TASKS);
+}
