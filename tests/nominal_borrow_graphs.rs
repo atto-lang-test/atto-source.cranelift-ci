@@ -13,6 +13,7 @@ end
 define enum Shape { Empty, Count { n: int } }
 fnc show(Box b): int { return b.value; }
 fnc eat(rebind Box b): int { return b.value; }
+fnc beside(Box b, int n): int { return b.value + n; }
 fnc count(rebind Array<int> a): int { return a.size; }
 fnc make(int n): Array<int> { return [1, n]; }
 "#;
@@ -818,4 +819,24 @@ fn a_loan_that_one_path_ended_is_still_shown_on_the_other() {
     let last = blocks(&records[0]).last().unwrap();
     let (write, end) = (last.find("\"DropIfOwned\""), last.find("\"EndBorrow\""));
     assert!(write.is_some() && write < end, "{}", records[0]);
+}
+
+#[test]
+fn a_failure_that_leaves_an_argument_ends_the_loans_of_the_call() {
+    // The handler does not take every failure. Another one leaves the function
+    // while the call still has `a`.
+    let records = records(&["let mut a = new Box(); let int n = 2; \
+         return beside(a, try let mut Box b <- a; n catch (Error e) 1 end);"]);
+    assert!(
+        records[0].contains("\"verdict\":\"accept\""),
+        "{}",
+        records[0]
+    );
+    let returns = blocks(&records[0])
+        .filter(|block| block.contains("\"Return\""))
+        .collect::<Vec<_>>();
+    assert_eq!(returns.len(), 2, "{}", records[0]);
+    for block in returns {
+        assert!(block.contains("\"EndBorrow\""), "{}", records[0]);
+    }
 }
