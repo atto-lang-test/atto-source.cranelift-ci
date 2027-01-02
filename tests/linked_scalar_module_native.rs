@@ -1390,22 +1390,57 @@ fn a_library_may_import_a_namespace_that_the_program_shares() {
         "app/api.atto",
         "pub fnc inc(int n): int { return n + 1; }\n",
     );
-    // The comment names `main`, which the program's own file publishes.
+    let program = "import fnc twice from pkg \"@acme.demo.lib\";\n\
+        pub fnc main(): int { return twice(20); }\n\
+        pub fnc extra(int n): int { return n; }\n";
+    let path = project.write("app/main.atto", program);
+    // Another program and another user of the library, in the same namespace.
+    project.write("app/tool.atto", program);
     project.write(
-        "lib/lib.atto",
-        "import default as app from pkg \"@acme.demo.app\";\n\
-        // used by the main program\n\
-        pub fnc twice(int n): int { return app.inc(n) * 2; }\n",
-    );
-    let path = project.write(
-        "app/main.atto",
+        "app/report.atto",
         "import fnc twice from pkg \"@acme.demo.lib\";\n\
-        pub fnc main(): int { return twice(20); }\n",
+        pub fnc report(): int { return twice(1); }\n",
     );
-    let outcome = invoke("check-nominal-source-v1", &path);
-    let stderr = String::from_utf8_lossy(&outcome.stderr);
-    assert!(outcome.status.success(), "{stderr}");
-    assert_eq!(stderr.matches("W_PACKAGE_CYCLE").count(), 1, "{stderr}");
+    project.write("app/more.atto", "pub fnc more(int n): int { return n; }\n");
+    let library = project.write("lib/lib.atto", "");
+    let check = |parameter: &str, comment: &str, call: &str| {
+        fs::write(
+            &library,
+            format!(
+                "import default as app from pkg \"@acme.demo.app\";\n// {comment}\n\
+                pub fnc twice(int {parameter}): int {{ return {call}({parameter}) * 2; }}\n"
+            ),
+        )
+        .unwrap();
+        let outcome = invoke("check-nominal-source-v1", &path);
+        let stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
+        (outcome.status.success(), stderr)
+    };
+    // Only `app.name` uses a name of the namespace.
+    for (parameter, comment, call) in [
+        ("n", "used by the main program", "app.inc"),
+        ("n", "see app.report", "app.inc"),
+        ("report", "", "app.inc"),
+        ("main", "", "app /* main */ . inc"),
+        ("n", "", "app.more"),
+    ] {
+        let (accepted, stderr) = check(parameter, comment, call);
+        assert!(accepted, "{parameter} {comment} {call}: {stderr}");
+        assert_eq!(stderr.matches("W_PACKAGE_CYCLE").count(), 1, "{stderr}");
+    }
+    // Here the files really need each other.
+    for call in ["app.extra", "app.report"] {
+        let (accepted, stderr) = check("n", "", call);
+        assert!(!accepted, "{call}");
+        assert!(
+            stderr.contains("E_LINK_CYCLIC_IMPORT_UNSUPPORTED"),
+            "{call}: {stderr}"
+        );
+    }
+    // The program's own syntax error is not hidden by a cycle.
+    fs::write(&path, program.replace("return n;", "return ;;n")).unwrap();
+    let (accepted, stderr) = check("n", "", "app.inc");
+    assert!(!accepted && !stderr.contains("E_LINK"), "{stderr}");
 }
 
 #[test]
