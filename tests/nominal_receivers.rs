@@ -46,6 +46,13 @@ int64_t ores_record_get(int64_t handle, int64_t schema, int64_t index) {
     if (index < 0 || index >= find(handle)->count) abort();
     return find(handle)->field[index];
 }
+typedef struct { int64_t value; int64_t status; } OresRecordField;
+OresRecordField ores_record_read(int64_t handle, int64_t schema, int64_t fields, int64_t field) {
+    OresRecordField read = {0, 0};
+    read.status = fields < 0 ? ores_record_check(handle, schema) : ores_record_check_shape(handle, schema, fields);
+    if (!read.status) read.value = ores_record_get(handle, schema, field);
+    return read;
+}
 int64_t ores_record_set(int64_t handle, int64_t schema, int64_t index, int64_t value) {
     ores_record_check(handle, schema);
     if (index < 0 || index >= find(handle)->count) abort();
