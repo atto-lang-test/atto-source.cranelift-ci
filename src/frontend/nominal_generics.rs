@@ -568,7 +568,8 @@ pub(super) fn walk_expr(expr: &mut Expr, visit: &mut Visit<'_>) -> Result<(), St
         }
         Expr::Index(left, right)
         | Expr::Binary(_, left, right)
-        | Expr::TryChannelWrite(left, right) => {
+        | Expr::TryChannelWrite(left, right)
+        | Expr::StartChannelWrite(left, right) => {
             walk_expr(left, visit)?;
             walk_expr(right, visit)
         }

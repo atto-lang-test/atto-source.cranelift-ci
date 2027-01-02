@@ -601,7 +601,7 @@ impl Checker<'_> {
                     .ok_or_else(|| error("task control requires owned handle"))?;
                 if scope[&name_of_owner].task_as_future {
                     return Err(error(format!(
-                        "a Future has no {name}; declare {name_of_owner} without a type, or as a TaskFuture"
+                        "a Future has no {name}; only a task that is declared without a type has it, not {name_of_owner}"
                     )));
                 }
                 if !args.is_empty() {
@@ -809,6 +809,7 @@ impl Checker<'_> {
             awaits_future: false,
             uses_cli: true,
             uses_channel_probe: false,
+            starts_channels: false,
             uses_nio: false,
             uses_files: false,
             tail_initial_reads: 0,
@@ -925,7 +926,7 @@ impl Checker<'_> {
         self.adopt_uses(&inner);
         self.uses_cli = true;
         self.lambdas.extend(inner.lambdas);
-        let spawns_tasks = !inner.tasks.is_empty();
+        let spawns_tasks = !inner.tasks.is_empty() || inner.starts_channels;
         self.tasks.extend(inner.tasks);
         let index = self.task_base + self.tasks.len();
         let function = Function {

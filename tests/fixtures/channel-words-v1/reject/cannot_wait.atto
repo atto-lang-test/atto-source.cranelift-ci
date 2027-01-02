@@ -1,0 +1,8 @@
+// expect: nb readch requires a suspendable callable
+fnc start(Channel<int> ch): int {
+  nb readch ch;
+  return 1;
+}
+pub susp fnc main(): int {
+  return start(Channel<int>.bounded(1));
+}

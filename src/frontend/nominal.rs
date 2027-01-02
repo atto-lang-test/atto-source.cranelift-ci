@@ -48,6 +48,8 @@ mod enums;
 mod errors;
 #[path = "nominal_function.rs"]
 mod function;
+#[path = "nominal_started.rs"]
+mod started;
 pub(crate) use function::Targets;
 #[allow(unused_imports)] // Used by the copy in atto-source.rs.
 pub(crate) use interface::{ActorInterface, ActorKind, ActorType, Widths};
@@ -170,6 +172,7 @@ fn lex_at(source: &str) -> Result<(Vec<String>, Vec<usize>), String> {
                     | "share"
                     | "take"
                     | "copy"
+                    | "nb"
                     | "stop"
                     | "throw"
                     | "raise"
@@ -442,6 +445,8 @@ enum Expr {
     SelectStatic(TypeSyntax, Vec<SelectArmSyntax>),
     ChannelNew(TypeSyntax, Box<Expr>),
     TryChannelWrite(Box<Expr>, Box<Expr>),
+    /// `nb writech ch, v`. `nb readch ch` is a prefix.
+    StartChannelWrite(Box<Expr>, Box<Expr>),
     Variant(Box<Expr>, Vec<(String, Expr)>),
     /// `ActorTargets<T>` or `ActorSlot<A>` before `.`.
     Type(TypeSyntax),
@@ -557,10 +562,11 @@ fn task_as_future(found: Ty, expected: Ty) -> bool {
 /// Whether a task that starts here is given to a `Future` of its result.
 fn fresh_task_as_future(value: &TypedValue, expected: Ty) -> bool {
     task_as_future(value.ty, expected)
-        && matches!(
-            value.value,
-            Value::TaskSpawn(..) | Value::TaskSpawnV2(..) | Value::TaskSpawnV3(..)
-        )
+        && (started::starts(&value.value)
+            || matches!(
+                value.value,
+                Value::TaskSpawn(..) | Value::TaskSpawnV2(..) | Value::TaskSpawnV3(..)
+            ))
 }
 /// Whether a block returns a value. Tasks and lambdas inside it return their own.
 fn returns_value(body: &[Stmt]) -> bool {
@@ -1362,7 +1368,11 @@ impl Parser {
             let body = self.statements(&["}"], depth + 1)?;
             self.need("}")?;
             Expr::Task(result, body)
-        } else if self.eat("try") {
+        } else if let Some(started) = self.started_operation(depth)? {
+            started
+        } else if self.peek() == "try" {
+            self.one_channel_word()?;
+            self.at += 1;
             if !matches!(self.peek(), "readch" | "writech" | "select") {
                 self.try_value(depth)?
             } else if self.eat("writech") {
@@ -2113,7 +2123,9 @@ impl Parser {
                 break;
             } else if self.eat("writech") {
                 self.write_channel()?
-            } else if self.eat("do") {
+            } else if self.peek() == "do" {
+                self.one_channel_word()?;
+                self.at += 1;
                 if let Some(negated) = self.conditional_head() {
                     body.push(self.branch(negated, Some("then"), depth, head, None)?);
                     continue;
@@ -2157,6 +2169,10 @@ impl Parser {
                 let body = self.statements(&["}"], depth + 1)?;
                 self.need("}")?;
                 Stmt::TaskScope(body)
+            } else if self.at_attempt() {
+                return Err(error(
+                    "E_UNUSED: an attempt gives what came of it; use it, as in 'match try writech ch, v over'",
+                ));
             } else if self.bare_try() {
                 return Err(error(
                     "E_TRY_VALUE: 'try … end' gives a value; write 'do try … end' for the statement",
@@ -4201,6 +4217,8 @@ pub(crate) struct Program {
     pub(crate) uses_http: bool,
     pub(crate) uses_cli: bool,
     pub(crate) uses_channel_probe: bool,
+    /// Whether `nb` starts a channel operation somewhere.
+    pub(crate) starts_channels: bool,
     pub(crate) uses_nio: bool,
     pub(crate) uses_files: bool,
     pub(crate) uses_cleanup: bool,
@@ -6473,7 +6491,8 @@ struct Binding {
     widened: bool,
     /// It borrowed a local that has gone out of scope.
     lender_gone: bool,
-    /// A task that was declared as a `Future`, so it has no task controls.
+    /// A task that was declared as a `Future`, or an operation that `nb` started, so
+    /// it has no task controls.
     task_as_future: bool,
     returned_read_loan: bool,
 }
@@ -6505,6 +6524,7 @@ struct Checker<'a> {
     awaits_future: bool,
     uses_cli: bool,
     uses_channel_probe: bool,
+    starts_channels: bool,
     uses_nio: bool,
     uses_files: bool,
     tail_initial_reads: usize,
@@ -6635,6 +6655,7 @@ impl<'d> Checker<'d> {
             awaits_future: false,
             uses_cli: false,
             uses_channel_probe: false,
+            starts_channels: false,
             uses_nio: false,
             uses_files: false,
             tail_initial_reads: 0,
@@ -7897,6 +7918,10 @@ impl<'d> Checker<'d> {
             {
                 return Ok(value);
             }
+            // Whoever asked decides whether the handle may stay here, as for a task.
+            if fresh_task_as_future(&value, expected) {
+                return Ok(value);
+            }
             self.coerce(value, expected)
         } else {
             Ok(value)
@@ -8501,6 +8526,9 @@ impl<'d> Checker<'d> {
             Expr::TryChannelWrite(channel, value) => {
                 return self.cli_try_channel_write(scope, channel, value);
             }
+            Expr::StartChannelWrite(channel, value) => {
+                return self.start_channel_write(scope, channel, value);
+            }
             Expr::List(_) => return Err(error("a list literal needs a declared Array type here")),
             Expr::Function(syntax) => return self.lambda(scope, syntax, None),
             Expr::Lambda(..) | Expr::NamedArg(..) | Expr::Symbol(..) => {
@@ -8904,6 +8932,7 @@ impl<'d> Checker<'d> {
                 }
                 "readch" => return self.cli_read(scope, operand),
                 "try readch" => return self.cli_try_read(scope, operand),
+                "nb readch" => return self.start_channel_read(scope, operand),
                 "stop!" => return self.generic_stop(scope, operand),
                 "trap!" | "trap" | "trap!?" => {
                     let preserve = op == "trap!?";
@@ -10909,10 +10938,11 @@ impl<'d> Checker<'d> {
                     let value = self.expression_expected(scope, expression, annotation)?;
                     // The name keeps the task, and with it every rule about where
                     // a task may go. It only loses the controls.
-                    let as_future = annotation.is_some_and(|ty| fresh_task_as_future(&value, ty));
+                    let as_future = started::starts(&value.value)
+                        || annotation.is_some_and(|ty| fresh_task_as_future(&value, ty));
                     let ty = match (value.ty, annotation) {
                         (Ty::Row(row), Some(Ty::Class(class))) if row == class => value.ty,
-                        _ if as_future => value.ty,
+                        (found, None | Some(Ty::Future(_))) if as_future => found,
                         (found, annotation) => annotation.unwrap_or(found),
                     };
                     if ty == Ty::Void {
@@ -12064,6 +12094,7 @@ fn checked_units(
     let mut awaits_future = false;
     let mut uses_cli = false;
     let mut uses_channel_probe = false;
+    let mut starts_channels = false;
     let mut uses_nio = false;
     let mut uses_files = false;
     let mut uses_cleanup = false;
@@ -12138,7 +12169,7 @@ fn checked_units(
         functions[function_index] = Some(Function {
             routine: signature.routine,
             suspends: signature.suspends,
-            spawns_tasks: !checker.tasks.is_empty(),
+            spawns_tasks: !checker.tasks.is_empty() || checker.starts_channels,
             actor: signature.actor.filter(|_| method_effects.is_none()),
             result: signature.result,
             parameters: signature.operands(),
@@ -12154,6 +12185,7 @@ fn checked_units(
         awaits_future |= checker.awaits_future;
         uses_cli |= checker.uses_cli;
         uses_channel_probe |= checker.uses_channel_probe;
+        starts_channels |= checker.starts_channels;
         uses_nio |= checker.uses_nio;
         uses_files |= checker.uses_files;
         uses_cleanup |= checker.uses_cleanup;
@@ -12253,6 +12285,7 @@ fn checked_units(
         uses_http,
         uses_cli,
         uses_channel_probe,
+        starts_channels,
         uses_nio,
         uses_files,
         uses_cleanup,
