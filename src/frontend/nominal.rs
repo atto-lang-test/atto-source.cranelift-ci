@@ -19,8 +19,8 @@ mod cli;
 #[path = "nominal_coverage.rs"]
 mod coverage;
 pub(crate) use coverage::{
-    CallTarget, CoverGuard, CoverSite, Inventory, actor_sites, entry_sites, parse_covered,
-    parse_linked, resolved_calls,
+    CallTarget, CoverCall, CoverGuard, CoverSite, Inventory, actor_sites, entry_sites,
+    parse_covered, parse_linked, resolved_calls,
 };
 pub(crate) use double::DoubleOp;
 #[path = "nominal_nio.rs"]
@@ -74,8 +74,11 @@ mod mail;
 mod messages;
 #[path = "nominal_migration.rs"]
 mod migration;
+#[path = "nominal_names.rs"]
+mod names;
 #[path = "nominal_namespace.rs"]
 mod namespace;
+pub(crate) use names::{Flow, Place, Range, Use};
 pub(crate) use namespace::{published_names, shared_names};
 #[path = "nominal_pair.rs"]
 mod pair;
@@ -1033,8 +1036,11 @@ impl Parser {
     fn arguments(&mut self, depth: usize) -> Result<Vec<Expr>, String> {
         self.need("(")?;
         let mut args = Vec::new();
+        let mut places = Vec::new();
         if self.peek() != ")" {
             loop {
+                let mut label = None;
+                let mut start = self.at;
                 if self
                     .tokens
                     .get(self.at + 1)
@@ -1044,10 +1050,13 @@ impl Parser {
                     if !self.eat(":") {
                         self.need("=")?;
                     }
+                    start = self.at;
+                    label = Some(name.clone());
                     args.push(Expr::NamedArg(name, Box::new(self.expr(0, depth + 1)?)));
                 } else {
                     args.push(self.expr(0, depth + 1)?);
                 }
+                places.push(((start, self.at), label));
                 let actual = match args.last().expect("parsed argument") {
                     Expr::NamedArg(_, value) => value.as_ref(),
                     other => other,
@@ -1066,6 +1075,7 @@ impl Parser {
             }
         }
         self.need(")")?;
+        self.cover_arguments(places);
         Ok(args)
     }
     fn at_tokens(&self, expected: &[&str]) -> bool {
@@ -1085,7 +1095,8 @@ impl Parser {
         if precedence == 0 && self.at_pair() {
             return self.pair(depth);
         }
-        let mut root = self.at;
+        let start = self.at;
+        let mut root = start;
         // `handle_state(...)` and `self.handle_state(...)` are one intrinsic.
         let guard = if self.at_tokens(&["self", ".", "handle_state"]) {
             3
@@ -1109,6 +1120,9 @@ impl Parser {
             let binding = self.name()?;
             self.need("|")?;
             self.need("->")?;
+            let names = self.names_begin();
+            self.names_state(&binding);
+            let block = (self.peek() == "{").then_some(self.at);
             let (body, result) = if self.eat("{") {
                 let enclosing = self.guard_binding.replace(binding.clone());
                 let mut body = self.statements(&["}"], depth + 1)?;
@@ -1125,6 +1139,7 @@ impl Parser {
             } else {
                 (Vec::new(), Some(Box::new(self.expr(0, depth + 1)?)))
             };
+            self.names_state_end(names, block);
             self.need(")")?;
             Expr::StateGuard(write, binding, body, result)
         } else if self.peek() == "sleep"
@@ -1285,7 +1300,7 @@ impl Parser {
             let actor = self.ty(0)?;
             let args = self.arguments(depth + 1)?;
             let written = format!("spawn {}", actor.name.join("."));
-            self.cover_call(token, written, args.len());
+            self.cover_call(token, token, written, args.len());
             let mut selection = SupervisorSelection::InheritedLegacy;
             let mut mailbox_capacity = None;
             if self.eat("under") {
@@ -1389,7 +1404,7 @@ impl Parser {
             let ty = self.ty(0)?;
             let args = self.arguments(depth + 1)?;
             let written = format!("{}.constructor/{}", ty.name.join("."), args.len());
-            self.cover_call(token, written, args.len());
+            self.cover_call(token, token, written, args.len());
             Expr::New(ty, args)
         } else if self.peek() == "-"
             && self
@@ -1448,7 +1463,9 @@ impl Parser {
             self.at += 1;
             value
         } else {
-            Expr::Name(self.name()?)
+            let name = self.name()?;
+            self.names_read();
+            Expr::Name(name)
         };
         let mut chain = 0;
         loop {
@@ -1465,6 +1482,7 @@ impl Parser {
                 } else {
                     self.name()?
                 };
+                self.names_member(&value, &member, root);
                 value = Expr::Member(Box::new(value), member);
                 continue;
             }
@@ -1498,7 +1516,10 @@ impl Parser {
                     _ => (after, ""),
                 };
                 let written = format!("{name}/{}", args.len());
-                self.cover_call(token, written, args.len());
+                if matches!(called, Expr::Member(..)) {
+                    self.names_called(token);
+                }
+                self.cover_call(start, token, written, args.len());
                 self.thread_options(&value, &mut args, depth)?;
                 value = Expr::Call(Box::new(value), args);
                 continue;
@@ -1551,6 +1572,7 @@ impl Parser {
                 let yes = self.expr(0, depth + 1)?;
                 self.need(":")?;
                 let no = self.expr(0, depth + 1)?;
+                self.names_choice();
                 value = Expr::Choose(Box::new(value), Box::new(yes), Box::new(no));
                 continue;
             }
@@ -1571,6 +1593,7 @@ impl Parser {
     }
     /// `if c then a elif d then b else c fi` as a value (atto-spec chapter 27).
     fn value_if(&mut self, negated: bool, depth: usize) -> Result<Expr, String> {
+        self.names_choice();
         let mut condition = self.expr(0, depth + 1)?;
         if negated {
             condition = Expr::Prefix("!".into(), Box::new(condition));
@@ -1594,6 +1617,7 @@ impl Parser {
     /// One arm of a value `if`: immutable bindings and expressions, separated by `;` or
     /// `,`. The last expression is the value, and a `;` after it changes nothing.
     fn value_arm(&mut self, depth: usize) -> Result<Expr, String> {
+        let names = self.names_begin();
         let mut before = Vec::new();
         loop {
             if before.len() >= MAX_LOCALS {
@@ -1608,6 +1632,7 @@ impl Parser {
             let comma = self.eat(",");
             let more = comma || self.eat(";");
             if !more || (!comma && matches!(self.peek(), "elif" | "else" | "fi")) {
+                self.names_end(names);
                 return Ok(if before.is_empty() {
                     value
                 } else {
@@ -1758,6 +1783,7 @@ impl Parser {
         true
     }
     fn binding_decl(&mut self) -> Result<Stmt, String> {
+        let head = self.at;
         let flavor = if self.eat("let") {
             if self.eat("mut") {
                 BindingFlavor::RebindMut
@@ -1785,11 +1811,16 @@ impl Parser {
             }
             self.need(")")?;
             self.need("=")?;
-            return Ok(Stmt::TupleLet(names, self.expr(0, 0)?, flavor));
+            let start = self.at;
+            let value = self.expr(0, 0)?;
+            self.names_let(head, &names, start, flavor);
+            return Ok(Stmt::TupleLet(names, value, flavor));
         }
         if self.at_pair() {
             let name = self.name()?;
+            let start = self.at + 1;
             let value = self.pair_value(name.clone(), 0)?;
+            self.names_let(head, std::slice::from_ref(&name), start, flavor);
             return Ok(Stmt::Let(name, None, value, flavor));
         }
         let annotation = self.tokens.get(self.at + 1).map(String::as_str);
@@ -1807,18 +1838,26 @@ impl Parser {
         };
         // `let a <- b` lends an object, where `let a = b` asks for an owner.
         if flavor.rebinds() && self.eat("<-") {
+            let start = self.at;
             let value = self.expr(0, 0)?;
+            self.names_let(head, std::slice::from_ref(&name), start, flavor);
             return Ok(Stmt::Let(name, ty, arrow::source(value), flavor));
         }
         self.need("=")?;
+        let start = self.at;
         let value = self.expr(0, 0)?;
+        self.names_let(head, std::slice::from_ref(&name), start, flavor);
         Ok(Stmt::Let(name, ty, value, flavor))
     }
     fn set_statement(&mut self) -> Result<Stmt, String> {
         // `x = e` and `x++` mean `set x <- e` and `set x++`.
+        let head = self.at;
         let arrow = self.eat("set");
+        let start = self.at;
         let target = self.expr(OPERAND, 0)?;
-        let value = if self.eat("++") {
+        let end = self.at;
+        let step = self.eat("++");
+        let value = if step {
             if inverted::calls(&target) {
                 return Err(error(
                     "E_INCREMENT: bind the call to a local first; `++` reads and writes its target",
@@ -1831,18 +1870,22 @@ impl Parser {
             }
             self.expr(0, 0)?
         };
+        self.names_set(head, (start, end), &target, step);
         Ok(Stmt::Set(target, value))
     }
     /// `before` gets the counter of the init clause, which runs once.
     fn for_statement(&mut self, depth: usize, before: &mut Vec<Stmt>) -> Result<Stmt, String> {
         let header = self.at;
+        let names = self.names_begin();
         self.need("(")?;
         if let Some((name, exclusive)) = self.element_loop()? {
             let source = self.at;
             let array = self.expr(0, 0)?;
             self.cover_guard("for-in", header - 1, source);
+            self.names_element(&name, header, source);
             self.need(")")?;
             let body = self.loop_body(depth)?;
+            self.names_end(names);
             self.cover_close();
             return Ok(Stmt::ForEach(name, exclusive, array, body));
         }
@@ -1858,6 +1901,7 @@ impl Parser {
         self.need(")")?;
         self.cover_guard("for", test, header);
         let body = self.loop_body(depth)?;
+        self.names_end(names);
         self.cover_close();
         // The step is numbered after the body it precedes.
         let step = self
@@ -1872,6 +1916,7 @@ impl Parser {
             return Err(error("statement nesting limit"));
         }
         let mut body = Vec::new();
+        let names = self.names_begin();
         let enclosing = self.cover_current();
         // A counter can precede each statement, and a `for` has two.
         let limit = if self.cover.is_some() {
@@ -1905,7 +1950,9 @@ impl Parser {
                 self.need(".")?;
                 let field = self.name()?;
                 self.need("=")?;
+                let start = self.at;
                 let value = self.expr(0, 0)?;
+                self.names_field(head, &field, start, false);
                 self.need(";")?;
                 // Only a constructor initializes. Elsewhere this is an ordinary
                 // write, with the ownership and actor state rules of `set`.
@@ -2048,7 +2095,13 @@ impl Parser {
                 let value = if void || self.peek() == ";" {
                     None
                 } else {
-                    Some(self.expr(0, 0)?)
+                    let start = self.at;
+                    let value = self.expr(0, 0)?;
+                    // The arms of a match return its values.
+                    if !matches!(value, Expr::Match(..)) {
+                        self.names_return(head, start);
+                    }
+                    Some(value)
                 };
                 // `return match ... end` is closed by its own `end`.
                 if !self.eat(";")
@@ -2070,6 +2123,7 @@ impl Parser {
             };
             body.push(statement);
         }
+        self.names_end(names);
         self.cover_resume(enclosing);
         Ok(body)
     }
@@ -2157,6 +2211,8 @@ impl Parser {
             .is_some_and(|v| v == "Ok" || v == "Err");
         let mut arms = Vec::new();
         while !self.eat("end") {
+            let names = self.names_begin();
+            let arm = self.at;
             self.need("on")?;
             let tag = match self.peek() {
                 "Accepted" => 1,
@@ -2177,7 +2233,9 @@ impl Parser {
             };
             self.need("->")?;
             self.need("{")?;
+            self.names_pattern(arm, binding.as_deref().into_iter());
             let body = self.statements(&["}"], depth + 1)?;
+            self.names_end(names);
             self.need("}")?;
             self.eat(",");
             arms.push((tag, binding, body));
@@ -2272,6 +2330,8 @@ impl Parser {
         }
         let mut arms = Vec::new();
         while !self.eat("end") {
+            let names = self.names_begin();
+            let arm = self.at;
             let explicit = self.eat("on");
             self.need("is")?;
             let ty = self.ty(0)?;
@@ -2282,7 +2342,9 @@ impl Parser {
             let name = self.name()?;
             self.need("->")?;
             self.need("{")?;
+            self.names_pattern(arm, std::iter::once(name.as_str()));
             let body = self.statements(&["}"], depth + 1)?;
+            self.names_end(names);
             self.need("}")?;
             self.eat(",");
             arms.push((ty, name, body));
@@ -2365,8 +2427,10 @@ impl Parser {
             body
         } else {
             self.need("->")?;
-            let site = self.cover_statement(self.at);
+            let start = self.at;
+            let site = self.cover_statement(start);
             let value = self.expr(0, 0)?;
+            self.names_return(start, start);
             self.need(";")?;
             site.into_iter()
                 .chain([Stmt::Return(Some(value))])
@@ -2433,6 +2497,7 @@ impl Parser {
                 }
                 let ty = self.ty(0)?;
                 let field = self.name()?;
+                self.names_declares(&name, &field);
                 let init = if self.eat("=") {
                     Some(self.expr(0, 0)?)
                 } else {
@@ -2451,6 +2516,7 @@ impl Parser {
                     init,
                 });
             } else if let Some((ty, field)) = self.plain_field(true) {
+                self.names_declares(&name, &field);
                 let init = if self.eat("=") {
                     Some(self.expr(0, 0)?)
                 } else {
@@ -3984,6 +4050,8 @@ impl ArrayFreeTypes {
     }
 }
 pub(crate) struct Program {
+    /// The types of the locals, by statement. Empty in an ordinary build.
+    local_types: names::LocalTypes,
     pub(crate) functions: Vec<Function>,
     pub(crate) array_free: ArrayFreeTypes,
     pub(crate) entry: usize,
@@ -4295,6 +4363,8 @@ struct Declarations {
     product_types: RefCell<Vec<(Ty, usize)>>,
     option_types: RefCell<Vec<Ty>>,
     function_types: RefCell<Vec<function::FunctionType>>,
+    /// Empty unless the index asks.
+    local_types: RefCell<names::LocalTypes>,
     result_types: RefCell<Vec<(Ty, Ty)>>,
     future_types: RefCell<Vec<Ty>>,
     union_types: RefCell<Vec<Vec<Ty>>>,
@@ -5411,6 +5481,7 @@ impl Declarations {
             product_types: RefCell::new(Vec::new()),
             option_types: RefCell::new(Vec::new()),
             function_types: RefCell::new(Vec::new()),
+            local_types: RefCell::default(),
             result_types: RefCell::new(Vec::new()),
             future_types: RefCell::new(Vec::new()),
             union_types: RefCell::new(Vec::new()),
@@ -6510,6 +6581,12 @@ impl<'d> Checker<'d> {
             } else {
                 param.flavor()
             };
+            self.declarations.note_parameter(
+                signature.unit,
+                &signature.body,
+                &param.name,
+                param.ty,
+            );
             let index = self.bind(
                 &mut scope,
                 param.name.clone(),
@@ -6883,6 +6960,10 @@ impl<'d> Checker<'d> {
         let index = self.locals;
         self.locals += 1;
         self.local_types.push(ty);
+        if let Some(site) = self.site {
+            let unit = self.signature.unit;
+            self.declarations.note_local(unit, site, &name, ty);
+        }
         scope.insert(
             name,
             Binding {
@@ -9108,6 +9189,8 @@ impl<'d> Checker<'d> {
             let value = self
                 .expression_expected(scope, arg, Some(ty))?
                 .expect(ty, ty.owner())?;
+            self.declarations
+                .note_parameter(self.signature.unit, &member.body, &param.name, ty);
             let slot = self.bind(
                 &mut member_scope,
                 param.name.clone(),
@@ -11983,6 +12066,7 @@ fn checked_units(
     let array_free = declarations.array_free_types();
     let threads = declarations.thread_entries.take();
     Ok(entry.map(|entry| Program {
+        local_types: declarations.local_types.take(),
         mail_actors,
         actor_interfaces,
         local_layouts,
