@@ -840,6 +840,13 @@ fn bodies(program: &Program) -> impl Iterator<Item = &Function> {
     program.functions.iter().chain(tasks)
 }
 
+/// The sites that some code of the program counts.
+#[allow(dead_code)] // used by the CLI, not the library build
+pub(crate) fn placed_sites(program: &Program) -> BTreeSet<u32> {
+    let placed = bodies(program).flat_map(|function| purity::covers(&function.body));
+    placed.collect()
+}
+
 /// A function that counts its entry must count all of its sites. Otherwise a
 /// lost site would read as "never ran".
 /// Only the first `own` sites are of this source.
