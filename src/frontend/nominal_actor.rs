@@ -934,6 +934,11 @@ impl Checker<'_> {
             if binding.moved || shared || self.declarations.must_use(ty).is_some() {
                 continue;
             }
+            if matches!(ty, Ty::TaskFuture(_)) {
+                return Err(error(format!(
+                    "E_TASK_CAPTURE: {name} can cancel its task, so another task cannot capture it; declare it as a Future to pass only its result"
+                )));
+            }
             let Ok(layout) = self.declarations.task_value_layout(ty) else {
                 continue;
             };
