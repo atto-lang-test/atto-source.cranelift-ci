@@ -36,10 +36,10 @@ pub(super) struct LambdaSyntax {
 /// value, or a function that picks the code by the schema of the record.
 /// A `Sendable<fnc(int) -> int>` is called like the suspending one.
 pub(super) struct FunctionType {
-    suspends: bool,
+    pub(super) suspends: bool,
     worker: bool,
     params: Vec<Ty>,
-    result: Ty,
+    pub(super) result: Ty,
     targets: Targets,
     /// For a `Sendable` function: the records of its values.
     records: Vec<(usize, Vec<Ty>)>,
@@ -755,7 +755,8 @@ impl Checker<'_> {
         }
     }
     /// The type of a `function_literal` where only some parts of the expected
-    /// function type are known.
+    /// function type are known. `worker` is set for a `Sendable` function, and
+    /// then says whether the expected type writes its result as a Future.
     pub(super) fn literal_type(
         &mut self,
         scope: &mut Scope,
@@ -763,9 +764,8 @@ impl Checker<'_> {
         arity: usize,
         params: Option<Vec<Ty>>,
         result: Option<Ty>,
-        pattern: &TypeSyntax,
+        worker: Option<bool>,
     ) -> Result<Option<Ty>, String> {
-        let worker = is_sendable(pattern);
         let syntax = match expr {
             Expr::Lambda(name, suspends, body) => short_lambda(name, *suspends, body),
             Expr::Function(syntax) => syntax.as_ref().clone(),
@@ -784,9 +784,9 @@ impl Checker<'_> {
         };
         // Only the type is wanted, so nothing may move yet.
         let loans = self.temporary_loans.clone();
-        self.lends_lambda = !worker;
-        let value = if worker {
-            self.worker_lambda(scope, &syntax, params, result, gives_future(pattern))
+        self.lends_lambda = worker.is_none();
+        let value = if let Some(gives_future) = worker {
+            self.worker_lambda(scope, &syntax, params, result, gives_future)
         } else {
             self.lambda_of(scope, &syntax, params, result)
         };
@@ -1423,6 +1423,7 @@ impl Checker<'_> {
         self.uses_cleanup |= inner.uses_cleanup;
         self.uses_nio |= inner.uses_nio;
         self.uses_files |= inner.uses_files;
+        self.uses_http_get |= inner.uses_http_get;
         self.uses_durable_calls |= inner.uses_durable_calls;
         self.uses_env |= inner.uses_env;
         self.uses_stdout |= inner.uses_stdout;

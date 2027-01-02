@@ -162,12 +162,7 @@ impl RootLayout {
                 .ok_or("E_HTTP_ROOT_INLINE_STORAGE")?;
         }
         let select_cursors = locals + 24;
-        let array_offset = select_cursors
-            + if program.uses_cli {
-                MAX_SELECTS * 8
-            } else {
-                0
-            };
+        let array_offset = select_cursors + if program.uses_cli { MAX_SELECTS * 8 } else { 0 };
         Ok((
             Self {
                 bytes: i64::from(array_offset + if arrays { ARRAY_CONTEXT_BYTES } else { 0 }),
@@ -200,6 +195,10 @@ pub(super) fn begin_array_scratch(builder: &mut FunctionBuilder<'_>, context: Va
     builder
         .ins()
         .store(MemFlagsData::new(), opened, context, ARRAY_MARK_REGIONS);
+    let freed = hide_freed(builder, context);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), freed, context, ARRAY_MARK_FREED);
     let generation = builder
         .ins()
         .load(I64, MemFlagsData::new(), context, ARRAY_GENERATION);
@@ -240,6 +239,10 @@ pub(super) fn end_array_scratch(
         .ins()
         .load(I64, MemFlagsData::new(), context, ARRAY_MARK_REGIONS);
     retire_arrays_to(builder, arrays, context, count, opened);
+    let freed = builder
+        .ins()
+        .load(I64, MemFlagsData::new(), context, ARRAY_MARK_FREED);
+    restore_freed(builder, context, freed);
     let zero = constant(builder, 0);
     builder
         .ins()
@@ -432,6 +435,12 @@ impl RootLower<'_, '_, '_> {
                 ARRAY_MARK_REGIONS,
             );
             retire_arrays_to(self.lower.builder, arrays, context, count, opened);
+            let freed =
+                self.lower
+                    .builder
+                    .ins()
+                    .load(I64, MemFlagsData::new(), context, ARRAY_MARK_FREED);
+            restore_freed(self.lower.builder, context, freed);
             let zero = constant(self.lower.builder, 0);
             self.lower.builder.ins().store(
                 MemFlagsData::new(),
@@ -755,8 +764,9 @@ impl RootLower<'_, '_, '_> {
                 .as_ref()
                 .ok_or("E_GENERIC_ACTOR_RUNTIME")?
                 .done_result;
-            let status = call(self.lower.builder, function, &[]);
-            self.lower.cli_success(status);
+            let error = self.lower.cli_stack(2);
+            let status = call(self.lower.builder, function, &[error]);
+            self.lower.receipt_status(status, error)?;
             return Ok(constant(self.lower.builder, 0));
         }
         if let Guest::Cli(op @ (CliOp::Read(..) | CliOp::Select(..)), args) = expression {
@@ -1583,6 +1593,9 @@ impl RootLower<'_, '_, '_> {
                     (files.write_text, files.write_text_result, false)
                 }
             }
+            NioOp::HttpGet => {
+                return Err("E_CAPABILITY_UNAVAILABLE: http.get works only in a TenantVM so far, whose host has a web client".into());
+            }
             NioOp::Split => return Err("E_NIO_SPLIT_IS_SYNCHRONOUS".into()),
         };
         let status = call(self.lower.builder, begin, &values);
@@ -2141,8 +2154,8 @@ impl RootLower<'_, '_, '_> {
                     return Ok(true);
                 }
                 Instruction::Panic(error) => {
-                    self.lower.expression(error)?;
-                    self.lower.panic();
+                    let value = self.lower.expression(error)?;
+                    self.lower.panic_with(error, value);
                     return Ok(true);
                 }
                 Instruction::Return(value) => {

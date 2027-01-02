@@ -52,7 +52,10 @@ pub(super) fn compared(op: &str, left: Expr, right: Expr) -> Expr {
     let same = Expr::Binary(test.into(), Box::new(found), Box::new(wanted));
     let arms = vec![
         (enums::Pattern::single(case, Some("$inside".into())), same),
-        (enums::Pattern::single(other, Some("$other".into())), Expr::Bool(test == "!=")),
+        (
+            enums::Pattern::single(other, Some("$other".into())),
+            Expr::Bool(test == "!="),
+        ),
     ];
     Expr::Match(None, Box::new(left), arms)
 }
@@ -71,9 +74,9 @@ pub(super) fn takes_argument(callee: &Expr, arguments: &mut [Expr]) {
 impl Parser {
     /// Whether the file has `Future.all(` or `Future.settle(`.
     pub(super) fn calls_futures(&self) -> bool {
-        self.tokens.windows(3).any(|next| {
-            next[0] == NAME && next[1] == "." && STATIC.contains(&next[2].as_str())
-        })
+        self.tokens
+            .windows(3)
+            .any(|next| next[0] == NAME && next[1] == "." && STATIC.contains(&next[2].as_str()))
     }
 }
 
@@ -85,7 +88,9 @@ impl Checker<'_> {
         args: &[Expr],
     ) -> Result<TypedValue, String> {
         if self.state_guard.is_some() || !args.is_empty() {
-            return Err(error("Channel.is_closed requires no arguments outside critical guard"));
+            return Err(error(
+                "Channel.is_closed requires no arguments outside critical guard",
+            ));
         }
         self.uses_futures = true;
         Ok(self.cli_value(Ty::Bool, CliOp::ChannelIsClosed, vec![channel.value]))

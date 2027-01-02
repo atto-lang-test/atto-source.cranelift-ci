@@ -1609,7 +1609,11 @@ impl Expander {
         let written = ty.name.join(".");
         let place = self.place(unit, &ty.name);
         // A program may have a class of its own with this name.
-        if written == "List" && !place.as_ref().is_some_and(|key| self.types.contains_key(key)) {
+        if written == "List"
+            && !place
+                .as_ref()
+                .is_some_and(|key| self.types.contains_key(key))
+        {
             let args = ty.args.iter().map(|ty| self.resolved(unit, ty));
             return Ok(TypeSyntax {
                 name: ty.name.clone(),

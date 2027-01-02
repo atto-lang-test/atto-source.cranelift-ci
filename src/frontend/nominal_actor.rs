@@ -347,8 +347,8 @@ impl Checker<'_> {
                     "E_SEALED: an ActorTargets field is only broadcast to",
                 ));
             }
-            if self.declarations.state_cells(ty).is_none() {
-                return self.mail_state_array(scope, index, ty, mutable);
+            if matches!(ty, Ty::Class(_)) || self.declarations.state_cells(ty).is_none() {
+                return self.mail_state_owner(scope, index, ty, mutable);
             }
             return self.mail_state_read(index, ty);
         }
@@ -711,7 +711,13 @@ impl Checker<'_> {
                         // Cancellation is part of the recursive value runtime,
                         // even when this task's own result is a plain scalar.
                         self.uses_arrays = true;
-                        Ok(self.cli_value(Ty::Void, CliOp::TaskCancel(known), vec![receiver.value]))
+                        Ok(
+                            self.cli_value(
+                                Ty::Void,
+                                CliOp::TaskCancel(known),
+                                vec![receiver.value],
+                            ),
+                        )
                     }
                     _ => Err(error("unknown task control method")),
                 }
@@ -921,14 +927,7 @@ impl Checker<'_> {
             vec![],
         );
         let value = self.expression(scope, &first)?;
-        let local = self.bind(
-            scope,
-            name.to_owned(),
-            value.ty,
-            value.access,
-            flavor,
-            None,
-        )?;
+        let local = self.bind(scope, name.to_owned(), value.ty, value.access, flavor, None)?;
         Ok(Instruction::Let(local, value.value))
     }
     pub(super) fn generic_task(
@@ -1005,6 +1004,7 @@ impl Checker<'_> {
             uses_futures: false,
             uses_nio: false,
             uses_files: false,
+            uses_http_get: false,
             uses_durable_calls: false,
             uses_env: false,
             tail_initial_reads: 0,
@@ -1030,7 +1030,7 @@ impl Checker<'_> {
             reply_protocol: None,
             state_taken: HashSet::new(),
             in_init: false,
-            state_arrays: BTreeMap::new(),
+            state_owners: BTreeMap::new(),
             state_guard: None,
             migration_source: None,
             actor_member_stack: vec![],

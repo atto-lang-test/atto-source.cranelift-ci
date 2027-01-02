@@ -265,7 +265,9 @@ impl Declarations {
         for (pattern, part) in pattern.args.iter().zip(parts) {
             // A Future may give nothing, which is no value of its own.
             match known.parameter(pattern) {
-                Some(name) if part == Ty::Void && matches!(ty, Ty::Future(_) | Ty::TaskFuture(_)) => {
+                Some(name)
+                    if part == Ty::Void && matches!(ty, Ty::Future(_) | Ty::TaskFuture(_)) =>
+                {
                     known.types.entry(name).or_insert(part);
                 }
                 _ => self.learn(known, pattern, part),
@@ -438,7 +440,11 @@ impl Checker<'_> {
         ty
     }
     /// The type whose method `receiver.name(...)` calls, if that is known.
-    fn receiver_type(&mut self, scope: &Scope, receiver: &Expr) -> Result<Option<Ty>, String> {
+    pub(super) fn receiver_type(
+        &mut self,
+        scope: &Scope,
+        receiver: &Expr,
+    ) -> Result<Option<Ty>, String> {
         let declarations = self.declarations;
         let unit = self.signature.unit;
         Ok(Some(match receiver {
@@ -620,7 +626,8 @@ impl Checker<'_> {
                 .map(|ty| declarations.close(&known, ty))
                 .collect::<Option<Vec<_>>>();
             let result = declarations.close(&known, &pattern.args[0]);
-            match self.literal_type(scope, arg, pattern.args.len() - 1, params, result, pattern) {
+            let worker = function::is_sendable(pattern).then(|| function::gives_future(pattern));
+            match self.literal_type(scope, arg, pattern.args.len() - 1, params, result, worker) {
                 Ok(Some(ty)) => declarations.learn(&mut known, pattern, ty),
                 Ok(None) => {}
                 Err(message) => problem = problem.or(Some(message)),
