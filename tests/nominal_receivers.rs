@@ -408,3 +408,80 @@ fn an_interface_says_which_methods_may_write() {
         "interface implementation signature mismatch",
     );
 }
+
+const PARTS: &str = "define class Item as
+  pub let mut int n = 1;
+  pub put(mut self)(int v): int { set self.n <- self.n + v; return self.n; }
+  pub get(): int { return self.n; }
+end
+define class Pack as
+  pub let mut int n = 2;
+  pub let mut Item a = new Item();
+  pub let mut Item b = new Item();
+  pub put(int v): int { set self.n <- self.n + v; return self.n; }
+  pub own(int v): int { return self.a.put(self.n + self.b.put(v)); }
+end
+fnc look(Item i): int { return i.n; }
+fnc both(mut Item i, int v): int { return i.put(v); }
+fnc pair(mut Item i, mut Item j): int { return i.put(j.put(1)); }
+fnc beside(Item i, int v): int { return i.n * 10 + v; }
+";
+
+/// atto-spec language/field-sensitive-borrow-effects-v1.md, rule 1: different
+/// fields of one object do not overlap.
+#[test]
+fn a_call_that_changes_one_field_leaves_the_others_free() {
+    for (body, expected) in [
+        ("return p.a.put(p.n);", 3),
+        ("return p.a.put(p.b.n);", 2),
+        ("return p.a.put(p.b.get());", 2),
+        ("return p.a.put(look(p.b));", 2),
+        ("return p.a.put(look(borrow! p.b));", 2),
+        // 1 + (1 + 5), and then `b` is free again in the same argument.
+        ("return p.a.put(p.b.put(5) + p.b.n) + p.b.n;", 19),
+        ("return p.own(4);", 8),
+        ("return both(borrow! p.a, p.n);", 3),
+        ("return pair(borrow! p.a, borrow! p.b) * 10 + p.b.n;", 32),
+        // The loan ends with the call.
+        (
+            "p.a.put(p.n); return p.a.put(p.a.get() - p.a.n) + p.put(1);",
+            -1,
+        ),
+        (
+            "p.a.put(p.n); const int now = p.a.n; return p.a.put(now) + p.put(1);",
+            9,
+        ),
+    ] {
+        let source =
+            format!("{PARTS} pub fnc main(): int {{ let mut Pack p = new Pack(); {body} }}");
+        if expected < 0 {
+            rejected(&source, "E_BORROW");
+        } else {
+            returns(&source, expected);
+        }
+    }
+}
+
+#[test]
+fn a_call_that_changes_a_field_keeps_that_field_and_the_whole_object() {
+    for body in [
+        "return p.a.put(p.a.n);",
+        "return p.a.put(p.a.get());",
+        "return p.a.put(p.a.put(1));",
+        "return p.a.put(look(p.a));",
+        "return p.a.put(p.put(1));",
+        "return p.a.put(p.own(1));",
+        "return p.put(p.n);",
+        "return p.put(p.a.n);",
+        "return p.a.put(look(take! p.a));",
+        "return both(borrow! p.a, p.a.n);",
+        "return pair(borrow! p.a, borrow! p.a);",
+        // `b` is lent to the outer call, and the argument would change it.
+        "return p.a.put(beside(p.b, p.b.put(1)));",
+        "return p.a.put(beside(borrow! p.b, p.b.put(1)));",
+    ] {
+        let source =
+            format!("{PARTS} pub fnc main(): int {{ let mut Pack p = new Pack(); {body} }}");
+        rejected(&source, "E_BORROW");
+    }
+}
