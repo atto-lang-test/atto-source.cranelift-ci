@@ -1969,7 +1969,7 @@ impl Parser {
         Ok(Stmt::Let(name, ty, value, flavor))
     }
     fn set_statement(&mut self) -> Result<Stmt, String> {
-        // `x = e` and `x++` mean `set x <- e` and `set x++`.
+        // `x++` means `set x++`. Fields and elements also take `=`; a variable does not.
         let head = self.at;
         let arrow = self.eat("set");
         let start = self.at;
@@ -1984,6 +1984,13 @@ impl Parser {
             }
             Expr::Binary("+".into(), Box::new(target.clone()), Box::new(Expr::Int(1)))
         } else {
+            if self.peek() == "="
+                && let Expr::Name(name) = &target
+            {
+                return Err(error(format!(
+                    "E_ASSIGN_NEEDS_ARROW: write `set {name} <- value` to give a variable a new value"
+                )));
+            }
             if !(arrow && self.eat("<-")) {
                 self.need("=")?;
             }
