@@ -9,7 +9,7 @@ use std::{
 
 const BOX: &str = "
 define class Box as
-  let Array<int> items;
+  let mut Array<int> items;
   constructor(rebind Array<int> items) { self.items = take! items; }
   pub size(): int { return self.items.size; }
   pub note(int item): void { self.items.add(item); }
@@ -165,7 +165,7 @@ fn values_outlive_the_next_read() {
         ),
         (
             "fills-an-object",
-            "let Box kept = start();",
+            "let mut Box kept = start();",
             "val String more = line.unwrap() + \"!\"; kept.note(more.length);",
             "to_string(kept.size())",
             "70001",
@@ -193,16 +193,19 @@ fn values_outlive_the_next_read() {
     for (name, wait) in [
         (
             "selects",
-            "await select<bool> over when readch stdio.in: next -> next.unwrap().is_some() end",
+            "val bool more = await select<bool> over when readch stdio.in: next -> next.unwrap().is_some() end",
         ),
-        ("inner-loop", "(readch stdio.in).unwrap().is_some()"),
+        (
+            "inner-loop",
+            "val next = readch stdio.in; val bool more = next.unwrap().is_some()",
+        ),
     ] {
         let source = format!(
             "pub susp fnc main(): int {{
   let int count = 0;
   for (let int part = 0; part < 1; set part <- part + 1) {{
     loop {{
-      val bool more = {wait};
+      {wait};
       if !more do break; fi
       set count <- count + 1;
     }}
