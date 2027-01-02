@@ -3,6 +3,8 @@
 #![allow(dead_code)] // each test file uses its own part of this module
 use std::{
     fs,
+    os::{fd::OwnedFd, unix::net::UnixDatagram},
+    path::PathBuf,
     process::Command,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -271,7 +273,42 @@ pub fn run_object(object: Vec<u8>) -> Option<i64> {
     Some(print_object(object)?.trim().parse().unwrap())
 }
 
+/// What each single write of the program holds. Every write to a datagram socket arrives alone.
+pub fn writes(source: &str) -> Vec<String> {
+    let object = compile(source).unwrap_or_else(|error| panic!("{source}\n{error}"));
+    let directory = link(object);
+    let (here, there) = UnixDatagram::pair().unwrap();
+    let status = Command::new(directory.join("guest"))
+        .stdout(OwnedFd::from(there))
+        .status()
+        .unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+    assert!(status.success(), "{status:?}");
+    here.set_nonblocking(true).unwrap();
+    let mut bytes = [0; 4096];
+    let mut found = Vec::new();
+    while let Ok(size) = here.recv(&mut bytes) {
+        if size == 0 {
+            break; // macOS: the other end is closed
+        }
+        found.push(String::from_utf8(bytes[..size].to_vec()).unwrap());
+    }
+    found
+}
+
 fn print_object(object: Vec<u8>) -> Option<String> {
+    let directory = link(object);
+    let out = Command::new(directory.join("guest")).output().unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+    if out.status.code() == Some(9) {
+        return None;
+    }
+    assert!(out.status.success(), "{out:?}");
+    Some(String::from_utf8(out.stdout).unwrap())
+}
+
+/// A new folder that holds the program `guest`.
+fn link(object: Vec<u8>) -> PathBuf {
     let directory = scratch();
     let file = |name: &str| directory.join(name);
     fs::write(file("host.c"), HOST).unwrap();
@@ -287,11 +324,5 @@ fn print_object(object: Vec<u8>) -> Option<String> {
         "{}",
         String::from_utf8_lossy(&link.stderr)
     );
-    let out = Command::new(file("guest")).output().unwrap();
-    fs::remove_dir_all(&directory).unwrap();
-    if out.status.code() == Some(9) {
-        return None;
-    }
-    assert!(out.status.success(), "{out:?}");
-    Some(String::from_utf8(out.stdout).unwrap())
+    directory
 }
