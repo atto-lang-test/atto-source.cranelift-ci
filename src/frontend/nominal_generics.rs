@@ -1447,8 +1447,11 @@ impl Expander {
     fn shares_member(&self, name: &str, arity: usize) -> bool {
         let mut units = self.members.values();
         units.any(|unit| {
-            self.functions
-                .contains_key(&(*unit, members::function_name(name).to_owned(), arity + 1))
+            self.functions.contains_key(&(
+                *unit,
+                members::function_name(name).to_owned(),
+                arity + 1,
+            ))
         })
     }
     /// Inference reads the signatures of generic functions and methods and the
