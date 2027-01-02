@@ -6207,6 +6207,8 @@ struct Checker<'a> {
     member_suspends: Option<bool>,
     loop_edges: Vec<LoopOwnershipEdges>,
     exceptional_ownership: Vec<Scope>,
+    /// What the code around each `try` that catches every error can still see.
+    caught: Vec<HashSet<String>>,
     /// The named loans that the code around the current block still needs, and
     /// the same for the arms and the handler of the current statement.
     needs: liveness::Needs,
@@ -6280,6 +6282,7 @@ impl<'d> Checker<'d> {
             member_suspends: None,
             loop_edges: Vec::new(),
             exceptional_ownership: Vec::new(),
+            caught: Vec::new(),
             needs: Default::default(),
             arm_needs: Default::default(),
             handler_needs: Default::default(),
@@ -10860,7 +10863,12 @@ impl<'d> Checker<'d> {
                     if let Some(audit) = &mut self.audit {
                         audit.try_enter(scope);
                     }
+                    let outside = protocol::takes_every_error(catch).then(|| self.caught.len());
+                    if outside.is_some() {
+                        self.caught.push(scope.keys().cloned().collect());
+                    }
                     let (body, body_returns) = self.arm(&mut normal, body)?;
+                    self.caught.truncate(outside.unwrap_or(self.caught.len()));
                     let normal_end = self
                         .audit
                         .as_mut()
@@ -10921,9 +10929,7 @@ impl<'d> Checker<'d> {
                         _ => errors::Capability::Panicable,
                     };
                     let failure = self.failure_value(scope, expression, capability)?;
-                    if !matches!(statement, Stmt::Panic(_)) {
-                        self.require_finished(scope)?;
-                    }
+                    self.require_finished(scope, statement)?;
                     if matches!(statement, Stmt::Throw(_))
                         && let Some(audit) = &mut self.audit
                     {

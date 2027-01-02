@@ -810,6 +810,7 @@ impl Checker<'_> {
             member_suspends: None,
             loop_edges: Vec::new(),
             exceptional_ownership: Vec::new(),
+            caught: Vec::new(),
             needs: Default::default(),
             arm_needs: Default::default(),
             handler_needs: Default::default(),

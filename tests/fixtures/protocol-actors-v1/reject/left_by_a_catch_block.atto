@@ -34,7 +34,7 @@ define actor Counter implements Counting as
     end
   }
 end
-fnc risky(): void { throw! Error("x"); }
+fnc risky(): void { throw! new Error("x"); }
 susp fnc talk(): Result<int, RequestError> {
   val idle = await spawn Counter();
   try { risky(); } catch (Error e) { return Ok(3); }
