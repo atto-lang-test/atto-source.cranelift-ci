@@ -92,6 +92,8 @@ mod protocol;
 mod stream;
 #[path = "nominal_targets.rs"]
 mod targets;
+#[path = "nominal_waits.rs"]
+mod waits;
 pub(crate) use errors::ERROR_HAS_FIELDS;
 pub(crate) use generic_actor::{
     ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA,
@@ -4142,7 +4144,8 @@ pub(crate) enum Value {
     Await(Ty, Box<Value>),
     StateGuard(Vec<Instruction>, Box<Value>),
     ActorInline(Vec<Instruction>, Box<Value>),
-    /// Straight-line bindings, then a value. Never suspends.
+    /// Straight-line bindings, then a value. Suspends only as the operand of a
+    /// `trap!` that the scheduler runs.
     Block(Vec<Instruction>, Box<Value>),
     ArrayPop(i64, Box<Value>),
     /// A store and a row index. Only the checker holds one.
@@ -12665,6 +12668,9 @@ fn checked_units(
     }
     // Errors that pass an `await` have a text, also when `main` is ordinary.
     uses_text |= uses_cli;
+    if uses_cli && !uses_http {
+        waits::bind(&declarations, &mut functions, &mut tasks)?;
+    }
     // A function joins the tasks it started before it returns. That scope is
     // part of the typed task runtime, which also carries array access.
     if functions
