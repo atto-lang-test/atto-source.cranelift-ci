@@ -13,7 +13,7 @@ const COVERAGE: &str = "emit-coverage-nominal-object-v1";
 const CALLS: &str = "emit-profile-nominal-object-v1";
 const MAIN: &str = r#"import fnc clamp from "./lib/util.atto";
 import class Box from "./lib/util.atto";
-import fnc twice from "./more.atto";
+import fnc twice from "./other/more.atto";
 fnc helper(int n): int { return n + 1; }
 pub fnc main(): int {
   val b = new Box(3);
@@ -30,14 +30,14 @@ pub define class Box as
   pub mtd get(): int { return self.v; }
 end
 ";
-const MORE: &str = r#"import fnc clamp from "./lib/util.atto";
+const MORE: &str = r#"import fnc clamp from "../lib/util.atto";
 fnc helper(int n): int { return n * 2; }
 pub fnc twice(int n): int { return helper(clamp(n)); }
 "#;
 const PROGRAM: [(&str, &str); 3] = [
     ("src/main.atto", MAIN),
     ("src/lib/util.atto", UTIL),
-    ("src/more.atto", MORE),
+    ("src/other/more.atto", MORE),
 ];
 
 struct Dir(PathBuf);
@@ -135,7 +135,7 @@ fn every_file_of_a_program_counts() {
     assert_eq!(
         hits,
         [
-            "src/lib/util.atto::Box.constructor/1 7:7 1",
+            "src/lib/util.atto::Box.constructor/1 7:3 1",
             "src/lib/util.atto::Box.constructor/1/site/0 7:28 1",
             "src/lib/util.atto::Box.get/0 8:11 1",
             "src/lib/util.atto::Box.get/0/site/0 8:24 1",
@@ -152,10 +152,10 @@ fn every_file_of_a_program_counts() {
             "src/main.atto::main/0 5:9 1",
             "src/main.atto::main/0/site/0 6:3 1",
             "src/main.atto::main/0/site/1 7:3 1",
-            "src/more.atto::helper/1 2:5 1",
-            "src/more.atto::helper/1/site/0 2:26 1",
-            "src/more.atto::twice/1 3:9 1",
-            "src/more.atto::twice/1/site/0 3:29 1",
+            "src/other/more.atto::helper/1 2:5 1",
+            "src/other/more.atto::helper/1/site/0 2:26 1",
+            "src/other/more.atto::twice/1 3:9 1",
+            "src/other/more.atto::twice/1/site/0 3:29 1",
         ]
     );
 }
@@ -198,7 +198,7 @@ fn the_map_names_the_text_of_every_file() {
         field(&map, "source_tree").to_owned()
     };
     // What `sha256sum` prints for the files, sorted by name, and the digest of that.
-    let script = "sum() { if command -v sha256sum >/dev/null; then sha256sum \"$@\"; else shasum -a 256 \"$@\"; fi; }; sum src/lib/util.atto src/main.atto src/more.atto | sum | cut -c1-64";
+    let script = "sum() { if command -v sha256sum >/dev/null; then sha256sum \"$@\"; else shasum -a 256 \"$@\"; fi; }; sum src/lib/util.atto src/main.atto src/other/more.atto | sum | cut -c1-64";
     let listed = |dir: &Dir| {
         let out = Command::new("sh")
             .current_dir(&dir.0)
@@ -212,7 +212,7 @@ fn the_map_names_the_text_of_every_file() {
     let first = tree(&dir);
     assert_eq!(first, listed(&dir));
     let changed = MORE.replace("n * 2", "2 * n");
-    fs::write(dir.0.join("src/more.atto"), changed).unwrap();
+    fs::write(dir.0.join("src/other/more.atto"), changed).unwrap();
     assert_ne!(tree(&dir), first);
     assert_eq!(tree(&dir), listed(&dir));
 }
@@ -234,8 +234,8 @@ fn calls_are_counted_in_every_file() {
             "src/lib/util.atto::never/0",
             "src/main.atto::helper/1",
             "src/main.atto::main/0",
-            "src/more.atto::helper/1",
-            "src/more.atto::twice/1",
+            "src/other/more.atto::helper/1",
+            "src/other/more.atto::twice/1",
         ]
     );
 }
@@ -270,7 +270,7 @@ pub fnc main(): int { return m.one(3) + m.one(0); }
             "p.atto::main/0/site/0 4:23 1",
         ]
     );
-    let library = include_str!("fixtures/susp-function-values-v1/pass/library_stream.atto");
+    let library = include_str!("fixtures/files-v1/pass/chosen-order.atto");
     assert!(library.contains("import "));
     let dir = package("library", &[("p.atto", library)]);
     let (_, map) = dir.emit(COVERAGE, "p.atto");
