@@ -126,7 +126,10 @@ impl Declarations {
     /// The head of a type with parts, and the parts in written order.
     fn parts(&self, ty: Ty) -> Option<(&'static str, Vec<Ty>)> {
         Some(match ty {
-            Ty::Array(at) => ("Array", vec![self.array_types.borrow()[at]]),
+            Ty::Array(at) => {
+                let head = if self.is_list(ty) { "List" } else { "Array" };
+                (head, vec![self.array_types.borrow()[at]])
+            }
             Ty::Option(at) => ("Option", vec![self.option_types.borrow()[at]]),
             Ty::Result(at) => {
                 let (success, failure) = self.result_types.borrow()[at];

@@ -177,7 +177,7 @@ impl Checker<'_> {
     /// The unit with the body of `ty.name(...)`, if that is a shared function.
     pub(super) fn shared_member(&self, ty: Ty, name: &str, arity: usize) -> Option<(Of, usize)> {
         let of = match ty {
-            Ty::Array(_) => Of::Array,
+            Ty::Array(_) if !self.declarations.is_list(ty) => Of::Array,
             Ty::Option(_) => Of::Option,
             Ty::Result(_) => Of::Result,
             _ => return None,

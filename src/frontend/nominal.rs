@@ -4685,7 +4685,9 @@ struct Declarations {
     static_names: HashMap<(usize, String, usize), usize>,
     constructors: HashMap<usize, usize>,
     class_only_constructors: HashSet<usize>,
+    /// The element of each `Array<T>` and `List<T>`; `lists` says which are lists.
     array_types: RefCell<Vec<Ty>>,
+    lists: RefCell<BTreeSet<usize>>,
     product_types: RefCell<Vec<Vec<Ty>>>,
     option_types: RefCell<Vec<Ty>>,
     function_types: RefCell<Vec<function::FunctionType>>,
@@ -4725,13 +4727,25 @@ impl Declarations {
         }
     }
     fn array_type(&self, element: Ty) -> Ty {
+        self.sequence_type(element, false)
+    }
+    /// `List<T>` has the same memory as `Array<T>`, but it is a type of its own:
+    /// neither is converted to the other (atto-spec, inline-collection-literals-v1).
+    fn sequence_type(&self, element: Ty, list: bool) -> Ty {
         let mut types = self.array_types.borrow_mut();
-        if let Some(index) = types.iter().position(|existing| *existing == element) {
-            return Ty::Array(index);
-        }
-        let index = types.len();
-        types.push(element);
-        Ty::Array(index)
+        let mut lists = self.lists.borrow_mut();
+        let known = (0..types.len())
+            .find(|index| types[*index] == element && lists.contains(index) == list);
+        Ty::Array(known.unwrap_or_else(|| {
+            types.push(element);
+            if list {
+                lists.insert(types.len() - 1);
+            }
+            types.len() - 1
+        }))
+    }
+    fn is_list(&self, ty: Ty) -> bool {
+        matches!(ty, Ty::Array(id) if self.lists.borrow().contains(&id))
     }
     fn flat_shape(&self, ty: Ty) -> Option<FlatShape> {
         let Ty::Class(class) = ty else {
@@ -5022,16 +5036,18 @@ impl Declarations {
                 }
                 return Ok(self.result_type(success, failure));
             }
-            if name == "Array" {
+            if name == "Array"
+                || name == "List" && !self.class_names.contains_key(&(unit, name.clone()))
+            {
                 let [element] = ty.args.as_slice() else {
-                    return Err(error("Array requires one element type"));
+                    return Err(error(format!("{name} requires one element type")));
                 };
                 let element = self.resolve_type(unit, element)?;
                 if element == Ty::Void {
-                    return Err(error("Array cannot contain void"));
+                    return Err(error(format!("{name} cannot contain void")));
                 }
                 self.check_array_element(element)?;
-                return Ok(self.array_type(element));
+                return Ok(self.sequence_type(element, name == "List"));
             }
             if name == "Shared" {
                 let [payload] = ty.args.as_slice() else {
@@ -5839,6 +5855,7 @@ impl Declarations {
             constructors: HashMap::new(),
             class_only_constructors: HashSet::new(),
             array_types: RefCell::new(Vec::new()),
+            lists: RefCell::default(),
             product_types: RefCell::new(Vec::new()),
             option_types: RefCell::new(Vec::new()),
             function_types: RefCell::new(Vec::new()),
@@ -6560,6 +6577,7 @@ impl Declarations {
     fn restore_structural(&self, (types, called): ([usize; 8], BTreeSet<usize>)) {
         self.function_types.borrow_mut().truncate(types[7]);
         self.array_types.borrow_mut().truncate(types[0]);
+        self.lists.borrow_mut().retain(|index| *index < types[0]);
         self.product_types.borrow_mut().truncate(types[1]);
         self.option_types.borrow_mut().truncate(types[2]);
         self.result_types.borrow_mut().truncate(types[3]);
@@ -8842,7 +8860,7 @@ impl<'d> Checker<'d> {
             Some(Ty::Text) => args.iter().all(|arg| Self::gives_plain_data(scope, arg)),
             Some(Ty::Array(_)) => matches!(
                 method.as_str(),
-                "get" | "get_copy" | "set" | "add" | "pop" | "size" | "length"
+                "get" | "get_copy" | "set" | "add" | "push" | "pop" | "size" | "length"
             ),
             Some(ty) => plain && !ty.owner(),
             None if matches!(name.as_str(), "stdio" | "Integer" | "Double") => {
@@ -9224,7 +9242,9 @@ impl<'d> Checker<'d> {
                 if matches!(receiver.ty, Ty::Channel(_)) && name == "depth" {
                     return self.cli_channel_depth(receiver);
                 }
-                if matches!(receiver.ty, Ty::Array(_)) && name == "size" {
+                if matches!(receiver.ty, Ty::Array(_))
+                    && (name == "size" || name == "length" && self.declarations.is_list(receiver.ty))
+                {
                     self.uses_arrays = true;
                     return Ok(TypedValue::plain(
                         Ty::Int,
@@ -10534,9 +10554,11 @@ impl<'d> Checker<'d> {
                                     },
                                 ))
                             }
-                            "add" => {
+                            "add" | "push"
+                                if name == "add" || self.declarations.is_list(Ty::Array(kind)) =>
+                            {
                                 let [element] = args else {
-                                    return Err(error("Array.add arity"));
+                                    return Err(error(format!("Array.{name} arity")));
                                 };
                                 let element_type = self.declarations.array_element(kind);
                                 let lent = self.lend_array(&receiver);
