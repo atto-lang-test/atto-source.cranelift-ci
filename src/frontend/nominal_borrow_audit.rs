@@ -303,9 +303,11 @@ impl Audit {
         }
     }
     fn open_loans(&self, scope: &Scope) -> Vec<u32> {
-        let mut loans = scope
-            .values()
-            .filter(|binding| !binding.loan_expired && !binding.loan_ended)
+        let open = |binding: &&Binding| !binding.loan_expired && !binding.loan_ended;
+        self.held_by(scope.values().filter(open))
+    }
+    fn held_by<'a>(&self, bindings: impl Iterator<Item = &'a Binding>) -> Vec<u32> {
+        let mut loans = bindings
             .flat_map(|binding| self.chain(binding.index).map(|alias| alias.loan))
             .collect::<Vec<_>>();
         loans.sort_unstable();
@@ -322,7 +324,11 @@ impl Audit {
                     "local that borrows after a round outside ownership graph profile",
                 );
             }
-            let open = self.open_loans(scope);
+            // Here a loan that is over on one of the paths is open as well: the
+            // checker refuses a change of its lender for the other path.
+            let open = self.held_by(scope.values().filter(|binding| {
+                !binding.loan_expired && (!binding.loan_ended || binding.lent_by().next().is_some())
+            }));
             self.push(Op::Hold(open));
             // The call that they belong to does not get done.
             for lent in std::mem::take(&mut self.call_loans).iter().rev() {

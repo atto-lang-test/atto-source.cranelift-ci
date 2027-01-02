@@ -718,3 +718,22 @@ fn an_array_is_replaced_once_in_each_round() {
     assert_eq!(count("Init"), 2, "{record}");
     assert_eq!(count("DropIfOwned"), 1, "{record}");
 }
+
+#[test]
+fn a_loan_that_one_path_ended_is_still_shown_on_the_other() {
+    // The handler throws again for other failures, and that path needs `w` no more.
+    let records = records(&[
+        "let mut a = new Box(); val w = borrow! mut a; let int n = 0; \
+         try { n = 2; } catch (Error e) { } finally { set a <- new Box(); } \
+         return n + w.grow();",
+    ]);
+    assert!(
+        records[0].contains("\"code\":\"E_BORROW\""),
+        "{}",
+        records[0]
+    );
+    // The write at the end is a conflict only if the loan is still there.
+    let last = blocks(&records[0]).last().unwrap();
+    let (write, end) = (last.find("\"DropIfOwned\""), last.find("\"EndBorrow\""));
+    assert!(write.is_some() && write < end, "{}", records[0]);
+}
