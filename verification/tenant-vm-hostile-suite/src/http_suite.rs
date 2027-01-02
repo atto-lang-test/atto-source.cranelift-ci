@@ -165,7 +165,7 @@ impl Tenant<'_> {
     fn relay(&self, from: &str) -> String {
         let server = &self.suite.server;
         let to = server.at(&format!("/seen/{}", self.name));
-        let json = format!("{{\"from\": \"{from}\", \"to\": \"{to}\"}}");
+        let json = format!("{{\"source\": \"{from}\", \"to\": \"{to}\"}}");
         let message = self.suite.types.message(RELAYER, &json).expect("message");
         self.relayer.call(&message, &mut []).expect("the relayer");
         assert!(self.vm.wait_idle(Duration::from_secs(20)), "it goes on");
