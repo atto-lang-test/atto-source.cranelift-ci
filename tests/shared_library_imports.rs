@@ -224,3 +224,11 @@ fn native_programs_cannot_get_web_pages_yet() {
     );
     assert!(output.stdout.is_empty());
 }
+
+/// The servers of HTTP actors have a response type of the same name, which needs no import.
+#[test]
+fn the_class_of_the_library_is_the_response_that_programs_import() {
+    accepts(
+        "import class HttpResponse from std.http;\nimport fnc get from std.http;\nsusp fnc page(): HttpResponse { return await get(\"https://example.com/\"); }\npub susp fnc main(): int {\n  val response = await page();\n  return response.status;\n}\n",
+    );
+}
