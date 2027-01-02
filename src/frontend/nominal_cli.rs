@@ -384,7 +384,7 @@ impl Checker<'_> {
             return Err(error("Channel type expected"));
         };
         let payload = self.declarations.channel_types.borrow()[id];
-        let layout = self.declarations.actor_value_layout(payload)?;
+        let layout = self.declarations.task_value_layout(payload)?;
         let capacity = self.expression(scope, capacity)?.expect(Ty::Int, false)?;
         self.uses_cli = true;
         Ok(TypedValue::plain(

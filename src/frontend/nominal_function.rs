@@ -23,6 +23,8 @@ const MAX_CAPTURES: usize = 16;
 #[derive(Clone, Debug)]
 pub(super) struct LambdaSyntax {
     pub(super) suspends: bool,
+    /// A `Sendable` function, which several tasks may hold.
+    pub(super) worker: bool,
     pub(super) params: Vec<(Option<TypeSyntax>, String)>,
     pub(super) result: Option<TypeSyntax>,
     pub(super) body: Vec<Stmt>,
@@ -32,11 +34,15 @@ pub(super) struct LambdaSyntax {
 /// `susp fnc(int) => int` is another type than `fnc(int) => int`. Its calls are
 /// awaited at once, and they go to one suspending function: the code of the only
 /// value, or a function that picks the code by the schema of the record.
+/// A `Sendable<fnc(int) -> int>` is called like the suspending one.
 pub(super) struct FunctionType {
     suspends: bool,
+    worker: bool,
     params: Vec<Ty>,
     result: Ty,
     targets: Targets,
+    /// For a `Sendable` function: the records of its values.
+    records: Vec<(usize, Vec<Ty>)>,
 }
 /// The class or environment, and the function, behind each possible receiver.
 /// A function type learns its targets while the program is checked.
@@ -66,6 +72,8 @@ struct Capture {
 pub(super) struct Lambda {
     ty: usize,
     function: Function,
+    /// The types of the fields of the record.
+    fields: Vec<Ty>,
 }
 
 impl Parser {
@@ -292,6 +300,7 @@ impl Parser {
         }
         Ok(Expr::Function(Box::new(LambdaSyntax {
             suspends,
+            worker: false,
             params,
             result,
             body,
@@ -302,6 +311,7 @@ impl Parser {
 fn short_lambda(name: &str, suspends: bool, body: &Expr) -> LambdaSyntax {
     LambdaSyntax {
         suspends,
+        worker: false,
         params: vec![(None, name.to_owned())],
         result: None,
         body: vec![Stmt::Return(Some(body.clone()))],
@@ -311,19 +321,37 @@ fn short_lambda(name: &str, suspends: bool, body: &Expr) -> LambdaSyntax {
 /// with the result and then the parameters as arguments.
 const ORDINARY: &str = "$fnc";
 const SUSPENDING: &str = "$susp-fnc";
+const SENDABLE: &str = "$sendable-fnc";
 
-fn type_name(suspends: bool) -> &'static str {
-    if suspends { SUSPENDING } else { ORDINARY }
+/// `Sendable<fnc(A) -> R>`, where `name` and `args` spell that.
+pub(super) fn sendable(name: &[String], args: &[TypeSyntax]) -> Option<TypeSyntax> {
+    let ([name], [function]) = (name, args) else {
+        return None;
+    };
+    (name == "Sendable" && is_function(function)).then(|| TypeSyntax {
+        name: vec![SENDABLE.into()],
+        ..function.clone()
+    })
+}
+pub(super) fn is_sendable(ty: &TypeSyntax) -> bool {
+    ty.name.as_slice() == [SENDABLE]
+}
+/// Whether `ty` is that of a lambda, or of a named function, and `pattern` a
+/// `Sendable` function type.
+pub(super) fn takes_literal(pattern: &TypeSyntax, ty: Ty) -> bool {
+    is_sendable(pattern) && matches!(ty, Ty::Function(_))
 }
 /// How a message writes the function type `name`, if it is one.
 pub(super) fn shown(name: &str, args: &[String], comma: &str, arrow: &str) -> Option<String> {
     let effect = match name {
         ORDINARY => "",
         SUSPENDING => "susp ",
+        SENDABLE => "Sendable<",
         _ => return None,
     };
     let params = args[1..].join(comma);
-    Some(format!("{effect}fnc({params}){arrow}{}", args[0]))
+    let end = if name == SENDABLE { ">" } else { "" };
+    Some(format!("{effect}fnc({params}){arrow}{}{end}", args[0]))
 }
 fn same_effect(expected: bool, found: bool) -> Result<(), String> {
     match (expected, found) {
@@ -349,7 +377,7 @@ pub(super) fn stays_here(ty: Ty) -> Result<(), String> {
     }
 }
 pub(super) fn is_function(ty: &TypeSyntax) -> bool {
-    matches!(ty.name.as_slice(), [name] if name == ORDINARY || name == SUSPENDING)
+    matches!(ty.name.as_slice(), [name] if name == ORDINARY || name == SUSPENDING || name == SENDABLE)
 }
 fn function_syntax(result: TypeSyntax, params: Vec<TypeSyntax>) -> TypeSyntax {
     let mut args = vec![result];
@@ -393,8 +421,9 @@ impl Declarations {
         if types.contains(&Ty::Void) {
             return Err(error("E_FUNCTION_TYPE: a parameter cannot be void"));
         }
-        let suspends = ty.name.as_slice() == [SUSPENDING];
-        Ok(self.function_type(suspends, types, result))
+        let worker = is_sendable(ty);
+        let suspends = worker || ty.name.as_slice() == [SUSPENDING];
+        Ok(self.function_type_of(worker, suspends, types, result))
     }
     /// Whether a lambda can keep a value of this type. Handles with an end of
     /// their own, such as sockets, threads and protocol handles, stay
@@ -422,6 +451,7 @@ impl Declarations {
             | Ty::ErrorClass(_)
             | Ty::Future(_)
             | Ty::TaskFuture(_)
+            | Ty::Worker(_)
             | Ty::Function(_) => true,
             Ty::Array(id) => part(self.array_element(id)),
             Ty::Option(id) => part(self.option_types.borrow()[id]),
@@ -436,22 +466,56 @@ impl Declarations {
     pub(super) fn function_parts(&self, ty: usize) -> (&'static str, Vec<Ty>) {
         let ty = &self.function_types.borrow()[ty];
         let parts = std::iter::once(ty.result).chain(ty.params.iter().copied());
-        (type_name(ty.suspends), parts.collect())
+        let name = match (ty.worker, ty.suspends) {
+            (true, _) => SENDABLE,
+            (_, true) => SUSPENDING,
+            _ => ORDINARY,
+        };
+        (name, parts.collect())
+    }
+    /// What `await` makes of a `Future`, and any other type as it is.
+    pub(super) fn awaited(&self, ty: Ty) -> Ty {
+        match ty {
+            Ty::Future(at) | Ty::TaskFuture(at) | Ty::CallFuture(at) => {
+                self.future_types.borrow()[at]
+            }
+            ty => ty,
+        }
+    }
+    pub(super) fn has_workers(&self) -> bool {
+        self.function_types.borrow().iter().any(|ty| ty.worker)
+    }
+    /// The records that a value of this type can be, with the types of their fields.
+    pub(super) fn function_records(&self, ty: usize) -> Vec<(usize, Vec<Ty>)> {
+        self.function_types.borrow()[ty].records.clone()
     }
     fn function_type(&self, suspends: bool, params: Vec<Ty>, result: Ty) -> Ty {
+        self.function_type_of(false, suspends, params, result)
+    }
+    fn function_type_of(&self, worker: bool, suspends: bool, params: Vec<Ty>, result: Ty) -> Ty {
         let mut types = self.function_types.borrow_mut();
-        let known = types
-            .iter()
-            .position(|ty| ty.suspends == suspends && ty.result == result && ty.params == params);
-        Ty::Function(known.unwrap_or_else(|| {
+        let known = types.iter().position(|ty| {
+            ty.worker == worker
+                && ty.suspends == suspends
+                && ty.result == result
+                && ty.params == params
+        });
+        let index = known.unwrap_or_else(|| {
             types.push(FunctionType {
                 suspends,
+                worker,
+                records: Vec::new(),
                 params,
                 result,
                 targets: Targets::default(),
             });
             types.len() - 1
-        }))
+        });
+        if worker {
+            Ty::Worker(index)
+        } else {
+            Ty::Function(index)
+        }
     }
     /// How a message names the compiled function at `index`. Function values come
     /// after the declared functions and their row variants.
@@ -465,9 +529,13 @@ impl Declarations {
     /// Adds the bodies of function values behind the declared functions and makes
     /// them the targets of their types. True when a call has to choose.
     pub(super) fn link_lambdas(&self, lambdas: Vec<Lambda>, functions: &mut Vec<Function>) -> bool {
-        let types = self.function_types.borrow();
+        let mut types = self.function_types.borrow_mut();
         for (index, lambda) in lambdas.into_iter().enumerate() {
-            let targets = &types[lambda.ty].targets;
+            let ty = &mut types[lambda.ty];
+            if ty.worker {
+                ty.records.push((ENVIRONMENT + index, lambda.fields));
+            }
+            let targets = &ty.targets;
             targets
                 .0
                 .borrow_mut()
@@ -486,7 +554,8 @@ impl Declarations {
                 // Without any value the call cannot be reached.
                 _ => {
                     choose = true;
-                    functions.push(ty.chooser(Ty::Function(index), &targets));
+                    let own = if ty.worker { Ty::Worker } else { Ty::Function };
+                    functions.push(ty.chooser(own(index), &targets));
                     functions.len() - 1
                 }
             }));
@@ -526,6 +595,56 @@ impl FunctionType {
         }
     }
 }
+/// The names in `body` that it does not bind itself.
+pub(super) fn free_names<'a>(
+    params: impl Iterator<Item = &'a String>,
+    body: &[Stmt],
+) -> Result<BTreeSet<String>, String> {
+    let mut names = BTreeSet::new();
+    // The names that are bound now. `None` starts a block.
+    let mut bound: Vec<Option<String>> = params.cloned().map(Some).collect();
+    generics::walk_body(&mut body.to_vec(), &mut |node| {
+        match node {
+            generics::Node::Open => bound.push(None),
+            generics::Node::Bind(name) => bound.push(Some(name.to_owned())),
+            generics::Node::Close => while let Some(Some(_)) = bound.pop() {},
+            generics::Node::Place(Expr::Name(name)) | generics::Node::Expr(Expr::Name(name))
+                if !bound.iter().flatten().any(|inner| inner == name) =>
+            {
+                names.insert(name.clone());
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(names)
+}
+/// `return f(x);` becomes `return await f(x);`, in every branch.
+fn await_results(body: &mut [Stmt]) {
+    for statement in body {
+        match statement {
+            Stmt::Return(Some(value)) => {
+                let call = std::mem::replace(value, Expr::Int(0));
+                *value = Expr::Prefix("await".into(), Box::new(call));
+            }
+            Stmt::For(_, _, _, body)
+            | Stmt::ForEach(_, _, _, body)
+            | Stmt::Loop(body)
+            | Stmt::TaskScope(body)
+            | Stmt::Protect(body, _) => await_results(body),
+            Stmt::If(_, yes, no) | Stmt::Try(yes, _, no) => {
+                await_results(yes);
+                await_results(no);
+            }
+            Stmt::ActorMatch(_, arms) => arms.iter_mut().for_each(|arm| await_results(&mut arm.2)),
+            Stmt::TryWriteMatch(_, arms) => {
+                arms.iter_mut().for_each(|arm| await_results(&mut arm.2));
+            }
+            Stmt::EnumMatch(_, arms) => arms.iter_mut().for_each(|arm| await_results(&mut arm.1)),
+            _ => {}
+        }
+    }
+}
 /// A call lends an owned argument, as a plain parameter does.
 fn formal(ty: Ty) -> Formal {
     let loan = if ty.owner() {
@@ -552,8 +671,10 @@ impl Checker<'_> {
         expr: &Expr,
         ty: Ty,
     ) -> Result<Option<TypedValue>, String> {
-        let Ty::Function(index) = ty else {
-            return Ok(None);
+        let index = match ty {
+            Ty::Function(index) => index,
+            Ty::Worker(index) => return self.worker_value(scope, expr, index),
+            _ => return Ok(None),
         };
         match expr {
             Expr::Lambda(name, suspends, body) => self
@@ -613,6 +734,7 @@ impl Checker<'_> {
         arity: usize,
         params: Option<Vec<Ty>>,
         result: Option<Ty>,
+        worker: bool,
     ) -> Result<Option<Ty>, String> {
         let syntax = match expr {
             Expr::Lambda(name, suspends, body) => short_lambda(name, *suspends, body),
@@ -632,8 +754,12 @@ impl Checker<'_> {
         };
         // Only the type is wanted, so nothing may move yet.
         let loans = self.temporary_loans.clone();
-        self.lends_lambda = true;
-        let value = self.lambda_of(scope, &syntax, params, result);
+        self.lends_lambda = !worker;
+        let value = if worker {
+            self.worker_lambda(scope, &syntax, params, result)
+        } else {
+            self.lambda_of(scope, &syntax, params, result)
+        };
         self.temporary_loans = loans;
         value.map(|value| Some(value.ty))
     }
@@ -699,11 +825,147 @@ impl Checker<'_> {
         }
         let syntax = LambdaSyntax {
             suspends,
+            worker: false,
             params: names.into_iter().map(|name| (None, name)).collect(),
             result: None,
             body: vec![Stmt::Return(Some(call))],
         };
         self.lambda(scope, &syntax, Some(ty)).map(Some)
+    }
+    /// A lambda or the name of a declared function where a `Sendable` function is
+    /// expected. It may wait, and a `Future` that it gives is awaited.
+    fn worker_value(
+        &mut self,
+        scope: &mut Scope,
+        expr: &Expr,
+        ty: usize,
+    ) -> Result<Option<TypedValue>, String> {
+        let (params, result) = {
+            let ty = &self.declarations.function_types.borrow()[ty];
+            (ty.params.clone(), ty.result)
+        };
+        let syntax = match expr {
+            Expr::Lambda(name, suspends, body) => short_lambda(name, *suspends, body),
+            Expr::Function(syntax) => syntax.as_ref().clone(),
+            _ if self.function_literal(scope, expr) => {
+                let names: Vec<_> = (0..params.len()).map(|n| format!("${n}")).collect();
+                let call = Expr::Call(
+                    Box::new(expr.clone()),
+                    names.iter().cloned().map(Expr::Name).collect(),
+                );
+                LambdaSyntax {
+                    suspends: true,
+                    worker: true,
+                    params: names.into_iter().map(|name| (None, name)).collect(),
+                    result: None,
+                    body: vec![Stmt::Return(Some(call))],
+                }
+            }
+            _ => return Ok(None),
+        };
+        self.worker_lambda(scope, &syntax, Some(params), Some(result))
+            .map(Some)
+    }
+    /// Checks the body as it is, and then with an `await` at each result.
+    fn worker_lambda(
+        &mut self,
+        scope: &mut Scope,
+        syntax: &LambdaSyntax,
+        known: Option<Vec<Ty>>,
+        result: Option<Ty>,
+    ) -> Result<TypedValue, String> {
+        let mut syntax = LambdaSyntax {
+            suspends: true,
+            worker: true,
+            ..syntax.clone()
+        };
+        let (before, loans) = (scope.clone(), self.temporary_loans.clone());
+        let counts = (self.tasks.len(), self.lambdas.len());
+        let first = self.lambda_of(scope, &syntax, known.clone(), result);
+        let waits = |checker: &Self, ty: Ty| match ty {
+            Ty::Worker(at) => {
+                let result = checker.declarations.function_types.borrow()[at].result;
+                checker.declarations.awaited(result) != result
+            }
+            _ => false,
+        };
+        if matches!(&first, Ok(value) if !waits(self, value.ty)) {
+            return first;
+        }
+        *scope = before;
+        self.temporary_loans = loans;
+        self.tasks.truncate(counts.0);
+        self.lambdas.truncate(counts.1);
+        await_results(&mut syntax.body);
+        match (self.lambda_of(scope, &syntax, known, result), first) {
+            (Ok(value), _) => Ok(value),
+            (Err(_), Err(first)) => Err(first),
+            (Err(second), Ok(_)) => Err(second),
+        }
+    }
+    /// What a `Sendable` function keeps is copied for each task that holds it.
+    fn copied_captures(&self, scope: &Scope, syntax: &LambdaSyntax) -> Result<(), String> {
+        for name in free_names(syntax.params.iter().map(|(_, name)| name), &syntax.body)? {
+            let Some(binding) = scope.get(&name) else {
+                continue;
+            };
+            let ty = binding.ty;
+            if ty.owner() && !self.declarations.copy_sum(ty)
+                || self.declarations.task_value_layout(ty).is_err()
+            {
+                return Err(error(format!(
+                    "E_TASK_CAPTURE: a Sendable function cannot keep {name}, because several tasks may hold the function; \
+                     it can keep numbers, strings, channels and other values that are copied"
+                )));
+            }
+        }
+        Ok(())
+    }
+    /// Calls a `Sendable` function. The call may wait, and needs no `await`.
+    pub(super) fn worker_call(
+        &mut self,
+        scope: &mut Scope,
+        callee: &Expr,
+        args: &[Expr],
+    ) -> Result<TypedValue, String> {
+        if !self.can_suspend() {
+            return Err(error(
+                "E_SUSP_REQUIRED: a call of a Sendable function may wait, so it needs a susp function or a task",
+            ));
+        }
+        let call = Expr::Call(Box::new(callee.clone()), args.to_vec());
+        self.expression(scope, &Expr::Prefix("await".into(), Box::new(call)))
+    }
+    /// Writes `await` at each call of a `Sendable` function that has a name, so
+    /// that the rules for a wait inside an expression apply to it.
+    pub(super) fn await_workers(&self, scope: &Scope, value: &mut Expr) -> Result<(), String> {
+        if !self.can_suspend() || !self.declarations.has_workers() {
+            return Ok(());
+        }
+        let (mut depth, mut awaited) = (0usize, false);
+        generics::walk_expr(value, &mut |node| {
+            match node {
+                generics::Node::Open => depth += 1,
+                generics::Node::Close => depth -= 1,
+                generics::Node::Expr(expr) => {
+                    let inside = std::mem::replace(&mut awaited, false);
+                    if matches!(expr, Expr::Prefix(op, _) if op == "await") {
+                        awaited = true;
+                    } else if depth == 0
+                        && !inside
+                        && let Expr::Call(callee, _) = &*expr
+                        && let Expr::Name(name) = callee.as_ref()
+                        && let Some(Ty::Worker(_)) = scope.get(name).map(|binding| binding.ty)
+                    {
+                        let call = std::mem::replace(expr, Expr::Int(0));
+                        *expr = Expr::Prefix("await".into(), Box::new(call));
+                        awaited = true;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })
     }
     /// Checks the body as a function of its own and returns the record that holds
     /// its captures. Without an expected type the parameters have to be typed.
@@ -775,8 +1037,10 @@ impl Checker<'_> {
             }
             result = Some(written);
         }
+        if syntax.worker {
+            self.copied_captures(scope, syntax)?;
+        }
         let captures = self.captures(scope, syntax, lent)?;
-
         let signature = Signature {
             checked_on_call: false,
             copy: self.signature.copy,
@@ -854,13 +1118,16 @@ impl Checker<'_> {
             })
             .collect();
         body.extend(code);
-        let Ty::Function(ty) = self
-            .declarations
-            .function_type(syntax.suspends, params, result)
-        else {
+        let own = self.declarations.function_type_of(
+            syntax.worker,
+            syntax.suspends,
+            params,
+            result,
+        );
+        let (Ty::Function(ty) | Ty::Worker(ty)) = own else {
             unreachable!()
         };
-        inner.local_types[RECEIVER] = Ty::Function(ty);
+        inner.local_types[RECEIVER] = own;
         self.adopt_uses(&inner);
         let function = Function {
             routine: false,
@@ -876,7 +1143,11 @@ impl Checker<'_> {
         };
         self.tasks.extend(inner.tasks);
         self.lambdas.extend(inner.lambdas);
-        self.lambdas.push(Lambda { ty, function });
+        self.lambdas.push(Lambda {
+            ty,
+            function,
+            fields: captures.iter().map(|capture| capture.ty).collect(),
+        });
         if self.lambda_base + self.lambdas.len() > MAX_LAMBDAS {
             return Err(error("function value limit"));
         }
@@ -889,10 +1160,12 @@ impl Checker<'_> {
             .filter(|(_, capture)| capture.set)
             .fold(0, |mask, (field, _)| mask | 1 << field);
         let values = captures.into_iter().map(|capture| capture.value).collect();
-        Ok(TypedValue::owned(
-            Ty::Function(ty),
-            Value::New(environment, writable, values),
-        ))
+        let record = Value::New(environment, writable, values);
+        Ok(if syntax.worker {
+            TypedValue::plain(own, record)
+        } else {
+            TypedValue::owned(own, record)
+        })
     }
     /// The body of a value, and its result type when none was given.
     fn lambda_body(
@@ -1024,7 +1297,7 @@ impl Checker<'_> {
         args: &[Expr],
         at_once: bool,
     ) -> Result<TypedValue, String> {
-        let Ty::Function(index) = receiver.ty else {
+        let (Ty::Function(index) | Ty::Worker(index)) = receiver.ty else {
             return Err(error("unsupported callable expression"));
         };
         let (suspends, formals, result, targets) = {

@@ -58,6 +58,9 @@ fn no_control(name: &str, owner: &str) -> String {
         "E_TASK_CONTROL_TARGET: a Future has no {name}; if {owner} is a task, declare it without a type, or as a TaskFuture"
     ))
 }
+/// A function value in a layout. Must match ORES_SOURCE_VALUE_FUNCTION.
+const FUNCTION_VALUE: u32 = 12;
+
 impl Declarations {
     pub(super) fn union_members(&self, ty: Ty) -> Vec<Ty> {
         if let Ty::Union(index) = ty {
@@ -76,7 +79,71 @@ impl Declarations {
         Ty::Channel(id)
     }
     pub(super) fn actor_value_layout(&self, ty: Ty) -> Result<ActorValueLayout, String> {
+        let layout = self.value_layout(ty, false)?;
+        if layout.nodes.iter().any(|node| node.kind == FUNCTION_VALUE) {
+            return Err(error("a function cannot be sent to an actor"));
+        }
+        Ok(layout)
+    }
+    /// What goes to or comes from a task, also through a channel. That may hold
+    /// `Sendable` functions, which `settle_functions` fills in at the end.
+    pub(super) fn task_value_layout(&self, ty: Ty) -> Result<ActorValueLayout, String> {
         self.value_layout(ty, false)
+    }
+    /// Gives each function value in `layout` the records that it can be. That is
+    /// known once every function value of the program has been checked.
+    pub(super) fn settle_functions(&self, layout: &mut ActorValueLayout) -> Result<(), String> {
+        let mut known = BTreeMap::new();
+        let mut at = 0;
+        while at < layout.nodes.len() {
+            let node = &layout.nodes[at];
+            if node.kind != FUNCTION_VALUE || node.schema == 0 {
+                at += 1;
+                continue;
+            }
+            let ty = node.schema as usize - 1;
+            layout.nodes[at].schema = 0;
+            if let Some(&(child_begin, child_count)) = known.get(&ty) {
+                layout.nodes[at].child_begin = child_begin;
+                layout.nodes[at].child_count = child_count;
+                at += 1;
+                continue;
+            }
+            let mut children = Vec::new();
+            for (record, fields) in self.function_records(ty) {
+                let mut edges = Vec::new();
+                for field in fields {
+                    let inner = self.task_value_layout(field)?;
+                    let (nodes, steps) = (layout.nodes.len() as u64, layout.edges.len() as u64);
+                    layout.edges.extend(inner.edges.iter().map(|edge| edge + nodes));
+                    layout.nodes.extend(inner.nodes.into_iter().map(|mut node| {
+                        node.child_begin += steps;
+                        node
+                    }));
+                    edges.push(nodes + inner.root);
+                }
+                children.push(layout.nodes.len() as u64);
+                layout.nodes.push(ActorValueNode {
+                    kind: 4,
+                    schema: record as i64 + 1,
+                    child_begin: layout.edges.len() as u64,
+                    child_count: edges.len() as u64,
+                    writable_fields: 0,
+                });
+                layout.edges.extend(edges);
+            }
+            let place = (layout.edges.len() as u64, children.len() as u64);
+            layout.edges.extend(children);
+            (layout.nodes[at].child_begin, layout.nodes[at].child_count) = place;
+            known.insert(ty, place);
+            if layout.nodes.len() > 1024 {
+                return Err(error(
+                    "E_FUNCTION_TYPE: too many function values for one Sendable function type",
+                ));
+            }
+            at += 1;
+        }
+        Ok(())
     }
     /// With `stays`, also of what an actor can keep but not send: errors and products.
     pub(super) fn value_layout(&self, ty: Ty, stays: bool) -> Result<ActorValueLayout, String> {
@@ -102,6 +169,7 @@ impl Declarations {
                 Ty::Channel(id) => (10, 0, vec![d.channel_types.borrow()[id]], 0),
                 Ty::Void => (5, 0, vec![], 0),
                 Ty::Enum(_) => (1, 0, vec![], 0),
+                Ty::Worker(id) => (FUNCTION_VALUE, id as i64 + 1, vec![], 0),
                 Ty::Data(id) => (
                     4,
                     Declarations::enum_schema(id),
@@ -761,6 +829,66 @@ impl Checker<'_> {
             _ => Err(error("unknown actor capability method")),
         }
     }
+    /// A task reads scalars, strings and channels of the code around it. Anything
+    /// else that it uses goes through a channel for one value, and so is copied:
+    /// the task has its own memory. An object moves.
+    fn carry_into_task(
+        &mut self,
+        scope: &mut Scope,
+        body: &[Stmt],
+    ) -> Result<(Vec<Instruction>, Vec<(String, String)>), String> {
+        let (mut code, mut carried) = (Vec::new(), Vec::new());
+        for name in function::free_names(std::iter::empty(), body)? {
+            let Some(binding) = scope.get(&name) else {
+                continue;
+            };
+            let ty = binding.ty;
+            if binding.moved || !matches!(ty, Ty::Worker(_)) {
+                continue;
+            }
+            let layout = self.declarations.task_value_layout(ty)?;
+            let holder = self.declarations.channel_type(ty);
+            let channel = format!("$carried{}", self.locals);
+            let local = self.bind(
+                scope,
+                channel.clone(),
+                holder,
+                Access::Copy,
+                BindingFlavor::Read,
+                None,
+            )?;
+            let one = Box::new(Value::Int(1));
+            code.push(Instruction::Let(local, Value::ChannelNew(layout, one)));
+            let write = Expr::TryChannelWrite(
+                Box::new(Expr::Name(channel.clone())),
+                Box::new(Expr::Name(name.clone())),
+            );
+            let written = self.expression(scope, &write)?;
+            code.push(Instruction::Eval(written.value));
+            carried.push((name, channel));
+        }
+        Ok((code, carried))
+    }
+    /// The first step of the task: takes `name` out of its channel.
+    fn receive_carried(
+        &mut self,
+        scope: &mut Scope,
+        name: &str,
+        channel: &str,
+    ) -> Result<Instruction, String> {
+        let read = Expr::Prefix("try readch".into(), Box::new(Expr::Name(channel.into())));
+        let first = Expr::Call(Box::new(Expr::Member(Box::new(read), "unwrap".into())), vec![]);
+        let value = self.expression(scope, &first)?;
+        let local = self.bind(
+            scope,
+            name.to_owned(),
+            value.ty,
+            value.access,
+            BindingFlavor::Read,
+            None,
+        )?;
+        Ok(Instruction::Let(local, value.value))
+    }
     pub(super) fn generic_task(
         &mut self,
         scope: &mut Scope,
@@ -771,7 +899,7 @@ impl Checker<'_> {
             return Err(error("task admission requires suspendable owner scope"));
         }
         let shape = self.declarations.actor_value_shape(result).ok();
-        let layout = self.declarations.actor_value_layout(result)?;
+        let layout = self.declarations.task_value_layout(result)?;
         let signature = Signature {
             checked_on_call: false,
             copy: false,
@@ -790,6 +918,7 @@ impl Checker<'_> {
             named_lifetime: None,
             body: vec![],
         };
+        let (before, carried) = self.carry_into_task(scope, body)?;
         let mut task_scope = scope
             .iter()
             .filter(|(_, binding)| {
@@ -891,7 +1020,14 @@ impl Checker<'_> {
             site: self.site,
             calling: names::Calling::default(),
         };
-        let (mut instructions, returned) = inner.statements(&mut task_scope, body)?;
+        let mut opening = Vec::new();
+        for (name, channel) in &carried {
+            let received = inner.receive_carried(&mut task_scope, name, channel)?;
+            opening.push(received);
+        }
+        let (body, returned) = inner.statements(&mut task_scope, body)?;
+        let mut instructions = opening;
+        instructions.extend(body);
         if !returned {
             if result != Ty::Void {
                 return Err(error("task has no return on all paths"));
@@ -986,9 +1122,7 @@ impl Checker<'_> {
         let Ty::Future(payload) = self.declarations.future_type(result) else {
             unreachable!()
         };
-        Ok(TypedValue::owned(
-            Ty::TaskFuture(payload),
-            if v3 {
+        let started = if v3 {
                 Value::TaskSpawnV3(
                     index,
                     layout,
@@ -1015,8 +1149,13 @@ impl Checker<'_> {
                     text_mask,
                     indexes.into_iter().map(Value::Local).collect(),
                 )
-            },
-        ))
+            };
+        let started = if before.is_empty() {
+            started
+        } else {
+            Value::Block(before, Box::new(started))
+        };
+        Ok(TypedValue::owned(Ty::TaskFuture(payload), started))
     }
     pub(super) fn generic_await(&mut self, value: TypedValue) -> Result<TypedValue, String> {
         if value.access != Access::Own {

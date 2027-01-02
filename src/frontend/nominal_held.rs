@@ -449,6 +449,33 @@ impl Origins {
         changed
     }
 }
+/// Completes the layouts that hold functions, once every function value is known.
+pub(super) fn settle_layouts(
+    declarations: &Declarations,
+    functions: &mut [Function],
+    tasks: &mut [TaskSignature],
+) -> Result<(), String> {
+    if !declarations.has_workers() {
+        return Ok(());
+    }
+    for task in tasks.iter_mut() {
+        if let Some(layout) = &mut task.layout {
+            declarations.settle_functions(layout)?;
+        }
+    }
+    let bodies = functions
+        .iter_mut()
+        .chain(tasks.iter_mut().map(|task| &mut task.function));
+    for body in bodies {
+        walk(&mut body.body, &mut |_, value| match value {
+            Value::ChannelNew(layout, _)
+            | Value::TaskSpawnV2(_, layout, _, _, _, _)
+            | Value::TaskSpawnV3(_, layout, _, _, _, _, _) => declarations.settle_functions(layout),
+            _ => Ok(()),
+        })?;
+    }
+    Ok(())
+}
 /// What the program has to support because of the calls it keeps.
 #[derive(Default)]
 pub(super) struct Needs {

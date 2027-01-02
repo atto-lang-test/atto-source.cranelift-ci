@@ -562,7 +562,8 @@ impl Declarations {
     pub(super) fn enum_owns(&self, ty: Ty) -> bool {
         match ty {
             Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_) => true,
-            Ty::Class(_) | Ty::Interface(_) | Ty::Owning(_) | Ty::Function(_) => true,
+            Ty::Class(_) | Ty::Interface(_) | Ty::Owning(_) => true,
+            Ty::Function(_) | Ty::Worker(_) => true,
             Ty::Array(element) => self.enum_owns(self.array_element(element)),
             Ty::Option(id) => {
                 let inner = self.option_types.borrow()[id];

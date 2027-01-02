@@ -1013,6 +1013,9 @@ impl Parser {
             }
             self.need(">")?;
         }
+        if let Some(ty) = function::sendable(&name, &args) {
+            return Ok(ty);
+        }
         protocol::kept(name.last().map_or("", String::as_str), &args)?;
         self.protocol_handle(TypeSyntax {
             name,
@@ -3877,6 +3880,8 @@ pub(crate) enum Ty {
     Row(usize),
     Interface(usize),
     Function(usize),
+    /// A `Sendable<fnc(A) -> R>`, which several tasks may hold: an immutable record.
+    Worker(usize),
     Shared(usize),
     Array(usize),
     Product(usize),
@@ -4820,6 +4825,7 @@ impl Declarations {
                     | Ty::Text
                     | Ty::Enum(_)
                     | Ty::Data(_)
+                    | Ty::Worker(_)
                     | Ty::ActorRef(_)
             ) || self.copy_sum(ty)
         };
@@ -5130,6 +5136,7 @@ impl Declarations {
                         | Ty::Text
                         | Ty::Product(_)
                         | Ty::Enum(_)
+                        | Ty::Worker(_)
                         | Ty::Data(_) => true,
                         Ty::Void
                         | Ty::Row(_)
@@ -7108,7 +7115,11 @@ impl<'d> Checker<'d> {
         let lent = match arg {
             // `None` is a fresh value that only looks like a name.
             // So is the name of a declared function.
-            _ if matches!(formal.ty, Ty::Function(_)) && self.function_literal(scope, arg) => false,
+            _ if matches!(formal.ty, Ty::Function(_) | Ty::Worker(_))
+                && self.function_literal(scope, arg) =>
+            {
+                false
+            }
             Expr::Name(name) => name != "None",
             // `Tree.Leaf` is a fresh value too, also while its type arguments are open.
             Expr::Member(owner, _) => {
@@ -7791,6 +7802,7 @@ impl<'d> Checker<'d> {
                         | Ty::Text
                         | Ty::Enum(_)
                         | Ty::Data(_)
+                        | Ty::Worker(_)
                         | Ty::ActorRef(_)
                 ))
         {
@@ -7913,6 +7925,7 @@ impl<'d> Checker<'d> {
             | Ty::Class(_)
             | Ty::Shared(_)
             | Ty::Function(_)
+            | Ty::Worker(_)
             | Ty::Owning(_) => true,
             Ty::Array(kind) => self.exchangeable(self.declarations.array_element(kind)),
             Ty::Option(_) => self
@@ -9844,7 +9857,7 @@ impl<'d> Checker<'d> {
                 .contains(&(class, name.clone()))
         {
             if let Some(local) = scope.get(name) {
-                if !matches!(local.ty, Ty::Function(_)) {
+                if !matches!(local.ty, Ty::Function(_) | Ty::Worker(_)) {
                     return Err(error(format!("local '{name}' shadows an instance method")));
                 }
             } else {
@@ -9872,12 +9885,15 @@ impl<'d> Checker<'d> {
         let function_value = match callee {
             Expr::Name(name) => scope
                 .get(name)
-                .is_some_and(|binding| matches!(binding.ty, Ty::Function(_))),
+                .is_some_and(|binding| matches!(binding.ty, Ty::Function(_) | Ty::Worker(_))),
             Expr::Call(..) | Expr::Index(..) => true,
             _ => false,
         };
         if function_value {
             let receiver = self.expression(scope, callee)?;
+            if matches!(receiver.ty, Ty::Worker(_)) && !immediately_awaited {
+                return self.worker_call(scope, callee, args);
+            }
             let value = self.function_call(scope, receiver, args, immediately_awaited)?;
             if matches!(value.ty, Ty::CallFuture(_)) {
                 return Ok(value);
@@ -10523,8 +10539,14 @@ impl<'d> Checker<'d> {
                     let fields = &self.declarations.classes[class].fields;
                     if fields
                         .iter()
-                        .any(|field| field.name == *name && matches!(field.ty, Ty::Function(_)))
+                        .any(|field| field.name == *name && matches!(field.ty, Ty::Worker(_)))
+                        && !immediately_awaited
                     {
+                        return self.worker_call(scope, callee, args);
+                    }
+                    if fields.iter().any(|field| {
+                        field.name == *name && matches!(field.ty, Ty::Function(_) | Ty::Worker(_))
+                    }) {
                         // The loan of the field lasts until the call has finished.
                         let function = self.class_field(receiver, class, name, None)?;
                         let value =
@@ -12757,6 +12779,7 @@ fn checked_units(
         .map(|(at, checked)| checked.unwrap_or_else(|| declarations.functions[at].never_called()))
         .collect();
     uses_dispatch |= declarations.link_lambdas(lambdas, &mut functions);
+    held::settle_layouts(&declarations, &mut functions, &mut tasks)?;
     let kept = held::resolve(&mut functions, &mut tasks)?;
     uses_cli |= kept.awaits;
     uses_cli |= kept.awaits_task || kept.discards_task || kept.keeps_task;
@@ -12799,8 +12822,12 @@ fn checked_units(
         .channel_types
         .borrow()
         .iter()
-        .map(|ty| declarations.actor_value_layout(*ty))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|ty| {
+            let mut layout = declarations.task_value_layout(*ty)?;
+            declarations.settle_functions(&mut layout)?;
+            Ok(layout)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     uses_arrays |= declarations.actors.iter().any(ActorSignature::owned_state)
         || tasks.iter().any(|task| task.layout.is_some())
         || !channels.is_empty()

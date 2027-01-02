@@ -3314,6 +3314,7 @@ impl ActorLower<'_, '_, '_> {
                 | Ty::Text
                 | Ty::Enum(_)
                 | Ty::Data(_)
+                | Ty::Worker(_)
                 | Ty::HttpExchange
                 | Ty::HttpRequest
                 | Ty::ActorMailString
