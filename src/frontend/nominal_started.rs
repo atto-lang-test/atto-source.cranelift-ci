@@ -75,9 +75,9 @@ impl Checker<'_> {
         channel: &Expr,
         form: &str,
     ) -> Result<(Value, Ty), String> {
-        if !self.can_suspend() || self.state_guard.is_some() {
+        if !self.can_start() {
             return Err(error(format!(
-                "{form} requires a suspendable callable outside a critical guard"
+                "{form} cannot start here; it needs a function, outside critical code"
             )));
         }
         let channel = self.expression(scope, channel)?;
@@ -88,11 +88,9 @@ impl Checker<'_> {
         Ok((channel.value, payload))
     }
     fn started(&mut self, result: Ty, op: CliOp, args: Vec<Value>) -> Result<TypedValue, String> {
-        let Ty::Future(future) = self.declarations.future_type(result) else {
-            unreachable!("future_type gives a Future")
-        };
+        let future = self.declarations.future_type(result);
         self.starts_channels = true;
-        Ok(self.cli_value(Ty::TaskFuture(future), op, args))
+        Ok(self.cli_value(future, op, args))
     }
     pub(super) fn start_channel_read(
         &mut self,
