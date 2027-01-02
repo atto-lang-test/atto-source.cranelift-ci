@@ -3624,7 +3624,6 @@ impl ModuleGraph {
                 // Only tests of the proxy client alone give it without the library file.
                 "http" => Some(cli::Provider::HttpClient),
                 "sqlite" => Some(cli::Provider::Sqlite),
-                "stream" => Some(cli::Provider::Stream),
                 "rx" => Some(cli::Provider::Rx),
                 "flow" => Some(cli::Provider::Flow),
                 _ => None,
@@ -3680,6 +3679,7 @@ impl ModuleGraph {
         parsed.provider = match parsed.library.as_deref() {
             Some("atto.std/fs") => Some(cli::Provider::Fs),
             Some("atto.std/http") => Some(cli::Provider::HttpClient),
+            Some("atto.std/stream") => Some(cli::Provider::Stream),
             _ => parsed.provider,
         };
         for mut inner in std::mem::take(&mut parsed.file_modules) {
@@ -4658,6 +4658,8 @@ pub(crate) struct ActorSignature {
     pub(crate) isolated: bool,
     pub(crate) serial: bool,
     pub(crate) unary: bool,
+    /// It implements a protocol, so only whoever started it may talk to it.
+    pub(crate) converses: bool,
     pub(crate) function: usize,
     pub(crate) fields: Vec<ActorStateField>,
     pub(crate) init: Option<usize>,
@@ -6477,6 +6479,7 @@ impl Declarations {
                     isolated: actor.isolated,
                     serial: actor.serial,
                     unary: actor.unary,
+                    converses: actor.converses,
                     function: index,
                     fields,
                     starts_again: init.is_some() && !actor.init_written,
@@ -13415,6 +13418,38 @@ mod library_checks {
         assert!(matches!(adder.kind, ActorKind::Request));
         assert!(names(&adder.messages).contains("Ask"));
         assert_eq!(names(&adder.replies), "int");
+    }
+
+    #[test]
+    fn an_actor_says_whether_it_implements_a_protocol() {
+        let program = parse(
+            r#"
+            define protocol Counting as
+              initial Idle
+              state Idle as on Start -> Done replies bool end
+              terminal state Done
+            end
+            define class Start implements UnaryRequest<bool> as pub val int base; end
+            define actor Quick implements Counting as
+              receive(ActorMail<Start> mail): void { mail.respond_with(true).unwrap(); }
+            end
+            define actor Slow implements Counting as
+              susp receive(ActorMail<Start> mail): void { mail.respond_with(true).unwrap(); }
+            end
+            define serial actor Open receives Start sends bool as
+              receive(ActorMail<Start> mail): void { mail.respond_with(true).unwrap(); }
+            end
+            pub fnc main(): int { return 0; }
+            "#,
+            &[],
+        )
+        .unwrap();
+        let said: Vec<_> = program
+            .actors
+            .iter()
+            .map(|a| (a.name.as_str(), a.converses))
+            .collect();
+        assert_eq!(said, [("Quick", true), ("Slow", true), ("Open", false)]);
     }
 
     #[test]
