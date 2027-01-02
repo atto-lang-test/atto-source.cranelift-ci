@@ -1,10 +1,10 @@
-//! `emit-debug-nominal-object-v1`: spawns, sends and failures tell the runtime
+//! `emit-debug-nominal-object-v1`: spawns, sends, failures and waits tell the runtime
 //! which statement they are, and the map says where it is.
 //! In each fixture every spawn and send has a line of its own, and so has every
 //! statement of `failures` that fails.
 #![cfg(all(unix, target_pointer_width = "64"))]
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -140,6 +140,18 @@ fn a_program_that_catches_failures_says_so() {
         let plain = ok(compiler(&dir, &["emit-hosted-nominal-object-v1", "p.atto"]));
         assert!(!has(&plain, call), "{name}");
     }
+}
+
+/// Only a program that can wait needs a runtime that knows where.
+#[test]
+fn a_program_that_waits_says_so() {
+    let call = b"atto_source_mail_wait_v1";
+    let dir = dir("waits", &fixture("waits"));
+    assert!(has(&ok(debug(&dir)), call));
+    let plain = ok(compiler(&dir, &["emit-hosted-nominal-object-v1", "p.atto"]));
+    assert!(!has(&plain, call));
+    let dir = self::dir("no-waits", &fixture("places"));
+    assert!(!has(&ok(debug(&dir)), call));
 }
 
 /// The ordinary program and the one for debugging, linked with `runtime`.
@@ -316,5 +328,54 @@ fn caught_failures_name_where_they_began_and_ended() {
         caught.sort_unstable();
         assert_eq!(caught, expected);
         assert_eq!(failed, marked("//! "));
+    }
+}
+
+/// Every wait names the line of its `await`, also where it is over. Output is no wait.
+#[test]
+#[ignore = "needs ATTO_NATIVE_BUILDER, the runtime linker of atto-source.llvm"]
+fn waits_name_their_line() {
+    let builder = std::env::var("ATTO_NATIVE_BUILDER")
+        .expect("ATTO_NATIVE_BUILDER: path of atto-source.llvm/scripts/build-native-source-cli.sh");
+    let source = fixture("waits");
+    let lines = source.lines().enumerate().skip(1);
+    let expected: BTreeMap<usize, usize> = lines
+        .filter_map(|(at, line)| Some((at + 1, line.split_once("//~ ")?.1.parse().unwrap())))
+        .collect();
+    assert_eq!(expected.len(), 9);
+    let dir = dir("run-waits", &source);
+    let shared = self::dir("wait-runtime", "");
+    link(&dir, &shared.0, &builder);
+    let rows = rows(&dir);
+    for carriers in ["1", "4"] {
+        let run = |object: &str, args: &[&str]| {
+            let program = dir.0.join(object).join("native-cli");
+            let out = Command::new(program).args(args).output().unwrap();
+            (out.status.code(), out.stdout)
+        };
+        let file = dir.0.join(format!("events-{carriers}"));
+        let file = file.to_str().unwrap();
+        let args = ["--carriers", carriers, "--actor-events", file, "--"];
+        assert_eq!(
+            run("debug", &args),
+            run("plain", &["--carriers", carriers, "--"])
+        );
+        let events = fs::read_to_string(file).unwrap();
+        let (mut waits, mut open) = (BTreeMap::new(), BTreeMap::new());
+        for event in events.lines().filter(|line| line.starts_with("event\t")) {
+            let fields: Vec<_> = event.split('\t').collect();
+            // The actor and the message of its receive.
+            let waiting = (fields[2], fields[7]);
+            match fields[5] {
+                "suspend" => {
+                    let line = rows[fields[8].parse::<usize>().unwrap()];
+                    *waits.entry(line).or_insert(0) += 1;
+                    assert_eq!(open.insert(waiting, fields[8]), None, "{event}");
+                }
+                "resume" => assert_eq!(open.remove(&waiting), Some(fields[8]), "{event}"),
+                _ => {}
+            }
+        }
+        assert_eq!((waits, open.len()), (expected.clone(), 0));
     }
 }

@@ -76,6 +76,11 @@ A `catch`, and a `trap!` that turns a failure into a value, first call
 and forgets it. A `catch` of another type calls nothing. Only an object of a source
 with one of these words refers to this function.
 
+An `await` that has to wait calls `atto_source_mail_wait_v1(SITES, ROW)` right before
+the code returns to the runtime, so the events for the start and the end of the wait
+name its statement. An `await` whose result is there already calls nothing, and
+neither does output. Only an object of a source with `await` refers to this function.
+
 - `MAP.json` is a map as above with one site for each statement, and `ROW` is its
   position. The statement of a call inside an argument
   or a member is the one that contains it.
@@ -84,7 +89,7 @@ with one of these words refers to this function.
   row `semantic_id`, line and column separated by tabs. Every part ends in a
   line feed. A reader can thus tell whether a map fits a recording.
 - The object only links with a runtime that was built with
-  `ATTO_ACTOR_EVENTS=1`, from a commit that has both functions.
+  `ATTO_ACTOR_EVENTS=1`, from a commit that has the functions it calls.
 - Programs without a spawn or send fail with `E_DEBUG_UNSUPPORTED`, and the
   others as for coverage.
 

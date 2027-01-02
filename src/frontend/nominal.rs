@@ -19,8 +19,8 @@ mod cli;
 #[path = "nominal_coverage.rs"]
 mod coverage;
 pub(crate) use coverage::{
-    CallTarget, Called, CoverCall, CoverGuard, CoverSite, Inventory, actor_sites, entry_sites,
-    named_values, parse_covered, parse_linked, resolved_calls,
+    CallTarget, Called, CoverCall, CoverGuard, CoverSite, Inventory, Says, actor_sites,
+    entry_sites, named_values, parse_covered, parse_linked, resolved_calls,
 };
 pub(crate) use double::DoubleOp;
 #[path = "nominal_nio.rs"]

@@ -194,7 +194,7 @@ pub(crate) fn emit_calls(source: &str, unit: &str) -> Result<(Vec<u8>, String), 
 /// the runtime which row of the map they are, for the actor events of atto-debugger.
 pub(crate) fn emit_actor_sites(source: &str, unit: &str) -> Result<(Vec<u8>, String), String> {
     let (program, inventory) = instrument_nominal(source, unit)?;
-    let (sites, catches) = (inventory.sites, inventory.catches);
+    let (sites, says) = (inventory.sites, inventory.says);
     let used = nominal_frontend::actor_sites(&program, &sites)?;
     if used.is_empty() {
         return Err("E_DEBUG_UNSUPPORTED: no spawn or send of a general actor".into());
@@ -218,7 +218,7 @@ pub(crate) fn emit_actor_sites(source: &str, unit: &str) -> Result<(Vec<u8>, Str
         list += &format!("{unit}::{}\t{}\t{}\n", site.key, site.line, site.column);
     }
     let digest = orescranelift::sha256::sha256(list.as_bytes());
-    let object = nominal_native::emit_actor_sites(&program, digest, &rows, catches)?;
+    let object = nominal_native::emit_actor_sites(&program, digest, &rows, says)?;
     let sites = order.iter().map(|&at| {
         let site = &sites[at];
         let (key, function) = (site.key.as_str(), site.function.as_str());
@@ -266,7 +266,7 @@ const COVERAGE_CONFIG: Config = (
 );
 const DEBUG_CONFIG: Config = (
     "atto-debug-config-v1;mode=actor-sites",
-    "site-abi=atto_source_mail_site_v1,atto_source_mail_fault_v1,atto_source_mail_caught_v1",
+    "site-abi=atto_source_mail_site_v1,atto_source_mail_fault_v1,atto_source_mail_caught_v1,atto_source_mail_wait_v1",
 );
 const PROFILE_CONFIG: Config = (
     "atto-profile-config-v1;mode=calls",

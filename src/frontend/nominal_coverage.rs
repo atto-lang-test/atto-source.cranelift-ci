@@ -85,13 +85,22 @@ pub(crate) struct CoverCall {
     pub(crate) args: Vec<(names::Range, Option<String>)>,
 }
 
+/// What a source can do besides failing, so that an object for debugging only
+/// needs the runtime calls for that.
+#[derive(Clone, Copy)]
+pub(crate) struct Says {
+    /// It goes on after some failures: it has a `catch` or a `trap!`.
+    pub(crate) catches: bool,
+    /// It has an `await`.
+    pub(crate) waits: bool,
+}
+
 /// What the plan of one source knows. A function's entry site comes before its
 /// other sites.
 pub(crate) struct Inventory {
     /// It has functions and calls, but no statements and guards.
     pub(crate) declarations: bool,
-    /// The source goes on after some failures: it has a `catch` or a `trap!`.
-    pub(crate) catches: bool,
+    pub(crate) says: Says,
     /// The sites of the source come first, then the function entries of files
     /// that it imports.
     pub(crate) own: usize,
@@ -736,7 +745,11 @@ fn covered(
     files: bool,
 ) -> Result<(Program, Inventory), String> {
     parser.cover = Some(plan);
-    let catches = parser.tokens.iter().any(|word| CATCHING.contains(&&**word));
+    let has = |words: &[&str]| parser.tokens.iter().any(|word| words.contains(&&**word));
+    let says = Says {
+        catches: has(CATCHING),
+        waits: has(&["await"]),
+    };
     let root = parser.unit_body(false, false)?;
     let mut plan = parser.cover.take().expect("the plan stays until here");
     if let Some(what) = plan.refused.take().filter(|_| !plan.declarations) {
@@ -768,7 +781,7 @@ fn covered(
     found_names.resolve(&program);
     let inventory = Inventory {
         declarations,
-        catches,
+        says,
         own,
         files: plan.files,
         sites: plan.sites,

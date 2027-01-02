@@ -39,7 +39,7 @@ mod thread;
 use generic_actor::{GenericActorImports, TaskImports};
 #[path = "nominal_actor_v2_native.rs"]
 mod actor_v2;
-use crate::nominal_frontend::ActorValueLayout;
+use crate::nominal_frontend::{ActorValueLayout, Says};
 #[path = "nominal_control_native.rs"]
 mod control;
 use control::{Control, Reason};
@@ -631,9 +631,9 @@ impl<'a> FunctionGraph<'a> {
     ) -> Counters<'a, cranelift_codegen::ir::GlobalValue> {
         match self.counters {
             Counters::Skipped => Counters::Skipped,
-            Counters::Sites(list, rows, catches) => {
+            Counters::Sites(list, rows, says) => {
                 let list = module.declare_data_in_func(list, &mut ctx.func);
-                Counters::Sites(list, rows, catches)
+                Counters::Sites(list, rows, says)
             }
             Counters::At(data, order) => {
                 Counters::At(module.declare_data_in_func(data, &mut ctx.func), order)
@@ -759,8 +759,7 @@ enum Counters<'a, T> {
     Calls(T, &'a [Option<u32>]),
     /// No counters: spawns, sends and failures name their statement. The digest
     /// of the list of statements, and what each site is.
-    /// Last, whether the source has a `catch` or a `trap!`.
-    Sites(T, &'a [SiteRow], bool),
+    Sites(T, &'a [SiteRow], Says),
 }
 /// What a site is in an object for debugging.
 #[derive(Clone, Copy)]
@@ -3103,7 +3102,7 @@ pub(crate) fn emit_actor_sites(
     program: &Program,
     digest: [u8; 32],
     rows: &[SiteRow],
-    catches: bool,
+    says: Says,
 ) -> Result<Vec<u8>, String> {
     emit_with(program, |module| {
         let name = "atto_source_mail_sites_v1";
@@ -3113,7 +3112,7 @@ pub(crate) fn emit_actor_sites(
         let mut data = DataDescription::new();
         data.define(digest.into());
         module.define_data(list, &data).map_err(|e| e.to_string())?;
-        Ok(Counters::Sites(list, rows, catches))
+        Ok(Counters::Sites(list, rows, says))
     })
 }
 
@@ -3289,8 +3288,8 @@ fn build<'a>(
     let handles = array_lifetime::ArrayLifetimes::new(program, array_lifetime::Kind::Handles);
     let rounds = handles.tables(program);
     let mut imports = Imports::declare(&mut module, program, operations.as_ref(), rounds)?;
-    if let (Counters::Sites(_, _, catches), Some(mail)) = (counters, &mut imports.mail) {
-        mail.declare_sites(&mut module, catches)?;
+    if let (Counters::Sites(_, _, says), Some(mail)) = (counters, &mut imports.mail) {
+        mail.declare_sites(&mut module, says)?;
     }
     let mut texts = BTreeMap::new();
     for (index, (text, ())) in literals.into_iter().enumerate() {

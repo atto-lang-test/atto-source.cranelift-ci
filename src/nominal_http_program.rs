@@ -466,10 +466,13 @@ impl RootLower<'_, '_, '_> {
     }
     fn await_stage(&mut self, status: Value, resume: Block) {
         let status = self.lower.await_commit(status);
-        self.output_stage(status, resume);
+        self.wait_stage(status, resume, true);
     }
     /// Waiting for output is not an `await`: it never ends a receive's step.
     fn output_stage(&mut self, status: Value, resume: Block) {
+        self.wait_stage(status, resume, false);
+    }
+    fn wait_stage(&mut self, status: Value, resume: Block, awaits: bool) {
         let ready = self
             .lower
             .builder
@@ -496,6 +499,9 @@ impl RootLower<'_, '_, '_> {
         self.lower.builder.switch_to_block(park);
         self.lower.builder.seal_block(park);
         self.retire_lane_arrays();
+        if awaits {
+            self.lower.waits();
+        }
         self.return_status(ROOT_SUSPENDED);
         self.lower.builder.switch_to_block(rejected);
         self.lower.builder.seal_block(rejected);
