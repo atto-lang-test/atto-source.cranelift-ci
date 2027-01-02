@@ -1481,6 +1481,11 @@ impl RootLower<'_, '_, '_> {
             NioOp::Close => (imports.close, imports.close_result, false),
             NioOp::Sleep => (imports.sleep, imports.sleep_result, false),
             NioOp::ThreadJoin(_) => (imports.thread_join, imports.thread_join_result, true),
+            NioOp::DurableCall => {
+                let calls = self.lower.imports.durable_calls.as_ref();
+                let calls = calls.ok_or("E_EVENT_SOURCED_CALL_RUNTIME")?;
+                (calls.call, calls.call_result, true)
+            }
             NioOp::ReadText | NioOp::WriteText => {
                 let files = self.lower.imports.files.as_ref().ok_or("E_FILE_RUNTIME")?;
                 if op == NioOp::ReadText {
@@ -1488,9 +1493,6 @@ impl RootLower<'_, '_, '_> {
                 } else {
                     (files.write_text, files.write_text_result, false)
                 }
-            }
-            NioOp::DurableCall => {
-                return Err("E_EVENT_SOURCED_CALL: this compiler cannot call event-sourced actors from Atto code yet".into());
             }
             NioOp::Split => return Err("E_NIO_SPLIT_IS_SYNCHRONOUS".into()),
         };

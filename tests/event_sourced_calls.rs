@@ -92,7 +92,7 @@ fn commands_have_the_types_of_the_actor() {
     refused(
         BANK,
         &send("BankCommand.Deposit({ amount: \"5\" })"),
-        "E_TYPE",
+        "expected Int, found Text",
     );
     refused(BANK, &send("BankCommand.Deposit"), "field count");
     refused(
@@ -151,6 +151,23 @@ fn a_mistake_in_the_actor_is_shown_with_its_file() {
         error.contains("bank.atto: E_EVENT_SOURCED_ACTOR"),
         "{error}"
     );
+}
+
+/// It is checked completely, and then refused with a reason instead of a link error.
+#[test]
+fn a_program_cannot_run_here_yet() {
+    let source = std::env::temp_dir().join(format!("atto-actor-run-{}.atto", std::process::id()));
+    let program = "import module transaction from std.distributed.transaction;\n\
+         pub susp fnc main(): int { const r = await transaction.commit(\"a\", []); return 1; }\n";
+    std::fs::write(&source, program).expect("write");
+    let output = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
+        .arg("emit-nominal-object-v1")
+        .arg(&source)
+        .output()
+        .expect("run compiler");
+    std::fs::remove_file(&source).expect("remove");
+    assert!(!output.status.success() && output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("E_EVENT_SOURCED_CALL: only"));
 }
 
 /// Only the library file can send the text of a command to the runtime.

@@ -858,6 +858,9 @@ fn run() -> Result<(), String> {
             print!("{}", nominal_frontend::actor_messages(&program));
             return Ok(());
         }
+        if program.uses_durable_calls {
+            return Err("E_EVENT_SOURCED_CALL: only atto-source.llvm can run a program that sends commands to event-sourced actors so far".into());
+        }
         let object = match mode.as_str() {
             "emit-fuzz-nominal-object-v1" => nominal_native::emit_hooked(&program, true, false)?,
             "emit-race-nominal-object-v1" => nominal_native::emit_hooked(&program, false, true)?,
