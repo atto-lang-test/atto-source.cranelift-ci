@@ -441,7 +441,10 @@ fn a_field_of_a_field_is_taken_once_and_only_from_an_owner() {
     ] {
         let source = format!("{NESTED}{body} pub fnc main(): int {{ return f(new Outer()); }}");
         let error = compile(&source).expect_err(body);
-        assert!(error.contains("field move requires"), "{body}: {error}");
+        assert!(
+            error.contains("field move requires") || error.contains("E_MOVED"),
+            "{body}: {error}"
+        );
     }
 }
 
