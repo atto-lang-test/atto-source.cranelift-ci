@@ -790,8 +790,10 @@ impl<'a> FunctionGraph<'a> {
             Counters::At(data, order) => {
                 Counters::At(module.declare_data_in_func(data, &mut ctx.func), order)
             }
-            // Calls are only counted in functions.
-            Counters::Refused | Counters::Calls(..) => Counters::Refused,
+            Counters::Calls(data, rows) => {
+                Counters::Calls(module.declare_data_in_func(data, &mut ctx.func), rows)
+            }
+            Counters::Refused => Counters::Refused,
         }
     }
 }
@@ -927,12 +929,20 @@ enum Counters<'a, T> {
     Skipped,
     /// The counter block, and the counter of each site.
     At(T, &'a [u32]),
-    /// Three call counters for each row, and the row of each function. A
-    /// function only sees its own row.
-    Calls(T, &'a [Option<u32>]),
+    /// Three call counters for each row, and what each site is.
+    Calls(T, &'a [CallSite]),
     /// No counters: spawns, sends and failures name their statement. The digest
     /// of the list of statements, and what each site is.
     Sites(T, &'a [SiteRow], Says),
+}
+/// What a site is in an object with call counts: the entry of a function, with
+/// its row, or something else.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum CallSite {
+    Other,
+    Function(u32),
+    /// Of an actor. A frame can run two: `init`, then `on_start`.
+    Hook(u32),
 }
 /// What a site is in an object for debugging.
 #[derive(Clone, Copy)]
@@ -952,13 +962,43 @@ enum CallEvent {
     Exceptional,
 }
 impl Counters<'_, cranelift_codegen::ir::GlobalValue> {
-    fn call(&self, builder: &mut FunctionBuilder<'_>, event: CallEvent) {
-        if let Counters::Calls(block, [Some(row)]) = *self {
-            let base = builder.ins().symbol_value(I64, block);
+    /// The function that starts at this instruction.
+    fn starts(&self, instruction: &Instruction) -> Option<CallSite> {
+        let (Counters::Calls(_, sites), Instruction::Cover(site)) = (self, instruction) else {
+            return None;
+        };
+        Some(sites[*site as usize]).filter(|site| *site != CallSite::Other)
+    }
+    /// The row of the function that this is the body of.
+    fn row(&self, body: &[Instruction]) -> Option<u32> {
+        match body.iter().find_map(|first| self.starts(first))? {
+            CallSite::Function(row) | CallSite::Hook(row) => Some(row),
+            CallSite::Other => None,
+        }
+    }
+    /// How many of these statements, from the first on, are the body of one hook.
+    fn hook(&self, code: &[Instruction]) -> Option<usize> {
+        let (first, rest) = code.split_first()?;
+        let CallSite::Hook(_) = self.starts(first)? else {
+            return None;
+        };
+        let next = rest.iter().position(|next| self.starts(next).is_some());
+        Some(next.map_or(code.len(), |next| next + 1))
+    }
+    fn call(&self, builder: &mut FunctionBuilder<'_>, row: Option<u32>, event: CallEvent) {
+        if let (Counters::Calls(block, _), Some(row)) = (self, row) {
+            let base = builder.ins().symbol_value(I64, *block);
             let counter = row * 3 + event as u32;
             crate::linked_native::count_to(builder, base, counter, CALLS_MAX);
         }
     }
+}
+/// A counted call whose body is part of a larger frame, and where its errors go.
+struct OpenCall {
+    row: u32,
+    fail: Block,
+    exception: Option<Block>,
+    raised: Option<Block>,
 }
 
 struct Lower<'a, 'b> {
@@ -978,6 +1018,10 @@ struct Lower<'a, 'b> {
     array_frame: Option<ArrayFrame<'a>>,
     actor_heap: Option<[Value; 3]>,
     counters: Counters<'a, cranelift_codegen::ir::GlobalValue>,
+    /// The counted function that this frame is, without those it calls in place.
+    row: Option<u32>,
+    /// The counted function whose first instruction comes next.
+    entered: Option<u32>,
     statement: control::Statement,
     depth: Value,
     breaks: Vec<Block>,
@@ -990,6 +1034,74 @@ struct Lower<'a, 'b> {
     protects: Vec<control::Protected>,
 }
 impl Lower<'_, '_> {
+    /// Counts that `body` is entered. Its errors pass `leave_call` from here on.
+    fn enter_call(&mut self, body: &[Instruction]) -> Option<OpenCall> {
+        let row = self.counters.row(body)?;
+        self.counters
+            .call(self.builder, Some(row), CallEvent::Entered);
+        self.entered = Some(row);
+        let fail = self.builder.create_block();
+        let exception = self.exception.map(|_| self.error_block());
+        let raised = self.raised.map(|_| self.error_block());
+        Some(OpenCall {
+            row,
+            fail: std::mem::replace(&mut self.fail, fail),
+            exception: std::mem::replace(&mut self.exception, exception),
+            raised: std::mem::replace(&mut self.raised, raised),
+        })
+    }
+    /// Ends the body of `enter_call`, in a block that is complete: an error that
+    /// leaves it is a failed call. Without an error the word at `cancelled` says
+    /// whether the frame was cancelled, which is none.
+    fn leave_call(&mut self, call: OpenCall, cancelled: Option<(Value, i32)>) {
+        let fail = std::mem::replace(&mut self.fail, call.fail);
+        let exception = std::mem::replace(&mut self.exception, call.exception);
+        let raised = std::mem::replace(&mut self.raised, call.raised);
+        let edges = [
+            (Some(fail), Some(call.fail)),
+            (exception, call.exception),
+            (raised, call.raised),
+        ];
+        for (from, to) in edges {
+            let (Some(from), Some(to)) = (from, to) else {
+                continue;
+            };
+            self.builder.switch_to_block(from);
+            self.builder.seal_block(from);
+            let error = self.builder.block_params(from).first().copied();
+            let args: Vec<_> = error.into_iter().map(BlockArg::Value).collect();
+            if let (None, Some((storage, offset))) = (error, cancelled) {
+                let flags = MemFlagsData::new();
+                let cancelled = self.builder.ins().load(I64, flags, storage, offset);
+                let failed = self.builder.create_block();
+                self.builder.ins().brif(cancelled, to, &args, failed, &[]);
+                self.builder.switch_to_block(failed);
+                self.builder.seal_block(failed);
+            }
+            self.counters
+                .call(self.builder, Some(call.row), CallEvent::Exceptional);
+            self.builder.ins().jump(to, &args);
+        }
+    }
+    /// As `leave_call`, where the body goes on with `value`: it has returned.
+    fn return_call(
+        &mut self,
+        call: Option<OpenCall>,
+        cancelled: Option<(Value, i32)>,
+        value: Value,
+    ) -> Value {
+        let Some(call) = call else {
+            return value;
+        };
+        self.counters
+            .call(self.builder, Some(call.row), CallEvent::Normal);
+        let done = self.error_block();
+        self.builder.ins().jump(done, &[BlockArg::Value(value)]);
+        self.leave_call(call, cancelled);
+        self.builder.switch_to_block(done);
+        self.builder.seal_block(done);
+        self.builder.block_params(done)[0]
+    }
     fn load_local(&mut self, index: usize) -> Result<Value, String> {
         match &self.locals {
             LocalStorage::Ssa(locals) => Ok(self.builder.use_var(locals[index])),
@@ -2117,7 +2229,9 @@ impl Lower<'_, '_> {
                 if self.imports.v2.is_none() {
                     return Err(UNSUPPORTED.into());
                 }
-                self.block(body, result, UNSUPPORTED)?
+                let call = self.enter_call(body);
+                let value = self.block(body, result, UNSUPPORTED)?;
+                self.return_call(call, None, value)
             }
             Guest::StateGuard(body, result) => {
                 const UNSUPPORTED: &str = "E_HTTP_ACTOR_STATE_GUARD";
@@ -2434,7 +2548,18 @@ impl Lower<'_, '_> {
     fn cover(&mut self, site: u32) -> Result<(), String> {
         match self.counters {
             Counters::Refused => return Err("E_COVERAGE_UNSUPPORTED".into()),
-            Counters::Skipped | Counters::Calls(..) => {}
+            Counters::Skipped => {}
+            // The frame that counts a call says so before its body. Without that
+            // the function would read as never called.
+            Counters::Calls(_, sites) => {
+                if let CallSite::Function(row) | CallSite::Hook(row) = sites[site as usize]
+                    && self.entered.take() != Some(row)
+                {
+                    return Err(
+                        "E_PROFILE_UNSUPPORTED: a call whose body is spread over its caller".into(),
+                    );
+                }
+            }
             Counters::Sites(_, rows, _) => match rows[site as usize] {
                 SiteRow::Statement(row) => self.begin_statement(row)?,
                 SiteRow::Catch => self.caught(),
@@ -2982,13 +3107,8 @@ fn emit_function(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
-    let counters = match graph.counters {
-        Counters::Calls(data, rows) => Counters::Calls(
-            module.declare_data_in_func(data, &mut ctx.func),
-            &rows[index..=index],
-        ),
-        _ => graph.counters(module, &mut ctx),
-    };
+    let counters = graph.counters(module, &mut ctx);
+    let row = counters.row(&function.body);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
     let entry = builder.create_block();
@@ -3018,7 +3138,7 @@ fn emit_function(
         _ => fail,
     };
     guard(&mut builder, bounded, refused);
-    counters.call(&mut builder, CallEvent::Entered);
+    counters.call(&mut builder, row, CallEvent::Entered);
     for (position, value) in parameters.into_iter().enumerate() {
         builder.def_var(locals[position], value);
     }
@@ -3055,6 +3175,8 @@ fn emit_function(
         }),
         actor_heap: None,
         counters,
+        row,
+        entered: row,
         statement: Default::default(),
         depth,
         breaks: Vec::new(),
@@ -3090,7 +3212,7 @@ fn emit_function(
     }
     builder.switch_to_block(fail);
     builder.seal_block(fail);
-    counters.call(&mut builder, CallEvent::Exceptional);
+    counters.call(&mut builder, row, CallEvent::Exceptional);
     if refused != fail {
         let done = builder.create_block();
         builder.ins().jump(done, &[]);
@@ -3109,7 +3231,7 @@ fn emit_function(
     ] {
         builder.switch_to_block(block);
         builder.seal_block(block);
-        counters.call(&mut builder, CallEvent::Exceptional);
+        counters.call(&mut builder, row, CallEvent::Exceptional);
         let error = builder.block_params(block)[0];
         if let Some((_, (context, mark))) = array_exit {
             let arrays = array_exit_imports.as_ref().ok_or("E_NOMINAL_ARRAY_ABI")?;
@@ -3447,13 +3569,17 @@ pub(crate) fn emit_covered(program: &Program, order: &[u32]) -> Result<Vec<u8>, 
 }
 
 /// The object of a program from `parse_covered` that counts calls instead of
-/// sites: `atto_prof_calls_v1[row * 3 + event]`, for the row of each function.
+/// sites: `atto_prof_calls_v1[row * 3 + event]`, for the `rows` functions of `sites`.
 #[allow(dead_code)] // used by the CLI, not the library build
-pub(crate) fn emit_profiled(program: &Program, rows: &[Option<u32>]) -> Result<Vec<u8>, String> {
+pub(crate) fn emit_profiled(
+    program: &Program,
+    rows: usize,
+    sites: &[CallSite],
+) -> Result<Vec<u8>, String> {
     emit_with(program, |module| {
-        let counters = rows.iter().flatten().count() * 3;
+        let counters = rows * 3;
         let block = crate::linked_native::counter_block(module, "atto_prof_calls_v1", counters)?;
-        Ok(Counters::Calls(block, rows))
+        Ok(Counters::Calls(block, sites))
     })
 }
 
@@ -3583,8 +3709,8 @@ fn build<'a>(
                     .iter()
                     .any(|index| reachable[*index])));
     let counters = counters(&mut module)?;
-    if hosted && matches!(counters, Counters::Calls(..)) {
-        return Err("E_COVERAGE_UNSUPPORTED: hosted programs".into());
+    if hosted && !program.uses_cli && matches!(counters, Counters::Calls(..)) {
+        return Err("E_PROFILE_UNSUPPORTED: HTTP programs".into());
     }
     if hosted && !program.uses_cli && program.actors.is_empty() {
         return Err("E_HTTP_SOURCE_GRAPH: native HTTP actor descriptors required".into());
