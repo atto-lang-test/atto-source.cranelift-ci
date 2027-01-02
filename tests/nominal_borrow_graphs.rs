@@ -160,7 +160,7 @@ fn a_refused_write_is_in_the_graph() {
 #[test]
 fn what_the_recorder_does_not_know_has_no_graph() {
     let records = records(&[
-        "let mut a = new Box(); let int n = a.add(2); return n;",
+        "let Array<int> xs = [1, 2]; return xs[0];",
         &format!(
             "let a = new Box(); let int n = 0; {} return n;",
             cleanups_in_cleanups(10)
@@ -658,4 +658,82 @@ fn a_for_goes_from_its_body_to_its_step() {
         let steps = operations.iter().filter(|op| **op == "Shared").count();
         assert_eq!(steps, 1, "{record}");
     }
+}
+
+#[test]
+fn taken_plain_data_is_in_the_graph() {
+    let records = records(&[
+        "let string s = \"a\"; let string t = s; return s.length + t.length;",
+        "let string s = \"a\"; let string t = take! s; return t.length;",
+        "let string s = \"a\"; let string t = take! s; set s <- \"b\"; return s.length + t.length;",
+        "let string s = \"a\"; let string t = take! s; return s.length + t.length;",
+        "let string s = \"a\"; let int n = 0; \
+         while n < 2 do let string t = take! s; set n <- n + t.length; done return n;",
+    ]);
+    for record in &records[..3] {
+        assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+    }
+    for record in &records[3..] {
+        assert!(record.contains("\"code\":\"E_MOVED\""), "{record}");
+    }
+    // Plain data that nothing takes is copied, and is no owner.
+    assert!(!operations(&records[0]).concat().contains(&"Init"));
+    for record in &records[1..] {
+        assert!(operations(record).concat().contains(&"Move"), "{record}");
+    }
+    // The refused use reads what was moved.
+    for record in &records[3..] {
+        assert!(record.contains("\"op\":\"Read\""), "{record}");
+    }
+}
+
+#[test]
+fn a_method_may_have_arguments() {
+    let records = records(&[
+        "let mut a = new Box(); let int n = a.add(2); return n;",
+        // The receiver is lent while the argument is computed.
+        "let mut a = new Box(); let b = new Box(); return a.add(show(b));",
+        "let mut a = new Box(); return a.add(eat(take! a));",
+        "let a = new Box(); stdio.println(\"n = \" + to_string(show(a))); return 1;",
+    ]);
+    for (record, accepted) in records.iter().zip([true, true, false, true]) {
+        let verdict = if accepted { "accept" } else { "reject" };
+        assert!(
+            record.contains(&format!("\"verdict\":\"{verdict}\"")),
+            "{record}"
+        );
+        assert!(record.contains("\"mir\":"), "{record}");
+    }
+}
+
+#[test]
+fn an_array_is_replaced_once_in_each_round() {
+    let record = &records(&["let Array<int> xs = [1]; let int n = 0; \
+         while n < 3 do set xs <- [1, n]; set n <- n + 1; done return xs.size;"])[0];
+    assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+    // The array has one owner. The one that the new array is built in is no
+    // local of the program.
+    let operations = operations(record).concat();
+    let count = |wanted: &str| operations.iter().filter(|op| **op == wanted).count();
+    assert_eq!(count("Init"), 2, "{record}");
+    assert_eq!(count("DropIfOwned"), 1, "{record}");
+}
+
+#[test]
+fn a_loan_that_one_path_ended_is_still_shown_on_the_other() {
+    // The handler throws again for other failures, and that path needs `w` no more.
+    let records = records(&[
+        "let mut a = new Box(); val w = borrow! mut a; let int n = 0; \
+         try { n = 2; } catch (Error e) { } finally { set a <- new Box(); } \
+         return n + w.grow();",
+    ]);
+    assert!(
+        records[0].contains("\"code\":\"E_BORROW\""),
+        "{}",
+        records[0]
+    );
+    // The write at the end is a conflict only if the loan is still there.
+    let last = blocks(&records[0]).last().unwrap();
+    let (write, end) = (last.find("\"DropIfOwned\""), last.find("\"EndBorrow\""));
+    assert!(write.is_some() && write < end, "{}", records[0]);
 }
