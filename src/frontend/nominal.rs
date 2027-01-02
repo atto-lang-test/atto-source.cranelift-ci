@@ -8687,7 +8687,7 @@ impl<'d> Checker<'d> {
                         .actor
                         .is_some_and(|id| self.declarations.actors[id].owned_state())
                     {
-                        return self.generic_state_read(index, ty, mutable);
+                        return self.generic_state_read(scope, index, ty, mutable);
                     }
                     if ty == Ty::Text {
                         return Err(error(
