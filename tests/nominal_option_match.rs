@@ -404,7 +404,7 @@ fnc keep(rebind Counter c): int { return c.calls + 5; }
 fn a_field_of_a_field_can_be_taken() {
     let source = format!(
         "{NESTED}
-fnc of(rebind Outer o): int {{
+fnc taken(rebind Outer o): int {{
   return match take! o.step.item over on Some(c) -> keep(take! c), on None -> 100 end;
 }}
 pub fnc main(): int {{
@@ -416,7 +416,7 @@ pub fnc main(): int {{
   match left over on Some(c) -> {{ set sum <- sum + c.calls + 10; }} on None -> {{ return 300; }} end
   set o.step <- new Step();
   set sum <- sum + o.step.n;
-  return sum + of(new Outer());
+  return sum + taken(new Outer());
 }}"
     );
     assert_eq!(run(&source), 1 + 5 + 1 + 10 + 1 + 5);
