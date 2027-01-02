@@ -1378,7 +1378,7 @@ impl Checker<'_> {
             }
         };
         let root = MAX_LOCALS + index;
-        if self.temporary_exclusive.contains(&root)
+        if self.lent_for_writing(root, None)
             || scope
                 .values()
                 .any(|other| other.borrows(root) && other.access == Access::Write)
