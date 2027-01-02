@@ -34,7 +34,7 @@ mod cli;
 use cli::CliImports;
 #[path = "nominal_nio_native.rs"]
 mod nio;
-use nio::{FileImports, NioImports};
+use nio::{EnvImports, FileImports, NioImports};
 #[path = "nominal_actor_native.rs"]
 mod generic_actor;
 #[path = "nominal_thread_native.rs"]
@@ -214,6 +214,8 @@ struct ProcessImports<T> {
 struct Imports<T> {
     begin: T,
     end: T,
+    /// The lowest stack address that guest code may reach on this thread.
+    stack_limit: T,
     rounds: Option<RoundImports<T>>,
     new: T,
     new_mutable: T,
@@ -240,6 +242,7 @@ struct Imports<T> {
     channel_probe: Option<ChannelProbeImports<T>>,
     nio: Option<NioImports<T>>,
     files: Option<FileImports<T>>,
+    env: Option<EnvImports<T>>,
     mail: Option<MailImports<T>>,
 }
 impl Imports<FuncId> {
@@ -355,6 +358,10 @@ impl Imports<FuncId> {
             .uses_files
             .then(|| FileImports::declare(module))
             .transpose()?;
+        let env = program
+            .uses_env
+            .then(|| EnvImports::declare(module))
+            .transpose()?;
         let mail = (!program.mail_actors.is_empty())
             .then(|| MailImports::declare(module, program))
             .transpose()?;
@@ -459,6 +466,7 @@ impl Imports<FuncId> {
             from_double,
             begin: import("ores_record_region_begin", 0, I64)?,
             end: import("ores_record_region_end", 0, I64)?,
+            stack_limit: import("atto_native_stack_limit_v1", 0, I64)?,
             rounds: if rounds & array_lifetime::RECORDS != 0 {
                 Some(RoundImports {
                     mark: import("ores_record_region_mark", 0, I64)?,
@@ -490,6 +498,7 @@ impl Imports<FuncId> {
             channel_probe,
             nio,
             files,
+            env,
             mail,
         })
     }
@@ -518,6 +527,7 @@ impl Imports<FuncId> {
             .files
             .as_ref()
             .map(|files| files.references(module, ctx));
+        let env = self.env.as_ref().map(|env| env.references(module, ctx));
         let mail = self.mail.map(|mail| mail.references(module, ctx));
         let mut reference = |id| module.declare_func_in_func(id, &mut ctx.func);
         Imports {
@@ -531,9 +541,11 @@ impl Imports<FuncId> {
             channel_probe,
             nio,
             files,
+            env,
             mail,
             begin: reference(self.begin),
             end: reference(self.end),
+            stack_limit: reference(self.stack_limit),
             rounds: self.rounds.map(|rounds| RoundImports {
                 mark: reference(rounds.mark),
                 release: reference(rounds.release),
@@ -1318,6 +1330,7 @@ impl Lower<'_, '_> {
                      bound to a local before it is used in a larger expression"
             )
         })?;
+        self.check_stack();
         let emitted = self.builder.ins().call(function, &args);
         let value = self.builder.inst_results(emitted)[0];
         let status = self.builder.inst_results(emitted)[1];
@@ -1591,6 +1604,7 @@ impl Lower<'_, '_> {
                         }
                         let function =
                             self.functions[*function].ok_or("E_NOMINAL_DYNAMIC_CALL_TARGET")?;
+                        self.check_stack();
                         let emitted = self.builder.ins().call(function, &actuals);
                         let value = self.builder.inst_results(emitted)[0];
                         let status = self.builder.inst_results(emitted)[1];
@@ -2722,8 +2736,8 @@ fn emit_function(
         None
     };
     let parameters = parameters.collect::<Vec<_>>();
-    let bounded = Lower::bounded_depth(&mut builder, depth);
-    // A call past the depth limit never enters the function.
+    let (bounded, frame_check) = Lower::bounded_depth(&mut builder, depth);
+    // A call past the limit never enters the function.
     let refused = match counters {
         Counters::Calls(..) => builder.create_block(),
         _ => fail,
@@ -2828,6 +2842,7 @@ fn emit_function(
         let status = builder.ins().iconst(I32, status);
         builder.ins().return_(&[error, status]);
     }
+    frame_check.complete(builder.func);
     builder.finalize(module.target_config());
     module
         .define_function(function_id, &mut ctx)
@@ -3054,7 +3069,7 @@ fn emit_wrapper(
     } else {
         None
     };
-    let depth = constant(&mut builder, 0);
+    let depth = control::entry_depth(&mut builder, &refs, 0);
     let mut args = vec![depth];
     args.extend(array_context);
     let invocation = builder.ins().call(guest, &args);
