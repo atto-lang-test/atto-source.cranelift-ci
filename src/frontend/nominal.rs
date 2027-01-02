@@ -3449,6 +3449,7 @@ impl ModuleGraph {
                 "flow" => Some(cli::Provider::Flow),
                 _ => None,
             };
+            parsed.library = Some(format!("compiler/{}", unit.exported_name));
             Self::validate_export(&parsed, (false, None), unit)?;
             self.bind_imports(&mut parsed, &unit.imports)?;
             let index = self.units.len();
@@ -4196,6 +4197,7 @@ pub(crate) struct Program {
     pub(crate) uses_channel_probe: bool,
     pub(crate) uses_nio: bool,
     pub(crate) uses_files: bool,
+    pub(crate) uses_env: bool,
     pub(crate) uses_cleanup: bool,
     pub(crate) uses_pop: bool,
     pub(crate) uses_codepoints: bool,
@@ -6538,6 +6540,7 @@ struct Checker<'a> {
     uses_channel_probe: bool,
     uses_nio: bool,
     uses_files: bool,
+    uses_env: bool,
     tail_initial_reads: usize,
     channel_reads: usize,
     tasks: Vec<TaskSignature>,
@@ -6668,6 +6671,7 @@ impl<'d> Checker<'d> {
             uses_channel_probe: false,
             uses_nio: false,
             uses_files: false,
+            uses_env: false,
             tail_initial_reads: 0,
             channel_reads: 0,
             tasks: Vec::new(),
@@ -11467,7 +11471,7 @@ impl<'d> Checker<'d> {
                     if let Some(audit) = &mut self.audit {
                         audit.try_enter(scope);
                     }
-                    let outside = protocol::takes_every_error(catch).then(|| self.caught.len());
+                    let outside = protocol::takes_every_error(catch).then_some(self.caught.len());
                     if outside.is_some() {
                         self.caught.push(scope.keys().cloned().collect());
                     }
@@ -12136,6 +12140,7 @@ fn checked_units(
     let mut uses_channel_probe = false;
     let mut uses_nio = false;
     let mut uses_files = false;
+    let mut uses_env = false;
     let mut uses_cleanup = false;
     let mut tasks = Vec::new();
     let mut lambdas = Vec::new();
@@ -12226,6 +12231,7 @@ fn checked_units(
         uses_channel_probe |= checker.uses_channel_probe;
         uses_nio |= checker.uses_nio;
         uses_files |= checker.uses_files;
+        uses_env |= checker.uses_env;
         uses_cleanup |= checker.uses_cleanup;
         tasks.extend(checker.tasks);
         lambdas.extend(checker.lambdas);
@@ -12326,6 +12332,7 @@ fn checked_units(
         uses_channel_probe,
         uses_nio,
         uses_files,
+        uses_env,
         uses_cleanup,
         uses_pop,
         uses_codepoints,
