@@ -213,9 +213,9 @@ impl Declarations {
                     (7, Declarations::sum_schema(ty).unwrap(), vec![ok, err], 0)
                 }
                 Ty::Array(id) => (8, 0, vec![d.array_element(id)], 0),
-                Ty::Product(id) if stays => {
-                    let (element, count) = d.product_types.borrow()[id];
-                    (4, Declarations::product_schema(id), vec![element; count], 0)
+                Ty::Product(id) | Ty::OwningProduct(id) if stays => {
+                    let parts = d.product_types.borrow()[id].clone();
+                    (4, Declarations::product_schema(id), parts, 0)
                 }
                 // Its class, which `Program::error_layouts` lists, is in the record.
                 Ty::Error | Ty::ErrorClass(_) if stays => (ERROR_VALUE, ERROR_SCHEMA, vec![], 0),
@@ -850,17 +850,33 @@ impl Checker<'_> {
         &mut self,
         scope: &mut Scope,
         body: &[Stmt],
-    ) -> Result<(Vec<Instruction>, Vec<(String, String)>), String> {
+    ) -> Result<(Vec<Instruction>, Vec<(String, String, BindingFlavor)>), String> {
         let (mut code, mut carried) = (Vec::new(), Vec::new());
         for name in function::free_names(std::iter::empty(), body)? {
             let Some(binding) = scope.get(&name) else {
                 continue;
             };
             let ty = binding.ty;
-            if binding.moved || !matches!(ty, Ty::Worker(_)) {
+            let shared = matches!(
+                ty,
+                Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::ActorRef(_) | Ty::Channel(_)
+            );
+            if binding.moved || shared || self.declarations.must_use(ty).is_some() {
                 continue;
             }
-            let layout = self.declarations.task_value_layout(ty)?;
+            let Ok(layout) = self.declarations.task_value_layout(ty) else {
+                continue;
+            };
+            let moves = ty.owner() && !self.declarations.copy_sum(ty);
+            if moves && binding.access != Access::Own {
+                return Err(error(format!(
+                    "E_TASK_CAPTURE: {name} is only lent here, so a task cannot take it; take it as a rebind parameter"
+                )));
+            }
+            let flavor = match moves && binding.flavor.writable() {
+                true => BindingFlavor::MutableValue,
+                false => BindingFlavor::Read,
+            };
             let holder = self.declarations.channel_type(ty);
             let channel = format!("$carried{}", self.locals);
             let local = self.bind(
@@ -875,11 +891,15 @@ impl Checker<'_> {
             code.push(Instruction::Let(local, Value::ChannelNew(layout, one)));
             let write = Expr::TryChannelWrite(
                 Box::new(Expr::Name(channel.clone())),
-                Box::new(Expr::Name(name.clone())),
+                Box::new(match (moves, ty.owner()) {
+                    (true, _) => Expr::Prefix("take!".into(), Box::new(Expr::Name(name.clone()))),
+                    (_, true) => Expr::Prefix("copy!".into(), Box::new(Expr::Name(name.clone()))),
+                    _ => Expr::Name(name.clone()),
+                }),
             );
             let written = self.expression(scope, &write)?;
             code.push(Instruction::Eval(written.value));
-            carried.push((name, channel));
+            carried.push((name, channel, flavor));
         }
         Ok((code, carried))
     }
@@ -889,6 +909,7 @@ impl Checker<'_> {
         scope: &mut Scope,
         name: &str,
         channel: &str,
+        flavor: BindingFlavor,
     ) -> Result<Instruction, String> {
         let read = Expr::Prefix("try readch".into(), Box::new(Expr::Name(channel.into())));
         let first = Expr::Call(
@@ -901,7 +922,7 @@ impl Checker<'_> {
             name.to_owned(),
             value.ty,
             value.access,
-            BindingFlavor::Read,
+            flavor,
             None,
         )?;
         Ok(Instruction::Let(local, value.value))
@@ -1040,8 +1061,8 @@ impl Checker<'_> {
             calling: names::Calling::default(),
         };
         let mut opening = Vec::new();
-        for (name, channel) in &carried {
-            let received = inner.receive_carried(&mut task_scope, name, channel)?;
+        for (name, channel, flavor) in &carried {
+            let received = inner.receive_carried(&mut task_scope, name, channel, *flavor)?;
             opening.push(received);
         }
         let (body, returned) = inner.statements(&mut task_scope, body)?;
@@ -1077,8 +1098,15 @@ impl Checker<'_> {
         let mut actor_mask = 0u64;
         let mut text_mask = 0u64;
         let mut channel_mask = 0u64;
+        let mut handed = 0u64;
         let mut nio_masks = [0u64; 3];
         for (bit, (index, ty)) in captures.iter().enumerate() {
+            if carried
+                .iter()
+                .any(|(_, channel, _)| scope.get(channel).is_some_and(|b| b.index == *index))
+            {
+                handed |= 1 << bit;
+            }
             if matches!(ty, Ty::ActorRef(_)) {
                 actor_mask |= 1 << bit;
             } else if *ty == Ty::Text {
@@ -1135,6 +1163,7 @@ impl Checker<'_> {
         self.tasks.push(TaskSignature {
             function,
             captures,
+            handed,
             layout: v2.then(|| layout.clone()),
         });
         function::stays_here(result)?;

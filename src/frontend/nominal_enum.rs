@@ -563,7 +563,11 @@ impl Declarations {
         match ty {
             Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_) => true,
             Ty::Class(_) | Ty::Interface(_) | Ty::Owning(_) => true,
-            Ty::Function(_) | Ty::Worker(_) => true,
+            Ty::Function(_) | Ty::Worker(_) | Ty::Product(_) => true,
+            Ty::OwningProduct(id) => {
+                let parts = self.product_types.borrow()[id].clone();
+                parts.into_iter().all(|part| self.enum_owns(part))
+            }
             Ty::Array(element) => self.enum_owns(self.array_element(element)),
             Ty::Option(id) => {
                 let inner = self.option_types.borrow()[id];

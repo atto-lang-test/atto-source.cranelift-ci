@@ -4703,7 +4703,7 @@ fn emit_task(
         array_limit = 0;
         layout.bytes -= i64::from(ARRAY_CONTEXT_BYTES - ARRAY_HEADER_BYTES);
     }
-    if let Some(prepare) = graph.task_v2_prepare.get(&index).copied() {
+    if let Some((prepare, _)) = graph.task_v2_prepare.get(&index).copied() {
         let mut ctx = module.make_context();
         ctx.func.signature = module
             .declarations()

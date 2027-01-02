@@ -94,6 +94,8 @@ mod protocol;
 mod stream;
 #[path = "nominal_targets.rs"]
 mod targets;
+#[path = "nominal_tuple.rs"]
+mod tuple;
 #[path = "nominal_waiting.rs"]
 mod waiting;
 pub(crate) use errors::ERROR_HAS_FIELDS;
@@ -3901,6 +3903,8 @@ pub(crate) enum Ty {
     Shared(usize),
     Array(usize),
     Product(usize),
+    /// A tuple with a part that has an owner, which is then the tuple.
+    OwningProduct(usize),
     Option(usize),
     Result(usize),
     Future(usize),
@@ -4028,6 +4032,7 @@ impl Ty {
                 | Self::Option(_)
                 | Self::Result(_)
                 | Self::Owning(_)
+                | Self::OwningProduct(_)
                 | Self::Slot(_)
                 | Self::Future(_)
                 | Self::HttpExchange
@@ -4279,6 +4284,9 @@ pub(crate) struct Function {
 pub(crate) struct TaskSignature {
     pub(crate) function: Function,
     pub(crate) captures: Vec<(usize, Ty)>,
+    /// Which of the captures are channels that bring one value to this task and that
+    /// nobody else uses, one bit each.
+    pub(crate) handed: u64,
     pub(crate) layout: Option<ActorValueLayout>,
 }
 /// Which types can never hold an array, at any depth. A type that is not listed
@@ -4650,7 +4658,7 @@ struct Declarations {
     constructors: HashMap<usize, usize>,
     class_only_constructors: HashSet<usize>,
     array_types: RefCell<Vec<Ty>>,
-    product_types: RefCell<Vec<(Ty, usize)>>,
+    product_types: RefCell<Vec<Vec<Ty>>>,
     option_types: RefCell<Vec<Ty>>,
     function_types: RefCell<Vec<function::FunctionType>>,
     /// Empty unless the index asks.
@@ -4782,17 +4790,22 @@ impl Declarations {
         types.push((success, failure));
         Ty::Result(index)
     }
-    fn product_type(&self, element: Ty, count: usize) -> Ty {
+    /// A tuple is a plain value, unless a part of it has an owner.
+    fn product_type(&self, parts: Vec<Ty>) -> Ty {
+        let owns = parts.iter().any(|ty| ty.owner());
         let mut types = self.product_types.borrow_mut();
-        if let Some(index) = types
+        let index = types
             .iter()
-            .position(|existing| *existing == (element, count))
-        {
-            return Ty::Product(index);
+            .position(|existing| *existing == parts)
+            .unwrap_or_else(|| {
+                types.push(parts);
+                types.len() - 1
+            });
+        if owns {
+            Ty::OwningProduct(index)
+        } else {
+            Ty::Product(index)
         }
-        let index = types.len();
-        types.push((element, count));
-        Ty::Product(index)
     }
     fn product_schema(index: usize) -> i64 {
         (1 << 24) + index as i64
@@ -4848,6 +4861,7 @@ impl Declarations {
                     | Ty::Data(_)
                     | Ty::Worker(_)
                     | Ty::Channel(_)
+                    | Ty::Product(_)
                     | Ty::ActorRef(_)
             ) || self.copy_sum(ty)
         };
@@ -4856,6 +4870,10 @@ impl Declarations {
             Ty::Result(index) => {
                 let (ok, err) = self.result_types.borrow()[index];
                 copy(ok) && copy(err)
+            }
+            Ty::OwningProduct(index) => {
+                let parts = self.product_types.borrow()[index].clone();
+                parts.into_iter().all(copy)
             }
             _ => false,
         }
@@ -4889,15 +4907,7 @@ impl Declarations {
                     .iter()
                     .map(|ty| self.resolve_type(unit, ty))
                     .collect::<Result<Vec<_>, _>>()?;
-                let first = *elements.first().ok_or_else(|| error("empty tuple type"))?;
-                if !matches!(first, Ty::Text | Ty::Int | Ty::Double | Ty::Bool)
-                    || elements.iter().any(|ty| *ty != first)
-                {
-                    return Err(error(
-                        "native dynamic tuple profile requires homogeneous Copy scalars",
-                    ));
-                }
-                return Ok(self.product_type(first, elements.len()));
+                return self.tuple_type(elements);
             }
             if name == "$union" {
                 let mut members = Vec::new();
@@ -5178,6 +5188,7 @@ impl Declarations {
                         | Ty::Option(_)
                         | Ty::Result(_)
                         | Ty::Owning(_)
+                        | Ty::OwningProduct(_)
                         | Ty::Interface(_)
                         | Ty::Function(_)
                         | Ty::Future(_)
@@ -8004,6 +8015,11 @@ impl<'d> Checker<'d> {
             | Ty::TaskFuture(_)
             | Ty::Owning(_) => true,
             Ty::Array(kind) => self.exchangeable(self.declarations.array_element(kind)),
+            Ty::Product(_) => true,
+            Ty::OwningProduct(id) => {
+                let parts = self.declarations.product_types.borrow()[id].clone();
+                parts.into_iter().all(|part| self.exchangeable(part))
+            }
             Ty::Option(_) => self
                 .declarations
                 .sum_payload(ty, true)
@@ -8172,6 +8188,13 @@ impl<'d> Checker<'d> {
         {
             let result = self.declarations.future_types.borrow()[at];
             return self.generic_task(scope, result, body);
+        }
+        if let (Expr::Call(callee, args), Some(Ty::Product(at) | Ty::OwningProduct(at))) =
+            (expr, expected)
+            && matches!(callee.as_ref(), Expr::Name(name) if name == "tuple")
+        {
+            self.builtin_as_written(callee);
+            return self.tuple(scope, args, Some(at));
         }
         if matches!(expr, Expr::Name(name) if name == "None") {
             let Some(ty @ Ty::Option(_)) = expected else {
@@ -9234,18 +9257,8 @@ impl<'d> Checker<'d> {
                 {
                     audit.unsupported("row or tuple part outside bounded ownership observation");
                 }
-                if let Ty::Product(product) = array.ty {
-                    let (element, count) = self.declarations.product_types.borrow()[product];
-                    let index = self.expression(scope, index)?.expect(Ty::Int, false)?;
-                    TypedValue::plain(
-                        element,
-                        Value::ProductIndex(
-                            Declarations::product_schema(product),
-                            count,
-                            Box::new(array.value),
-                            Box::new(index),
-                        ),
-                    )
+                if let Ty::Product(product) | Ty::OwningProduct(product) = array.ty {
+                    self.tuple_index(scope, array, product, index)?
                 } else if let Some(class) = self.declarations.stored_rows(array.ty) {
                     let index = self.expression(scope, index)?.expect(Ty::Int, false)?;
                     self.row_place(array, class, index, true)?
@@ -10044,34 +10057,8 @@ impl<'d> Checker<'d> {
         if matches!(callee, Expr::Name(name) if name == "tuple")
             || matches!(callee, Expr::Member(root,method) if matches!(root.as_ref(),Expr::Name(name) if name=="Tuple") && method=="of")
         {
-            if args.is_empty() || args.len() > MAX_FIELDS {
-                return Err(error("native Copy tuple arity"));
-            }
             self.builtin_as_written(callee);
-            let mut values = Vec::new();
-            let mut element = None;
-            for arg in args {
-                let value = self.expression(scope, arg)?;
-                if !matches!(value.ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Text)
-                    || element.is_some_and(|ty| ty != value.ty)
-                {
-                    return Err(error(
-                        "native dynamic tuple indexing requires homogeneous Copy scalars",
-                    ));
-                }
-                element = Some(value.ty);
-                values.push(value.value);
-            }
-            let ty = self
-                .declarations
-                .product_type(element.unwrap(), values.len());
-            let Ty::Product(product) = ty else {
-                unreachable!()
-            };
-            return Ok(TypedValue::plain(
-                ty,
-                Value::Product(Declarations::product_schema(product), values),
-            ));
+            return self.tuple(scope, args, None);
         }
         if matches!(callee, Expr::Name(name) if name == "to_string") {
             if args.len() != 1 {
@@ -11030,7 +11017,7 @@ impl<'d> Checker<'d> {
                     || (!field.mutable && (matches!(field.ty, Ty::Channel(_)) || matches!(field.ty, Ty::Array(array) if self.declarations.array_element(array).persistent_array_element())))
             }),
             Ty::Option(_) => self.declarations.byte_option_schema(ty).is_some(),
-            Ty::Interface(_) | Ty::Function(_) | Ty::Shared(_) | Ty::Result(_) | Ty::Owning(_) => false,
+            Ty::Interface(_) | Ty::Function(_) | Ty::Shared(_) | Ty::Result(_) | Ty::Owning(_) | Ty::OwningProduct(_) => false,
             _ => true,
         }
         };

@@ -431,7 +431,7 @@ impl Declarations {
     /// Whether a lambda can keep a value of this type. Handles with an end of
     /// their own, such as sockets, threads and protocol handles, stay
     /// outside.
-    fn captured(&self, ty: Ty) -> bool {
+    pub(super) fn captured(&self, ty: Ty) -> bool {
         let part = |ty: Ty| ty == Ty::Void || self.captured(ty);
         if self.must_use(ty).is_some() {
             return false;
@@ -457,6 +457,10 @@ impl Declarations {
             | Ty::Worker(_)
             | Ty::Function(_) => true,
             Ty::Array(id) => part(self.array_element(id)),
+            Ty::OwningProduct(id) => {
+                let parts = self.product_types.borrow()[id].clone();
+                parts.into_iter().all(part)
+            }
             Ty::Option(id) => part(self.option_types.borrow()[id]),
             Ty::Result(id) => {
                 let (ok, err) = self.result_types.borrow()[id];

@@ -240,6 +240,8 @@ struct Imports<T> {
     v2: Option<V2Imports<T>>,
     /// Only for a program with a function that returns a task.
     hand_over: Option<T>,
+    /// Only for a program with a task that is given a value which is not a scalar.
+    hand_channel: Option<T>,
     keep: Option<T>,
     pipe: Option<PipeImports<T>>,
     channel_probe: Option<ChannelProbeImports<T>>,
@@ -341,6 +343,20 @@ impl Imports<FuncId> {
                     "ores_source_cli_task_hand_over",
                     Linkage::Import,
                     1,
+                    &[I32],
+                )
+            })
+            .transpose()?;
+        let hand_channel = program
+            .tasks
+            .iter()
+            .any(|task| task.handed != 0)
+            .then(|| {
+                declare(
+                    module,
+                    "atto_source_channel_hand_over_v1",
+                    Linkage::Import,
+                    2,
                     &[I32],
                 )
             })
@@ -519,6 +535,7 @@ impl Imports<FuncId> {
             task,
             v2,
             hand_over,
+            hand_channel,
             keep,
             pipe,
             channel_probe,
@@ -549,6 +566,9 @@ impl Imports<FuncId> {
         let hand_over = self
             .hand_over
             .map(|function| module.declare_func_in_func(function, &mut ctx.func));
+        let hand_channel = self
+            .hand_channel
+            .map(|function| module.declare_func_in_func(function, &mut ctx.func));
         let pipe = self.pipe.as_ref().map(|pipe| pipe.references(module, ctx));
         let channel_probe = self
             .channel_probe
@@ -575,6 +595,7 @@ impl Imports<FuncId> {
             task,
             v2,
             hand_over,
+            hand_channel,
             keep,
             pipe,
             channel_probe,
@@ -710,7 +731,7 @@ struct FunctionGraph<'a> {
     /// Functions that can call themselves, directly or through others.
     recursive: &'a BTreeSet<usize>,
     tasks: &'a BTreeMap<usize, (FuncId, FuncId, FuncId)>,
-    task_v2_prepare: &'a BTreeMap<usize, FuncId>,
+    task_v2_prepare: &'a BTreeMap<usize, (FuncId, u64)>,
     layouts: &'a BTreeMap<ActorValueLayout, LayoutData>,
     threads: &'a [cranelift_module::DataId],
     array_access: Option<AccessIds<FuncId>>,
@@ -787,7 +808,7 @@ struct ValueLayouts {
     threads: Vec<cranelift_codegen::ir::GlobalValue>,
 }
 type V2References = (
-    BTreeMap<usize, FuncRef>,
+    BTreeMap<usize, (FuncRef, u64)>,
     ValueLayouts,
     Option<AccessIds<FuncRef>>,
 );
@@ -799,7 +820,12 @@ fn v2_refs(
     let prepare = graph
         .task_v2_prepare
         .iter()
-        .map(|(id, f)| (*id, module.declare_func_in_func(*f, &mut ctx.func)))
+        .map(|(id, (f, handed))| {
+            (
+                *id,
+                (module.declare_func_in_func(*f, &mut ctx.func), *handed),
+            )
+        })
         .collect();
     let layouts = graph
         .layouts
@@ -892,7 +918,8 @@ struct Lower<'a, 'b> {
     prepared_outputs: Vec<Option<PreparedOutput>>,
     serve_callbacks: BTreeMap<usize, (FuncRef, FuncRef)>,
     task_callbacks: BTreeMap<usize, (FuncRef, FuncRef, FuncRef)>,
-    task_v2_prepare: BTreeMap<usize, FuncRef>,
+    /// Also which captures are channels for one value, `TaskSignature::handed`.
+    task_v2_prepare: BTreeMap<usize, (FuncRef, u64)>,
     value_layouts: ValueLayouts,
     array_access: Option<AccessIds<FuncRef>>,
     texts: BTreeMap<String, cranelift_codegen::ir::GlobalValue>,
@@ -3485,13 +3512,16 @@ fn build<'a>(
         if task.layout.is_some() {
             task_v2_prepare.insert(
                 index,
-                declare(
-                    &mut module,
-                    &format!("atto_task_prepare_{index}"),
-                    Linkage::Local,
-                    2,
-                    &[I32],
-                )?,
+                (
+                    declare(
+                        &mut module,
+                        &format!("atto_task_prepare_{index}"),
+                        Linkage::Local,
+                        2,
+                        &[I32],
+                    )?,
+                    task.handed,
+                ),
             );
         }
     }

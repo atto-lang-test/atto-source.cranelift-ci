@@ -337,7 +337,7 @@ impl<'a> Effects<'a> {
                 self.values(args);
             }
             Value::ChannelNew(_, capacity) => {
-                self.root_only("channel creation");
+                self.root_only("a channel, or a task that takes more than plain values");
                 self.value(capacity);
             }
             Value::SuspCall(function, args) => {

@@ -136,9 +136,8 @@ impl Declarations {
             Ty::TaskFuture(at) => ("TaskFuture", vec![self.future_types.borrow()[at]]),
             Ty::Channel(at) => ("Channel", vec![self.channel_types.borrow()[at]]),
             Ty::Shared(class) => ("Shared", vec![Ty::Class(class)]),
-            Ty::Product(at) => {
-                let (element, count) = self.product_types.borrow()[at];
-                ("$product", vec![element; count])
+            Ty::Product(at) | Ty::OwningProduct(at) => {
+                ("$product", self.product_types.borrow()[at].clone())
             }
             Ty::Function(at) | Ty::Worker(at) => self.function_parts(at),
             _ => return None,
