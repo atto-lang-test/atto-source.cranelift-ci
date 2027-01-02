@@ -29,6 +29,8 @@ fnc ask(): Ask {
   return new Ask(new Point(1, [2, 3]), [4, 5], [new Point(6, [7]), new Point(8, [9])], None);
 }
 pub susp fnc main(): int {
+  // A part of an unnamed object can be read.
+  if ask().point.x + ask().point.marks.size + ask().items.size != 5 do return 4; fi
   val alone = await spawn Alone();
   // 9 + 6 + 5, then 9, then 7 + 9, then 4 + 5 + 7.
   if (await alone.request(ask())).unwrap() != 61 do return 1; fi
