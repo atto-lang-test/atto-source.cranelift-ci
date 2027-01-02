@@ -4181,7 +4181,18 @@ impl ArrayFreeTypes {
             .is_some_and(|free| *free)
     }
 }
+/// A class whose fields are numbers and text only, so that a loop can build an
+/// object of it again after it freed its round.
+#[derive(Clone, Copy)]
+pub(crate) struct PlainClass {
+    pub(crate) fields: usize,
+    /// The fields that hold text, and those that may change.
+    pub(crate) text: u64,
+    pub(crate) writable: u64,
+}
 pub(crate) struct Program {
+    /// Per class, its fields if they are that simple.
+    pub(crate) plain_classes: Vec<Option<PlainClass>>,
     /// The types of the locals, by statement. Empty in an ordinary build.
     local_types: names::LocalTypes,
     pub(crate) functions: Vec<Function>,
@@ -4544,6 +4555,27 @@ impl Declarations {
         let index = types.len();
         types.push(element);
         Ty::Array(index)
+    }
+    fn plain_class(class: &Class) -> Option<PlainClass> {
+        if class.inverted || class.store.is_some() || class.rows.is_some() {
+            return None;
+        }
+        let mut plain = PlainClass {
+            fields: class.fields.len(),
+            text: 0,
+            writable: 0,
+        };
+        for (index, field) in class.fields.iter().enumerate() {
+            match field.ty {
+                Ty::Int | Ty::Double | Ty::Bool | Ty::Enum(_) | Ty::ActorRef(_) => {}
+                Ty::Text => plain.text |= 1 << index,
+                _ => return None,
+            }
+            if field.mutable {
+                plain.writable |= 1 << index;
+            }
+        }
+        Some(plain)
     }
     fn flat_shape(&self, ty: Ty) -> Option<FlatShape> {
         let Ty::Class(class) = ty else {
@@ -12303,8 +12335,11 @@ fn checked_units(
     let error_layouts = declarations.error_layouts();
     let widths = declarations.widths();
     let array_free = declarations.array_free_types();
+    let plain_classes = declarations.classes.iter().map(Declarations::plain_class);
+    let plain_classes = plain_classes.collect();
     let threads = declarations.thread_entries.take();
     Ok(entry.map(|entry| Program {
+        plain_classes,
         local_types: declarations.local_types.take(),
         mail_actors,
         actor_interfaces,

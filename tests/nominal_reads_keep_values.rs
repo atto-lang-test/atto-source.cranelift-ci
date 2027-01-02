@@ -9,7 +9,7 @@ use std::{
 
 const BOX: &str = "
 define class Box as
-  let Array<int> items;
+  let mut Array<int> items;
   constructor(rebind Array<int> items) { self.items = take! items; }
   pub size(): int { return self.items.size; }
   pub note(int item): void { self.items.add(item); }
@@ -165,7 +165,7 @@ fn values_outlive_the_next_read() {
         ),
         (
             "fills-an-object",
-            "let Box kept = start();",
+            "let mut Box kept = start();",
             "val String more = line.unwrap() + \"!\"; kept.note(more.length);",
             "to_string(kept.size())",
             "70001",
@@ -193,16 +193,19 @@ fn values_outlive_the_next_read() {
     for (name, wait) in [
         (
             "selects",
-            "await select<bool> over when readch stdio.in: next -> next.unwrap().is_some() end",
+            "val bool more = await select<bool> over when readch stdio.in: next -> next.unwrap().is_some() end",
         ),
-        ("inner-loop", "(readch stdio.in).unwrap().is_some()"),
+        (
+            "inner-loop",
+            "val next = readch stdio.in; val bool more = next.unwrap().is_some()",
+        ),
     ] {
         let source = format!(
             "pub susp fnc main(): int {{
   let int count = 0;
   for (let int part = 0; part < 1; set part <- part + 1) {{
     loop {{
-      val bool more = {wait};
+      {wait};
       if !more do break; fi
       set count <- count + 1;
     }}
@@ -234,4 +237,158 @@ fn values_outlive_the_next_read() {
         run(&dir, &builder, "channel-loop", source, "x\ny\n"),
         "first x4y"
     );
+}
+
+const NUM: &str = "
+define class Num as
+  pub let int n;
+  let int steps;
+  pub constructor(int n) { self.n = n; self.steps = 0; }
+  pub more(): Num { return new Num(self.n + 1); }
+  pub step(): void { self.steps = self.steps + 1; }
+  pub sum(): int { return self.n + self.steps; }
+end
+define class Word as
+  pub let String text;
+  pub let int at;
+  pub let String last;
+  pub constructor(String text, int at, String last) {
+    self.text = text; self.at = at; self.last = last;
+  }
+  pub more(): Word {
+    return new Word(\"w\" + to_string(self.at + 1), self.at + 1, self.text + \"!\");
+  }
+  pub shown(): String { return self.text + \" \" + to_string(self.at) + \" \" + self.last; }
+end
+";
+/// Each loop runs more rounds than a table has places. The parts are what comes
+/// before it, one round, what the program prints afterwards, and the result.
+const KEPT: [(&str, &str, &str, &str, &str); 9] = [
+    (
+        "numbers",
+        "let Num a = new Num(0);",
+        "set a <- a.more();",
+        "to_string(a.n)",
+        "70000",
+    ),
+    (
+        "text",
+        "let Word a = new Word(\"w0\", 0, \"none\");",
+        "set a <- a.more();",
+        "a.shown()",
+        "w70000 70000 w69999!",
+    ),
+    (
+        "with-text",
+        "let Word a = new Word(\"w0\", 0, \"none\"); let String s = \"\";",
+        "set a <- a.more(); set s <- a.text + \"?\";",
+        "a.shown() + \" \" + s",
+        "w70000 70000 w69999! w70000?",
+    ),
+    (
+        "two",
+        "let Num a = new Num(0); let Word b = new Word(\"w0\", 0, \"none\");",
+        "set a <- a.more(); set b <- b.more();",
+        "to_string(a.n) + \" \" + b.shown()",
+        "70000 w70000 70000 w69999!",
+    ),
+    // The object of round 60,000 has to survive the rounds after it.
+    (
+        "sometimes",
+        "let Word a = new Word(\"w0\", 0, \"none\"); let int size = 0;",
+        "val b = a.more(); set size <- size + b.text.length; if i == 60000 do set a <- a.more(); fi",
+        "a.shown() + \" \" + to_string(size)",
+        "w1 1 w0! 140000",
+    ),
+    (
+        "changed",
+        "let mut Num a = new Num(0);",
+        "set a <- a.more(); a.step(); a.step();",
+        "to_string(a.sum())",
+        "70002",
+    ),
+    (
+        "changed-later",
+        "let mut Num a = new Num(0);",
+        "if i == 5 do set a <- a.more(); fi val b = a.more(); if b.n > 0 do a.step(); fi",
+        "to_string(a.sum())",
+        "69996",
+    ),
+    (
+        "inner-loop",
+        "let Word a = new Word(\"w0\", 0, \"none\");",
+        "if i < 10 do for (let int j = 0; j < 7000; set j <- j + 1) { set a <- a.more(); } fi",
+        "a.shown()",
+        "w70000 70000 w69999!",
+    ),
+    (
+        "leaves-early",
+        "let Word a = new Word(\"w0\", 0, \"none\");",
+        "set a <- a.more(); if i == 69000 do break; fi",
+        "a.shown()",
+        "w69001 69001 w69000!",
+    ),
+];
+#[test]
+#[ignore = "needs ATTO_NATIVE_BUILDER, the runtime linker of atto-source.llvm"]
+fn loops_free_the_objects_they_replace() {
+    let builder = std::env::var("ATTO_NATIVE_BUILDER")
+        .expect("ATTO_NATIVE_BUILDER: path of atto-source.llvm/scripts/build-native-source-cli.sh");
+    let path = std::env::temp_dir().join(format!("atto-objects-{}", std::process::id()));
+    fs::create_dir(&path).expect("exclusive test directory");
+    let dir = Dir(path.canonicalize().unwrap());
+    for (name, before, each, shown, expected) in KEPT {
+        let code = format!(
+            "{before}
+  for (let int i = 0; i < 70000; set i <- i + 1) {{ {each} }}"
+        );
+        // In a function that waits and in one that does not.
+        let waits = format!(
+            "{NUM}pub susp fnc main(): int {{
+  {code}
+  stdio.println({shown});
+  return 42;
+}}\n"
+        );
+        let plain = format!(
+            "{NUM}fnc work(): String {{
+  {code}
+  return {shown};
+}}
+pub susp fnc main(): int {{ stdio.println(work()); return 42; }}\n"
+        );
+        for (kind, source) in [("waits", waits), ("plain", plain)] {
+            let name = format!("{name}-{kind}");
+            assert_eq!(run(&dir, &builder, &name, &source, ""), expected, "{name}");
+        }
+    }
+}
+/// Two variables with one object still share it after the round.
+#[test]
+#[ignore = "needs ATTO_NATIVE_BUILDER, the runtime linker of atto-source.llvm"]
+fn variables_still_share_an_object() {
+    let builder = std::env::var("ATTO_NATIVE_BUILDER")
+        .expect("ATTO_NATIVE_BUILDER: path of atto-source.llvm/scripts/build-native-source-cli.sh");
+    let path = std::env::temp_dir().join(format!("atto-shared-{}", std::process::id()));
+    fs::create_dir(&path).expect("exclusive test directory");
+    let dir = Dir(path.canonicalize().unwrap());
+    for (name, each, expected) in [
+        ("lent", "set a <- a.more(); set b <- a;", "70000 70000"),
+        (
+            "handed-over",
+            "set a <- a.more(); set b <- take! a; set a <- b.more();",
+            "140000 139999",
+        ),
+    ] {
+        let source = format!(
+            "{NUM}pub susp fnc main(): int {{
+  let Num a = new Num(0);
+  let Num b = new Num(0);
+  for (let int i = 0; i < 70000; set i <- i + 1) {{ {each} }}
+  stdio.println(to_string(a.sum()) + \" \" + to_string(b.sum()));
+  return 42;
+}}\n"
+        );
+        assert_eq!(run(&dir, &builder, name, &source, ""), expected, "{name}");
+    }
 }
