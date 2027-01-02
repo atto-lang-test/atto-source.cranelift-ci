@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - src/event_sourced_native.rs
+      - src/event_sourced_calls.rs
       - src/event_sourced_reader/**
       - src/main.rs
       - src/sha256.rs
@@ -29,6 +30,8 @@ jobs:
           - {name: same results as LLVM, compare: 1, sanitize: "address,undefined"}
           - {name: storage, sanitize: "address,undefined", tests: tests/event_sourced_actor_v1.test.mjs}
           - {name: syntax and service, sanitize: "address,undefined", tests: "tests/event_sourced_actor_v1_syntax.test.mjs tests/event_sourced_service_v1.test.mjs"}
+          - {name: programs, sanitize: "address,undefined", tests: tests/event_sourced_program_v1.test.mjs}
+          - {name: threads of programs, sanitize: thread, tests: tests/event_sourced_program_v1.test.mjs}
           - {name: threads, sanitize: thread, tests: tests/event_sourced_service_v1.test.mjs}
           - {name: power cuts, sanitize: "", tests: tests/event_sourced_service_v1.test.mjs, power_cuts: 40}
     steps:
