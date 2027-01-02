@@ -21,6 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 mod array_generation_test;
 #[path = "nominal_array_lifetime.rs"]
 mod array_lifetime;
+#[cfg(test)]
+#[path = "nominal_array_table_test.rs"]
+mod array_table_test;
 #[path = "nominal_http_native.rs"]
 mod http;
 #[path = "nominal_http_program.rs"]
@@ -31,7 +34,7 @@ mod cli;
 use cli::CliImports;
 #[path = "nominal_nio_native.rs"]
 mod nio;
-use nio::{FileImports, NioImports};
+use nio::{EnvImports, FileImports, NioImports};
 #[path = "nominal_actor_native.rs"]
 mod generic_actor;
 #[path = "nominal_thread_native.rs"]
@@ -82,15 +85,19 @@ const ARRAY_GENERATION: i32 = 16;
 const ARRAY_MARK_COUNT: i32 = 24;
 const ARRAY_MARK_REGIONS: i32 = 32;
 const ARRAY_SCRATCH_ACTIVE: i32 = 40;
-const ARRAY_REGIONS: i32 = 48;
-const ARRAY_TOKENS: i32 = ARRAY_REGIONS + ROOT_REGION_LIMIT as i32 * 8;
-const ARRAY_GENERATIONS: i32 = ARRAY_TOKENS + ROOT_ARRAY_LIMIT as i32 * 8;
-const ARRAY_CLI_ROOT: i32 = ARRAY_GENERATIONS + ROOT_ARRAY_LIMIT as i32 * 8;
+const ARRAY_CLI_ROOT: i32 = 48;
 const ARRAY_CLI_SCRATCH: i32 = ARRAY_CLI_ROOT + 8;
 const ARRAY_ACTOR_STATE: i32 = ARRAY_CLI_SCRATCH + 8;
 /// The generation of the first array made in the open scratch turn.
 const ARRAY_SCRATCH_GENERATION: i32 = ARRAY_ACTOR_STATE + 8;
-const ARRAY_CONTEXT_BYTES: i32 = ARRAY_SCRATCH_GENERATION + 8;
+/// How many arrays the tables behind this header have room for. A frame that can
+/// never hold an array has the header only.
+const ARRAY_LIMIT: i32 = ARRAY_SCRATCH_GENERATION + 8;
+const ARRAY_HEADER_BYTES: i32 = ARRAY_LIMIT + 8;
+const ARRAY_REGIONS: i32 = ARRAY_HEADER_BYTES;
+const ARRAY_TOKENS: i32 = ARRAY_REGIONS + ROOT_REGION_LIMIT as i32 * 8;
+const ARRAY_GENERATIONS: i32 = ARRAY_TOKENS + ROOT_ARRAY_LIMIT as i32 * 8;
+const ARRAY_CONTEXT_BYTES: i32 = ARRAY_GENERATIONS + ROOT_ARRAY_LIMIT as i32 * 8;
 fn declare(
     module: &mut ObjectModule,
     name: &str,
@@ -207,6 +214,8 @@ struct ProcessImports<T> {
 struct Imports<T> {
     begin: T,
     end: T,
+    /// The lowest stack address that guest code may reach on this thread.
+    stack_limit: T,
     rounds: Option<RoundImports<T>>,
     new: T,
     new_mutable: T,
@@ -231,6 +240,7 @@ struct Imports<T> {
     channel_probe: Option<ChannelProbeImports<T>>,
     nio: Option<NioImports<T>>,
     files: Option<FileImports<T>>,
+    env: Option<EnvImports<T>>,
     mail: Option<MailImports<T>>,
 }
 impl Imports<FuncId> {
@@ -331,6 +341,10 @@ impl Imports<FuncId> {
         let files = program
             .uses_files
             .then(|| FileImports::declare(module))
+            .transpose()?;
+        let env = program
+            .uses_env
+            .then(|| EnvImports::declare(module))
             .transpose()?;
         let mail = (!program.mail_actors.is_empty())
             .then(|| MailImports::declare(module, program))
@@ -436,6 +450,7 @@ impl Imports<FuncId> {
             from_double,
             begin: import("ores_record_region_begin", 0, I64)?,
             end: import("ores_record_region_end", 0, I64)?,
+            stack_limit: import("atto_native_stack_limit_v1", 0, I64)?,
             rounds: if rounds & array_lifetime::RECORDS != 0 {
                 Some(RoundImports {
                     mark: import("ores_record_region_mark", 0, I64)?,
@@ -466,6 +481,7 @@ impl Imports<FuncId> {
             channel_probe,
             nio,
             files,
+            env,
             mail,
         })
     }
@@ -491,6 +507,7 @@ impl Imports<FuncId> {
             .files
             .as_ref()
             .map(|files| files.references(module, ctx));
+        let env = self.env.as_ref().map(|env| env.references(module, ctx));
         let mail = self.mail.map(|mail| mail.references(module, ctx));
         let mut reference = |id| module.declare_func_in_func(id, &mut ctx.func);
         Imports {
@@ -503,9 +520,11 @@ impl Imports<FuncId> {
             channel_probe,
             nio,
             files,
+            env,
             mail,
             begin: reference(self.begin),
             end: reference(self.end),
+            stack_limit: reference(self.stack_limit),
             rounds: self.rounds.map(|rounds| RoundImports {
                 mark: reference(rounds.mark),
                 release: reference(rounds.release),
@@ -603,6 +622,19 @@ fn tail_output(function: &Function) -> Option<PreparedOutput> {
     }
 }
 
+/// The functions that this one can call, directly or through others.
+fn reached_functions(edges: &[Vec<usize>], function: &Function) -> BTreeSet<usize> {
+    let mut called = Vec::new();
+    collect_code(&function.body, &mut BTreeMap::new(), &mut called);
+    let mut reached = BTreeSet::new();
+    while let Some(index) = called.pop() {
+        if reached.insert(index) {
+            called.extend(&edges[index]);
+        }
+    }
+    reached
+}
+
 struct FunctionGraph<'a> {
     program: &'a Program,
     /// The functions that each function calls itself.
@@ -623,6 +655,9 @@ struct FunctionGraph<'a> {
     counters: Counters<'a, cranelift_module::DataId>,
 }
 impl<'a> FunctionGraph<'a> {
+    fn reached(&self, function: &Function) -> BTreeSet<usize> {
+        reached_functions(self.edges, function)
+    }
     /// The site counters for the body of an actor hook, a task or the root.
     fn counters(
         &self,
@@ -960,10 +995,14 @@ impl Lower<'_, '_> {
             .builder
             .ins()
             .load(I64, MemFlagsData::new(), context, ARRAY_COUNT);
-        let admitted =
-            self.builder
-                .ins()
-                .icmp_imm_s(IntCC::UnsignedLessThan, count, ROOT_ARRAY_LIMIT);
+        let limit = self
+            .builder
+            .ins()
+            .load(I64, MemFlagsData::new(), context, ARRAY_LIMIT);
+        let admitted = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, count, limit);
         guard(self.builder, admitted, self.fail);
         let region_slot = region_address(self.builder, context, count);
         // Regions stay open when their arrays are freed, so this one may be open.
@@ -1270,6 +1309,7 @@ impl Lower<'_, '_> {
                      bound to a local before it is used in a larger expression"
             )
         })?;
+        self.check_stack();
         let emitted = self.builder.ins().call(function, &args);
         let value = self.builder.inst_results(emitted)[0];
         let status = self.builder.inst_results(emitted)[1];
@@ -1543,6 +1583,7 @@ impl Lower<'_, '_> {
                         }
                         let function =
                             self.functions[*function].ok_or("E_NOMINAL_DYNAMIC_CALL_TARGET")?;
+                        self.check_stack();
                         let emitted = self.builder.ins().call(function, &actuals);
                         let value = self.builder.inst_results(emitted)[0];
                         let status = self.builder.inst_results(emitted)[1];
@@ -2674,8 +2715,8 @@ fn emit_function(
         None
     };
     let parameters = parameters.collect::<Vec<_>>();
-    let bounded = Lower::bounded_depth(&mut builder, depth);
-    // A call past the depth limit never enters the function.
+    let (bounded, frame_check) = Lower::bounded_depth(&mut builder, depth);
+    // A call past the limit never enters the function.
     let refused = match counters {
         Counters::Calls(..) => builder.create_block(),
         _ => fail,
@@ -2780,6 +2821,7 @@ fn emit_function(
         let status = builder.ins().iconst(I32, status);
         builder.ins().return_(&[error, status]);
     }
+    frame_check.complete(builder.func);
     builder.finalize(module.target_config());
     module
         .define_function(function_id, &mut ctx)
@@ -2927,6 +2969,14 @@ fn first_array_generation() -> i64 {
     1
 }
 fn init_array_context(builder: &mut FunctionBuilder<'_>, context: Value) {
+    init_array_context_for(builder, context, ROOT_ARRAY_LIMIT);
+}
+/// The same for tables with room for `limit` arrays.
+fn init_array_context_for(builder: &mut FunctionBuilder<'_>, context: Value, limit: i64) {
+    let limit = constant(builder, limit);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), limit, context, ARRAY_LIMIT);
     let zero = constant(builder, 0);
     let first = constant(builder, first_array_generation());
     for offset in [
@@ -2998,7 +3048,7 @@ fn emit_wrapper(
     } else {
         None
     };
-    let depth = constant(&mut builder, 0);
+    let depth = control::entry_depth(&mut builder, &refs, 0);
     let mut args = vec![depth];
     args.extend(array_context);
     let invocation = builder.ins().call(guest, &args);
