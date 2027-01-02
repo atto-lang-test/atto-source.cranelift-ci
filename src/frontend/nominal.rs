@@ -48,6 +48,8 @@ mod enums;
 mod errors;
 #[path = "nominal_function.rs"]
 mod function;
+#[path = "nominal_sort.rs"]
+mod sort;
 #[path = "nominal_started.rs"]
 mod started;
 pub(crate) use function::Targets;
@@ -674,6 +676,8 @@ struct RawUnit {
     targets: Vec<TypeSyntax>,
     /// `T` of every written `InvertedArray<T>`.
     stores: Vec<TypeSyntax>,
+    /// Whether the file may sort rows.
+    sorts: bool,
     /// Type aliases and whether each is public, until `alias::expand`.
     aliases: Vec<(String, TypeSyntax, Visibility)>,
     /// Top-level constants, until `constant::expand`.
@@ -3528,6 +3532,7 @@ impl Parser {
             errors,
             targets: std::mem::take(&mut self.targets),
             stores: std::mem::take(&mut self.stores),
+            sorts: sort::sorts(&self.tokens),
             aliases,
             consts,
             imports: HashMap::new(),
@@ -3595,6 +3600,7 @@ impl ModuleGraph {
             }
             let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(true, false)?;
             parsed.provider = match unit.exported_name.as_str() {
+                // Only tests of the proxy client alone give it without the library file.
                 "http" => Some(cli::Provider::HttpClient),
                 "sqlite" => Some(cli::Provider::Sqlite),
                 "stream" => Some(cli::Provider::Stream),
@@ -3650,9 +3656,11 @@ impl ModuleGraph {
         parsed.reach.package.clone_from(&unit.package);
         // A file of a package always has an absolute path.
         parsed.library = (!path.is_absolute()).then(|| path.display().to_string());
-        if parsed.library.as_deref() == Some("atto.std/fs") {
-            parsed.provider = Some(cli::Provider::Fs);
-        }
+        parsed.provider = match parsed.library.as_deref() {
+            Some("atto.std/fs") => Some(cli::Provider::Fs),
+            Some("atto.std/http") => Some(cli::Provider::HttpClient),
+            _ => parsed.provider,
+        };
         for mut inner in std::mem::take(&mut parsed.file_modules) {
             inner.namespace.clone_from(&parsed.namespace);
             let Some((name, _)) = inner.module.clone() else {
@@ -4362,6 +4370,9 @@ pub(crate) struct Program {
     pub(crate) keeps_tasks: bool,
     pub(crate) uses_nio: bool,
     pub(crate) uses_files: bool,
+    /// Something in it gets web pages. Only a host of tenants needs to know.
+    #[allow(dead_code)]
+    pub(crate) uses_http_get: bool,
     pub(crate) uses_durable_calls: bool,
     pub(crate) uses_env: bool,
     pub(crate) uses_cleanup: bool,
@@ -5043,6 +5054,8 @@ impl Declarations {
                             Ty::SendError
                         })
                     }
+                    // The library's own class, or one that the program declares.
+                    "HttpResponse" if self.class_names.contains_key(&(unit, name.clone())) => None,
                     name => primitive_type(name),
                 };
                 if let Some(ty) = primitive {
@@ -5809,7 +5822,7 @@ impl Declarations {
         let constants = constant::expand(&mut units)?;
         let templates = generics::expand(&mut units, answers)?;
         targets::add_builder_classes(&mut units);
-        inverted::add_store_classes(&mut units);
+        inverted::add_store_classes(&mut units)?;
         let mut result = Self {
             units,
             classes: Vec::new(),
@@ -6761,6 +6774,7 @@ struct Checker<'a> {
     starts_channels: bool,
     uses_nio: bool,
     uses_files: bool,
+    uses_http_get: bool,
     uses_durable_calls: bool,
     uses_env: bool,
     tail_initial_reads: usize,
@@ -6789,9 +6803,9 @@ struct Checker<'a> {
     state_taken: HashSet<usize>,
     /// Inside the `init` of a general actor.
     in_init: bool,
-    /// Array fields the current state loan reads: their local, and whether
-    /// the loan may write them.
-    state_arrays: BTreeMap<usize, (usize, bool)>,
+    /// Array and object fields the current state loan reads: their local, and
+    /// whether the loan may write them.
+    state_owners: BTreeMap<usize, (usize, bool)>,
     state_guard: Option<(String, bool)>,
     /// Old state that a migration block has read into locals.
     migration_source: Option<migration::OldState>,
@@ -6906,6 +6920,7 @@ impl<'d> Checker<'d> {
             starts_channels: false,
             uses_nio: false,
             uses_files: false,
+            uses_http_get: false,
             uses_durable_calls: false,
             uses_env: false,
             tail_initial_reads: 0,
@@ -6931,7 +6946,7 @@ impl<'d> Checker<'d> {
             reply_protocol: None,
             state_taken: HashSet::new(),
             in_init: false,
-            state_arrays: BTreeMap::new(),
+            state_owners: BTreeMap::new(),
             state_guard: None,
             migration_source: None,
             actor_member_stack: Vec::new(),
@@ -7914,6 +7929,83 @@ impl<'d> Checker<'d> {
         }
         Ok(TypedValue::owned(binding.ty, value))
     }
+    /// `take! a.b` and `take! a.b.c`: moves a field out of an object that this
+    /// callable owns. The field of the local that holds it counts as moved, so
+    /// after `take! a.b.c` nothing in `a.b` can be used.
+    fn take_field(
+        &mut self,
+        scope: &mut Scope,
+        place: &Expr,
+    ) -> Result<Option<TypedValue>, String> {
+        let mut names = Vec::new();
+        let mut root = place;
+        while let Expr::Member(receiver, field) = root {
+            names.push(field);
+            root = receiver;
+        }
+        let Expr::Name(name) = root else {
+            return Ok(None);
+        };
+        if names.is_empty() {
+            return Ok(None);
+        }
+        let binding = Self::local(scope, name)?;
+        let mut ty = binding.ty;
+        if !matches!(ty, Ty::Class(_)) {
+            return Ok(None);
+        }
+        let mut value = Value::Local(binding.index);
+        let mut first = None;
+        for name in names.into_iter().rev() {
+            // Only an object that is held by one owner gives up its fields.
+            let Ty::Class(class) = ty else {
+                return Err(error("take requires a local owner place"));
+            };
+            let declaration = &self.declarations.classes[class];
+            let (index, field) = declaration
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, field)| field.name == *name)
+                .ok_or_else(|| error("unknown moved field"))?;
+            if !field.ty.owner()
+                || (self.signature.owner != Some(class)
+                    && !self.opens(field.public, declaration.unit))
+            {
+                return Err(error(
+                    "field move requires exclusive disjoint owner projection",
+                ));
+            }
+            first.get_or_insert((index, &field.name));
+            ty = field.ty;
+            value = Value::Field(class, index, Box::new(value));
+        }
+        let (index, field) = first.expect("a place with a field");
+        if binding.moved_fields.contains(&index) {
+            return Err(error(format!("E_MOVED: field {name}.{field} was moved")));
+        }
+        if binding.access != Access::Own
+            || self.temporary_loans.contains(&binding.index)
+            || self.temporary_exclusive.contains(&binding.index)
+            || self.temporary_field_loans.contains(&(binding.index, index))
+            || scope.values().any(|other| other.borrows(binding.index))
+        {
+            return Err(error(
+                "field move requires exclusive disjoint owner projection",
+            ));
+        }
+        self.stays_kept(name, binding)?;
+        if let Some(audit) = &mut self.audit {
+            audit.unsupported("move of a part outside ownership graph profile");
+        }
+        scope
+            .get_mut(name)
+            .expect("checked binding")
+            .moved_fields
+            .insert(index);
+        self.record_exceptional_ownership(scope);
+        Ok(Some(TypedValue::owned(ty, value)))
+    }
     /// Record that `place` is about to be written or lent for writing.
     fn audit_method_write(&mut self, scope: &Scope, callee: &Expr) {
         if let Expr::Member(receiver, _) = callee {
@@ -8614,9 +8706,10 @@ impl<'d> Checker<'d> {
             }
             Self::merge_moves(scope, &guard_scope);
             let ty = output.ty;
-            let mut instructions = self.bind_state_arrays();
+            let (mut instructions, after) = self.bind_state_owners()?;
+            let (body, output) = self.close_state_loan(body, after, ty, output.value)?;
             instructions.extend(body);
-            let value = Value::StateGuard(instructions, Box::new(output.value));
+            let value = Value::StateGuard(instructions, Box::new(output));
             Ok(if ty.owner() {
                 TypedValue::owned(ty, value)
             } else {
@@ -9427,6 +9520,12 @@ impl<'d> Checker<'d> {
             }
             Expr::Prefix(op, operand) => match op.as_str() {
                 "copy!!" => {
+                    if self.mail_actor().is_some() && self.state_guard.is_some() {
+                        let inner = self.expression(scope, operand)?;
+                        return self
+                            .copied_state(inner, true)?
+                            .ok_or_else(|| error("copy!! copies an object of the actor's state"));
+                    }
                     let Expr::Member(receiver, name) = operand.as_ref() else {
                         return Err(error("copy!! in native state requires a String field loan"));
                     };
@@ -9526,48 +9625,8 @@ impl<'d> Checker<'d> {
                             ),
                         ));
                     }
-                    if let Expr::Member(receiver, field) = operand.as_ref()
-                        && let Expr::Name(name) = receiver.as_ref()
-                        && let Ty::Class(class) = Self::local(scope, name)?.ty
-                    {
-                        let fields = &self.declarations.classes[class].fields;
-                        let (index, field) = fields
-                            .iter()
-                            .enumerate()
-                            .find(|(_, f)| f.name == *field)
-                            .ok_or_else(|| error("unknown moved field"))?;
-                        let binding = Self::local(scope, name)?;
-                        if binding.moved_fields.contains(&index) {
-                            return Err(error(format!(
-                                "E_MOVED: field {name}.{} was moved",
-                                field.name
-                            )));
-                        }
-                        if !field.ty.owner()
-                            || (self.signature.owner != Some(class)
-                                && !self.opens(field.public, self.declarations.classes[class].unit))
-                            || binding.access != Access::Own
-                            || self.temporary_loans.contains(&binding.index)
-                            || self.temporary_exclusive.contains(&binding.index)
-                            || self.temporary_field_loans.contains(&(binding.index, index))
-                            || scope.values().any(|other| other.borrows(binding.index))
-                        {
-                            return Err(error(
-                                "field move requires exclusive disjoint owner projection",
-                            ));
-                        }
-                        self.stays_kept(name, binding)?;
-                        let ty = field.ty;
-                        let owner = Value::Local(binding.index);
-                        if let Some(audit) = &mut self.audit {
-                            audit.unsupported("move of a part outside ownership graph profile");
-                        }
-                        scope.get_mut(name).unwrap().moved_fields.insert(index);
-                        self.record_exceptional_ownership(scope);
-                        return Ok(TypedValue::owned(
-                            ty,
-                            Value::Field(class, index, Box::new(owner)),
-                        ));
+                    if let Some(value) = self.take_field(scope, operand)? {
+                        return Ok(value);
                     }
                     let Expr::Name(name) = operand.as_ref() else {
                         return Err(error("take requires a local owner place"));
@@ -9638,6 +9697,9 @@ impl<'d> Checker<'d> {
                     if self.declarations.copy_sum(inner.ty) {
                         self.share_copy_sum(inner)
                     } else if inner.ty.owner() {
+                        if let Some(copy) = self.copied_state(inner, false)? {
+                            return Ok(copy);
+                        }
                         return Err(error("object copy requires typed copy lowering"));
                     } else {
                         inner
@@ -10177,7 +10239,8 @@ impl<'d> Checker<'d> {
                     self.uses_text |= ty == Ty::Text;
                     return Ok(TypedValue::plain(ty, Value::Process(op)));
                 }
-                if matches!(receiver.as_ref(), Expr::Name(alias) if self.declarations.units[unit].imports.get(alias).is_some_and(|id|self.declarations.units[*id].provider == Some(cli::Provider::HttpClient)))
+                if matches!(name.as_str(), "configure_pool" | "request" | "forward")
+                    && matches!(receiver.as_ref(), Expr::Name(alias) if self.declarations.units[unit].imports.get(alias).is_some_and(|id|self.declarations.units[*id].provider == Some(cli::Provider::HttpClient)))
                 {
                     return self.http_client_global(scope, name, args);
                 }
@@ -10199,7 +10262,10 @@ impl<'d> Checker<'d> {
                         Value::Binary(op, Box::new(left), Box::new(right)),
                     ));
                 }
-                if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "http") {
+                if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "http")
+                    && (http::SERVER_OPERATIONS.contains(&name.as_str())
+                        || !self.declarations.units[unit].imports.contains_key("http"))
+                {
                     return self.http_global(scope, name, args);
                 }
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "self")
@@ -10850,7 +10916,9 @@ impl<'d> Checker<'d> {
             // This bounded frontend does not prove exclusive loans remain
             // pinned and nonescaping throughout a suspending call frame
             // or a blocking routine's implicit park.
-            if signature.suspends {
+            if signature.suspends
+                && !(immediately_awaited && waiting::never_waits(self.declarations, signature))
+            {
                 return Err(error(waiting::CHANGING_LOAN));
             }
             if signature.routine {
@@ -11860,19 +11928,20 @@ impl<'d> Checker<'d> {
                             continue;
                         }
                         let before = self.temporary_loans.clone();
-                        // A field that was moved out may be set again.
+                        // A field that was moved out may be set again, also while
+                        // other fields are still empty.
                         let empty = self.emptied_field(scope, receiver, name);
-                        if let Some((local, field)) = &empty {
+                        let moved = empty.as_ref().map(|(local, _)| {
                             let binding = scope.get_mut(local).expect("checked binding");
-                            binding.moved_fields.remove(field);
-                        }
+                            std::mem::take(&mut binding.moved_fields)
+                        });
                         let receiver = match self.beside_lent_fields(scope, receiver, name) {
                             Some(object) => object,
                             None => self.expression(scope, receiver)?,
                         };
-                        if let Some((local, field)) = &empty {
+                        if let (Some((local, _)), Some(moved)) = (&empty, moved) {
                             let binding = scope.get_mut(local).expect("checked binding");
-                            binding.moved_fields.insert(*field);
+                            binding.moved_fields = moved;
                         }
                         if matches!(receiver.ty, Ty::Row(_)) {
                             let code = self.set_row_field(scope, receiver, name, value, &before)?;
@@ -12912,6 +12981,7 @@ fn checked_units(
     let mut starts_channels = false;
     let mut uses_nio = false;
     let mut uses_files = false;
+    let mut uses_http_get = false;
     let mut uses_durable_calls = false;
     let mut uses_env = false;
     let mut uses_cleanup = false;
@@ -12989,6 +13059,7 @@ fn checked_units(
         starts_channels |= checker.starts_channels;
         uses_nio |= checker.uses_nio;
         uses_files |= checker.uses_files;
+        uses_http_get |= checker.uses_http_get;
         uses_durable_calls |= checker.uses_durable_calls;
         uses_env |= checker.uses_env;
         uses_cleanup |= checker.uses_cleanup;
@@ -13108,6 +13179,7 @@ fn checked_units(
         keeps_tasks: kept.keeps_task,
         uses_nio,
         uses_files,
+        uses_http_get,
         uses_durable_calls,
         uses_env,
         uses_cleanup,

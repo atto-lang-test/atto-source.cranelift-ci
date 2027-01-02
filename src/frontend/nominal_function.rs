@@ -36,10 +36,10 @@ pub(super) struct LambdaSyntax {
 /// value, or a function that picks the code by the schema of the record.
 /// A `Sendable<fnc(int) -> int>` is called like the suspending one.
 pub(super) struct FunctionType {
-    suspends: bool,
+    pub(super) suspends: bool,
     worker: bool,
     params: Vec<Ty>,
-    result: Ty,
+    pub(super) result: Ty,
     targets: Targets,
     /// For a `Sendable` function: the records of its values.
     records: Vec<(usize, Vec<Ty>)>,
@@ -1409,6 +1409,7 @@ impl Checker<'_> {
         self.uses_cleanup |= inner.uses_cleanup;
         self.uses_nio |= inner.uses_nio;
         self.uses_files |= inner.uses_files;
+        self.uses_http_get |= inner.uses_http_get;
         self.uses_durable_calls |= inner.uses_durable_calls;
         self.uses_env |= inner.uses_env;
         self.uses_stdout |= inner.uses_stdout;
