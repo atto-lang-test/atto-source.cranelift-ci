@@ -6,6 +6,9 @@
 use super::{Access, Binding, BorrowReport, Scope, Ty};
 #[path = "nominal_borrow_cells.rs"]
 mod cells;
+#[path = "nominal_borrow_cleanup.rs"]
+mod cleanups;
+use cleanups::{Exit, Protected, Target};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
@@ -40,10 +43,8 @@ struct LoopEdge {
     header: usize,
     exit: usize,
     entry: Scope,
-}
-struct Handler {
-    block: usize,
-    entry: Scope,
+    /// How many of the calls around a statement of the loop are around the loop.
+    calls: usize,
 }
 /// A local that holds a loan.
 struct Alias {
@@ -85,7 +86,8 @@ pub(super) struct Audit {
     stopped: bool,
     pub(super) next_bind_from: Option<usize>,
     loops: Vec<LoopEdge>,
-    handlers: Vec<Handler>,
+    handlers: Vec<Target>,
+    protected: Vec<Protected>,
     /// The local that holds the message of a receive, which no name owns.
     message: Option<usize>,
     unavailable: Option<String>,
@@ -112,6 +114,7 @@ impl Audit {
             next_bind_from: None,
             loops: Vec::new(),
             handlers: Vec::new(),
+            protected: Vec::new(),
             message: None,
             unavailable: None,
         }
@@ -140,9 +143,13 @@ impl Audit {
         self.next_owner += 1;
         id
     }
-    fn borrow(&mut self, owner: u32, mutable: bool) -> u32 {
+    fn new_loan(&mut self) -> u32 {
         let id = self.next_loan;
         self.next_loan += 1;
+        id
+    }
+    fn borrow(&mut self, owner: u32, mutable: bool) -> u32 {
+        let id = self.new_loan();
         self.push(Op::Borrow(owner, id, mutable));
         id
     }
@@ -220,9 +227,7 @@ impl Audit {
     }
     /// `lender` is what the local borrows at first, or the local itself.
     fn new_cell(&mut self, index: usize, lender: u32) -> u32 {
-        let loan = self.next_loan;
-        self.next_loan += 1;
-        self.named_loans.insert(loan);
+        let loan = self.new_named_loan();
         self.cells.insert(loan, Self::owner(index));
         let alias = Alias {
             lender,
@@ -543,7 +548,19 @@ impl Audit {
             }
         }
     }
+    /// The calls that are around this path, but not around where it goes, do not
+    /// get done. Other paths still have them.
+    fn end_calls_after(&mut self, calls: usize) {
+        for at in (calls..self.call_loans.len()).rev() {
+            let lent = &self.call_loans[at];
+            self.end_call_loan(lent.lender, lent.loan, lent.temporary);
+        }
+    }
     pub(super) fn return_scope(&mut self, scope: &Scope) {
+        if let Some(target) = self.cleanup_before(Exit::Return) {
+            self.leave_to(&target, scope);
+            return;
+        }
         self.statement_end();
         self.cleanup(scope, &Scope::new(), false);
         if let Some(local) = self.message {
@@ -628,6 +645,7 @@ impl Audit {
             header,
             exit,
             entry: scope.clone(),
+            calls: self.call_loans.len(),
         });
     }
     pub(super) fn loop_edge(&mut self, scope: &Scope, continuing: bool) {
@@ -635,11 +653,16 @@ impl Audit {
             self.unsupported("loop edge outside audited loop");
             return;
         };
-        let target = if continuing { edge.header } else { edge.exit };
-        let entry = edge.entry.clone();
-        self.statement_end();
-        self.cleanup(scope, &entry, true);
-        self.jump(target);
+        let (exit, block) = match continuing {
+            true => (Exit::Continue, edge.header),
+            false => (Exit::Break, edge.exit),
+        };
+        let target = self.cleanup_before(exit).unwrap_or_else(|| Target {
+            block,
+            entry: edge.entry.clone(),
+            calls: edge.calls,
+        });
+        self.leave_to(&target, scope);
     }
     pub(super) fn loop_exit(&mut self, scope: &Scope) {
         if self.current.is_some() {
@@ -662,9 +685,10 @@ impl Audit {
     pub(super) fn try_enter(&mut self, scope: &Scope) {
         self.statement_end();
         let block = self.block();
-        self.handlers.push(Handler {
+        self.handlers.push(Target {
             block,
             entry: scope.clone(),
+            calls: self.call_loans.len(),
         });
         self.may_throw(scope);
     }
@@ -676,32 +700,29 @@ impl Audit {
         if self.current.is_none() {
             return;
         }
-        let Some(handler) = self.handlers.last() else {
+        let Some(target) = self.thrown_to() else {
             return;
         };
-        let (block, entry) = (handler.block, handler.entry.clone());
         let (raised, resumed) = self.split();
         self.enter(raised);
         // These temporaries stay pending on the normal path. Unwinding ends
         // enclosing call loans and drops them on this edge only.
-        for at in (0..self.call_loans.len()).rev() {
-            let lent = &self.call_loans[at];
-            self.end_call_loan(lent.lender, lent.loan, lent.temporary);
-        }
+        self.end_calls_after(target.calls);
         for (_, owner) in self.pending_moves.clone() {
             self.push(Op::Drop(owner));
         }
-        self.cleanup(scope, &entry, true);
-        self.jump(block);
+        self.cleanup(scope, &target.entry, true);
+        self.jump(target.block);
         self.enter(resumed);
     }
+    /// Where a failure goes that no handler between has caught.
+    fn thrown_to(&self) -> Option<Target> {
+        self.cleanup_before(Exit::Throw)
+            .or_else(|| self.handlers.last().cloned())
+    }
     pub(super) fn throw_edge(&mut self, scope: &Scope) {
-        if let Some(handler) = self.handlers.last() {
-            let block = handler.block;
-            let entry = handler.entry.clone();
-            self.statement_end();
-            self.cleanup(scope, &entry, true);
-            self.jump(block);
+        if let Some(target) = self.thrown_to() {
+            self.leave_to(&target, scope);
         } else {
             self.return_scope(scope);
         }

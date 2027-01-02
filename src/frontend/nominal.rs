@@ -7194,7 +7194,14 @@ impl<'d> Checker<'d> {
         self.loan_control_depth += 1;
         let mut normal = scope.clone();
         self.exceptional_ownership.push(scope.clone());
+        if let Some(audit) = &mut self.audit {
+            audit.protect_enter(scope);
+        }
         let (body, body_returns) = self.arm(&mut normal, body)?;
+        let audited = self
+            .audit
+            .as_mut()
+            .map(|audit| audit.cleanup_enter(&normal));
         let mut on_exit = self.exceptional_ownership.pop().expect("checked cleanup");
         Self::merge_moves(&mut on_exit, &normal);
         on_exit.extend(captured);
@@ -7204,6 +7211,9 @@ impl<'d> Checker<'d> {
         let nested = std::mem::replace(&mut self.in_cleanup, true);
         let before = on_exit.clone();
         let (mut cleanup, cleanup_ends) = self.handler(&mut on_exit, &cleanup.body)?;
+        if let (Some(audit), Some(audited)) = (&mut self.audit, &audited) {
+            audit.cleanup_leave(&on_exit, audited);
+        }
         if let Some(handle) = ends {
             cleanup.push(Instruction::Eval(Value::Cli(
                 CliOp::TaskScopeClose,
@@ -10660,6 +10670,7 @@ impl<'d> Checker<'d> {
                         | Stmt::Break
                         | Stmt::Continue
                         | Stmt::Try(..)
+                        | Stmt::Protect(..)
                         | Stmt::Throw(..)
                         | Stmt::Eval(..)
                         | Stmt::Set(..)
