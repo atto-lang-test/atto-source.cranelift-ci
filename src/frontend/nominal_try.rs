@@ -336,7 +336,7 @@ impl Checker<'_> {
             .local
             .ok_or_else(|| refuse("no body of this try gives a value"))?;
         if let Some(audit) = &mut self.audit {
-            audit.bind(local.index, local.ty, local.access, None);
+            audit.bind(local.index, local.ty, local.access, None, false);
         }
         Ok((code, local))
     }
