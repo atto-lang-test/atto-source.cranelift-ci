@@ -243,7 +243,8 @@ fn names(value: &Expr, name: &str) -> bool {
         | Expr::Cover(_, value) => inside(value),
         Expr::Index(left, right)
         | Expr::Binary(_, left, right)
-        | Expr::TryChannelWrite(left, right) => inside(left) || inside(right),
+        | Expr::TryChannelWrite(left, right)
+        | Expr::StartChannelWrite(left, right) => inside(left) || inside(right),
         Expr::Call(callee, values) => inside(callee) || values.iter().any(inside),
         Expr::New(_, values) | Expr::Spawn(_, values, _, _) | Expr::List(values) => {
             values.iter().any(inside)
