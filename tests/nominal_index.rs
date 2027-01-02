@@ -1226,3 +1226,60 @@ pub susp fnc main(): int {
     assert!(calls.iter().any(|call| call == waiting), "{calls:?}");
     assert_eq!(gaps_of(&facts, "main/0"), "[]");
 }
+
+/// A lambda keeps what it reads from outside. What it is called with and what it
+/// returns is a gap, and never goes into the local that holds it.
+#[test]
+fn lambdas_keep_the_locals_that_they_read() {
+    let facts = facts(
+        "lambdas",
+        "fnc one(int n): int { return n; }
+fnc make(int base, int other): int {
+  val add = |int x|: int -> {
+    val y = one(x) + base;
+    return y;
+  };
+  val sum = other;
+  return sum;
+}
+pub fnc main(): int { return make(1, 2); }
+",
+    );
+    assert_eq!(
+        named(&facts, "make/2"),
+        [
+            "base@0 int param false",
+            "other@0 int param false",
+            "x@0 int local false",
+            "y@0 int local false",
+            "add@0 fnc(int)=>int local false",
+            "sum@0 int local false",
+            "read x@0 4:17 null",
+            "read base@0 4:22 null",
+            "write y@0 4:5 null",
+            "read y@0 5:12 null",
+            "write add@0 3:3 null",
+            "read other@0 7:13 null",
+            "write sum@0 7:3 null",
+            "read sum@0 8:10 null",
+            "y@0 <- x@0 DERIVED_FROM 4:5 null",
+            "y@0 <- base@0 DERIVED_FROM 4:5 null",
+            "y@0 <- one/1#return DERIVED_FROM 4:5 null",
+            "add@0 <- base@0 DERIVED_FROM 3:3 null",
+            "sum@0 <- other@0 COPIED_FROM 7:3 null",
+            "return <- sum@0 COPIED_FROM 8:3 null",
+            "one/1#param0 <- x@0 PASSED_AS 4:13 null",
+        ]
+    );
+    assert_eq!(
+        calls(&facts),
+        [
+            "make/2 one/1 EXACT 4:13 null",
+            "main/0 make/2 EXACT 10:30 null"
+        ]
+    );
+    assert_eq!(
+        gaps_of(&facts, "make/2"),
+        "[\"parameters-and-results-of-lambdas-not-exported\"]"
+    );
+}

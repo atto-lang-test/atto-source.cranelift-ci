@@ -52,6 +52,9 @@ are as above. The map target ends in `-nominal-object`.
 - The statements in `task<T> { ... }` belong to the function that starts the task,
   numbered in the order of the source. They count each time a task reaches them.
   atto-source.rs refuses tasks, so these keys have no counterpart there yet.
+- So do the statements in a lambda: they count each time the lambda is called. In
+  `|x| -> x + 1` the value after the arrow is a statement. atto-source.rs gives a
+  lambda a name of its own that changes when other code does.
 - A generic function or class is one declaration, with the key that it has without
   its type parameters: `pick/3` for `fnc pick<T>(...)`. The hits of all its copies
   are added up, and one that is never used has none. atto-source.rs names each copy

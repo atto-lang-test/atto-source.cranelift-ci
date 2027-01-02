@@ -324,3 +324,50 @@ pub fnc main(): int {
         ]
     );
 }
+
+/// The statements of a lambda count for the function that it is written in, and a
+/// value after the arrow is a statement.
+#[test]
+fn the_statements_of_a_lambda_count_when_it_is_called() {
+    let source = "fnc twice(fnc(int) => int f, int n): int {
+  return f(f(n));
+}
+pub fnc main(): int {
+  val base = 10;
+  val add = |int x| -> x + base;
+  val pick = |int a, int b|: int -> {
+    if a > b {
+      return a;
+    }
+    return b;
+  };
+  val never = || -> 7;
+  val t = twice(|x| -> x * 2, 3);
+  return add(1) + add(2) + pick(1, 5) + pick(6, 5) + t;
+}
+";
+    let counts = counted("lambdas", source);
+    assert_eq!(
+        counts.lines().collect::<Vec<_>>(),
+        [
+            "46",
+            "main/0 function 4:9 1",
+            "main/0/coverage/8 branch 8:5 1",
+            "main/0/g0 branch 8:10 1",
+            "main/0/site/0 region 5:3 1",
+            "main/0/site/1 region 6:3 1",
+            "main/0/site/10 region 14:24 2",
+            "main/0/site/11 region 15:3 1",
+            "main/0/site/2 region 6:24 2",
+            "main/0/site/3 region 7:3 1",
+            "main/0/site/4 region 8:5 2",
+            "main/0/site/5 region 9:7 1",
+            "main/0/site/6 region 11:5 1",
+            "main/0/site/7 region 13:3 1",
+            "main/0/site/8 region 13:21 0",
+            "main/0/site/9 region 14:3 1",
+            "twice/2 function 1:5 1",
+            "twice/2/site/0 region 2:3 1",
+        ]
+    );
+}
