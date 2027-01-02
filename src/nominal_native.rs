@@ -229,6 +229,8 @@ struct Imports<T> {
     new_mutable: T,
     check: T,
     check_shape: T,
+    /// Checks a record and reads one field of it in a single call.
+    read: T,
     /// The schema of a live record, for a call with several implementations.
     schema: Option<T>,
     get: T,
@@ -246,10 +248,14 @@ struct Imports<T> {
     v2: Option<V2Imports<T>>,
     /// Only for a program with a function that returns a task.
     hand_over: Option<T>,
+    /// Only for a program with a task that is given a value which is not a scalar.
+    hand_channel: Option<T>,
     keep: Option<T>,
     pipe: Option<PipeImports<T>>,
     channel_probe: Option<ChannelProbeImports<T>>,
     channel_start: Option<ChannelStartImports<T>>,
+    /// `watch`, `state`, `end_cancelled` and `is_closed` of a channel.
+    futures: Option<[T; 4]>,
     nio: Option<NioImports<T>>,
     files: Option<FileImports<T>>,
     durable_calls: Option<DurableCallImports<T>>,
@@ -351,6 +357,20 @@ impl Imports<FuncId> {
                 )
             })
             .transpose()?;
+        let hand_channel = program
+            .tasks
+            .iter()
+            .any(|task| task.handed != 0)
+            .then(|| {
+                declare(
+                    module,
+                    "atto_source_channel_hand_over_v1",
+                    Linkage::Import,
+                    2,
+                    &[I32],
+                )
+            })
+            .transpose()?;
         let keep = program
             .keeps_tasks
             .then(|| {
@@ -372,6 +392,19 @@ impl Imports<FuncId> {
         let channel_probe = program
             .uses_channel_probe
             .then(|| ChannelProbeImports::declare(module))
+            .transpose()?;
+        let futures = program
+            .uses_futures
+            .then(|| {
+                let mut import =
+                    |name, count| declare(module, name, Linkage::Import, count, &[I32]);
+                Ok::<_, String>([
+                    import("atto_source_future_watch_v1", 3)?,
+                    import("atto_source_future_state_v1", 2)?,
+                    import("atto_source_task_end_cancelled_v1", 0)?,
+                    import("atto_source_channel_is_closed_v1", 2)?,
+                ])
+            })
             .transpose()?;
         let channel_start = program
             .starts_channels
@@ -396,9 +429,10 @@ impl Imports<FuncId> {
         let mail = (!program.mail_actors.is_empty())
             .then(|| MailImports::declare(module, program))
             .transpose()?;
-        let task = (!program.tasks.is_empty() || program.starts_channels)
+        let task = (!program.tasks.is_empty() || program.starts_channels || program.uses_futures)
             .then(|| TaskImports::declare(module))
             .transpose()?;
+        let read = declare(module, "ores_record_read", Linkage::Import, 4, &[I64, I64])?;
         let mut import = |name, count, ty| declare(module, name, Linkage::Import, count, &[ty]);
         let text = if uses_text {
             Some(TextImports {
@@ -510,6 +544,7 @@ impl Imports<FuncId> {
             new_mutable: import("ores_record_new_mutable", 4, I64)?,
             check: import("ores_record_check", 2, I64)?,
             check_shape: import("ores_record_check_shape", 3, I64)?,
+            read,
             schema: uses_dispatch
                 .then(|| import("ores_record_schema", 1, I64))
                 .transpose()?,
@@ -525,10 +560,12 @@ impl Imports<FuncId> {
             task,
             v2,
             hand_over,
+            hand_channel,
             keep,
             pipe,
             channel_probe,
             channel_start,
+            futures,
             nio,
             files,
             durable_calls,
@@ -555,6 +592,9 @@ impl Imports<FuncId> {
         let hand_over = self
             .hand_over
             .map(|function| module.declare_func_in_func(function, &mut ctx.func));
+        let hand_channel = self
+            .hand_channel
+            .map(|function| module.declare_func_in_func(function, &mut ctx.func));
         let pipe = self.pipe.as_ref().map(|pipe| pipe.references(module, ctx));
         let channel_probe = self
             .channel_probe
@@ -568,6 +608,9 @@ impl Imports<FuncId> {
             .durable_calls
             .as_ref()
             .map(|calls| calls.references(module, ctx));
+        let futures = self
+            .futures
+            .map(|all| all.map(|id| module.declare_func_in_func(id, &mut ctx.func)));
         let channel_start = self
             .channel_start
             .map(|start| start.references(module, ctx));
@@ -581,10 +624,12 @@ impl Imports<FuncId> {
             task,
             v2,
             hand_over,
+            hand_channel,
             keep,
             pipe,
             channel_probe,
             channel_start,
+            futures,
             nio,
             files,
             durable_calls,
@@ -601,6 +646,7 @@ impl Imports<FuncId> {
             new_mutable: reference(self.new_mutable),
             check: reference(self.check),
             check_shape: reference(self.check_shape),
+            read: reference(self.read),
             schema: self.schema.map(&mut reference),
             get: reference(self.get),
             set: reference(self.set),
@@ -716,7 +762,7 @@ struct FunctionGraph<'a> {
     /// Functions that can call themselves, directly or through others.
     recursive: &'a BTreeSet<usize>,
     tasks: &'a BTreeMap<usize, (FuncId, FuncId, FuncId)>,
-    task_v2_prepare: &'a BTreeMap<usize, FuncId>,
+    task_v2_prepare: &'a BTreeMap<usize, (FuncId, u64)>,
     layouts: &'a BTreeMap<ActorValueLayout, LayoutData>,
     threads: &'a [cranelift_module::DataId],
     array_access: Option<AccessIds<FuncId>>,
@@ -795,7 +841,7 @@ struct ValueLayouts {
     answers: Vec<Vec<cranelift_codegen::ir::GlobalValue>>,
 }
 type V2References = (
-    BTreeMap<usize, FuncRef>,
+    BTreeMap<usize, (FuncRef, u64)>,
     ValueLayouts,
     Option<AccessIds<FuncRef>>,
 );
@@ -807,7 +853,12 @@ fn v2_refs(
     let prepare = graph
         .task_v2_prepare
         .iter()
-        .map(|(id, f)| (*id, module.declare_func_in_func(*f, &mut ctx.func)))
+        .map(|(id, (f, handed))| {
+            (
+                *id,
+                (module.declare_func_in_func(*f, &mut ctx.func), *handed),
+            )
+        })
         .collect();
     let layouts: BTreeMap<_, _> = graph
         .layouts
@@ -914,7 +965,8 @@ struct Lower<'a, 'b> {
     prepared_outputs: Vec<Option<PreparedOutput>>,
     serve_callbacks: BTreeMap<usize, (FuncRef, FuncRef)>,
     task_callbacks: BTreeMap<usize, (FuncRef, FuncRef, FuncRef)>,
-    task_v2_prepare: BTreeMap<usize, FuncRef>,
+    /// Also which captures are channels for one value, `TaskSignature::handed`.
+    task_v2_prepare: BTreeMap<usize, (FuncRef, u64)>,
     value_layouts: ValueLayouts,
     array_access: Option<AccessIds<FuncRef>>,
     texts: BTreeMap<String, cranelift_codegen::ir::GlobalValue>,
@@ -1320,17 +1372,28 @@ impl Lower<'_, '_> {
         one_guard(self.builder, handle, self.fail);
         Ok(handle)
     }
-    fn sum_tag(&mut self, schema: i64, sum: Value) -> Value {
+    /// Field `index` of a record with this schema and, if given, this many fields.
+    fn read_field(
+        &mut self,
+        record: Value,
+        schema: i64,
+        fields: Option<usize>,
+        index: Value,
+    ) -> Value {
         let schema = constant(self.builder, schema);
-        let fields = constant(self.builder, 2);
-        let status = call(
-            self.builder,
-            self.imports.check_shape,
-            &[sum, schema, fields],
-        );
+        let fields = constant(self.builder, fields.map_or(-1, |count| count as i64));
+        let read = self
+            .builder
+            .ins()
+            .call(self.imports.read, &[record, schema, fields, index]);
+        let value = self.builder.inst_results(read)[0];
+        let status = self.builder.inst_results(read)[1];
         zero_guard(self.builder, status, self.fail);
+        value
+    }
+    fn sum_tag(&mut self, schema: i64, sum: Value) -> Value {
         let index = constant(self.builder, 0);
-        let tag = call(self.builder, self.imports.get, &[sum, schema, index]);
+        let tag = self.read_field(sum, schema, Some(2), index);
         let valid = self
             .builder
             .ins()
@@ -1753,19 +1816,16 @@ impl Lower<'_, '_> {
             }
             Guest::Field(class, field, record) | Guest::TextField(class, field, record) => {
                 let record = self.expression(record)?;
-                let schema = constant(self.builder, *class as i64 + 1);
-                let status = call(self.builder, self.imports.check, &[record, schema]);
-                zero_guard(self.builder, status, self.fail);
                 let index = constant(self.builder, *field as i64);
-                let get = if matches!(expr, Guest::TextField(..)) {
-                    self.imports
-                        .cli
-                        .as_ref()
-                        .map_or(self.imports.get, |cli| cli.get_text)
-                } else {
-                    self.imports.get
-                };
-                call(self.builder, get, &[record, schema, index])
+                match &self.imports.cli {
+                    Some(cli) if matches!(expr, Guest::TextField(..)) => {
+                        let schema = constant(self.builder, *class as i64 + 1);
+                        let status = call(self.builder, self.imports.check, &[record, schema]);
+                        zero_guard(self.builder, status, self.fail);
+                        call(self.builder, cli.get_text, &[record, schema, index])
+                    }
+                    _ => self.read_field(record, *class as i64 + 1, None, index),
+                }
             }
             Guest::Call(function, arguments) => {
                 if self.prepared_outputs[*function].is_some() {
@@ -1794,15 +1854,7 @@ impl Lower<'_, '_> {
                         .ins()
                         .icmp_imm_s(IntCC::UnsignedLessThan, index, *count as i64);
                 self.check(in_bounds, Reason::OutOfBounds);
-                let schema = constant(self.builder, *schema);
-                let count = constant(self.builder, *count as i64);
-                let checked = call(
-                    self.builder,
-                    self.imports.check_shape,
-                    &[owner, schema, count],
-                );
-                zero_guard(self.builder, checked, self.fail);
-                call(self.builder, self.imports.get, &[owner, schema, index])
+                self.read_field(owner, *schema, Some(*count), index)
             }
             Guest::ArrayNew(elements) => {
                 let mut values = Vec::new();
@@ -3631,13 +3683,16 @@ fn build<'a>(
         if task.layout.is_some() {
             task_v2_prepare.insert(
                 index,
-                declare(
-                    &mut module,
-                    &format!("atto_task_prepare_{index}"),
-                    Linkage::Local,
-                    2,
-                    &[I32],
-                )?,
+                (
+                    declare(
+                        &mut module,
+                        &format!("atto_task_prepare_{index}"),
+                        Linkage::Local,
+                        2,
+                        &[I32],
+                    )?,
+                    task.handed,
+                ),
             );
         }
     }

@@ -78,7 +78,8 @@ pub(crate) enum CliOp {
     ActorStop,
     ActorAwaitDone,
     TaskAwait,
-    TaskCancel,
+    /// Of a handle whose type says that it is a task, or of a Future.
+    TaskCancel(bool),
     TaskDiscard,
     /// The task is stored in another value, and comes back.
     TaskKeep,
@@ -94,6 +95,11 @@ pub(crate) enum CliOp {
     ChannelTryRead(i64),
     ChannelTryReadResult(i64, i64),
     /// `nb readch` and `nb writech`. Each gives the handle that `TaskAwait` takes.
+    /// Of a list of Futures, or of one.
+    FutureWatch(bool),
+    FutureState,
+    EndCancelled,
+    ChannelIsClosed,
     ChannelStartRead,
     ChannelStartWrite,
     ChannelDepth,
