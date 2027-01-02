@@ -13,6 +13,8 @@ end
 define enum Shape { Empty, Count { n: int } }
 fnc show(Box b): int { return b.value; }
 fnc eat(rebind Box b): int { return b.value; }
+fnc count(rebind Array<int> a): int { return a.size; }
+fnc make(int n): Array<int> { return [1, n]; }
 "#;
 
 /// The record of `main` for each body.
@@ -160,7 +162,7 @@ fn a_refused_write_is_in_the_graph() {
 #[test]
 fn what_the_recorder_does_not_know_has_no_graph() {
     let records = records(&[
-        "let Array<int> xs = [1, 2]; return xs[0];",
+        "let t = (1, 2); return t[0];",
         &format!(
             "let a = new Box(); let int n = 0; {} return n;",
             cleanups_in_cleanups(10)
@@ -717,6 +719,56 @@ fn an_array_is_replaced_once_in_each_round() {
     let count = |wanted: &str| operations.iter().filter(|op| **op == wanted).count();
     assert_eq!(count("Init"), 2, "{record}");
     assert_eq!(count("DropIfOwned"), 1, "{record}");
+}
+
+#[test]
+fn arrays_are_lent_changed_and_walked_over() {
+    let array = "let mut Array<Box> xs = [new Box()]; let int n = 0;";
+    let good = [
+        "let a = new Box(); xs.add(take! a); set n <- show(xs[1]);",
+        "val v = borrow! xs[0]; set n <- show(v); xs.add(new Box());",
+        "for (const x of xs) { set n <- n + show(x); } xs.add(new Box());",
+        "let a = new Box(); for (const x of xs) { set n <- eat(take! a); break; }",
+        "for (borrow! mut x of xs) { set n <- n + x.grow(); } set n <- n + show(xs[0]);",
+        // The array of the inner loop has no name, and there is one in each round.
+        "while n < 9 do for (const x of make(n)) { set n <- n + x; if n > 4 { break; } } done",
+        "while n < 9 do try { for (const x of make(n)) { set n <- n + x; \
+         if n > 4 { throw! new Error(\"e\"); } } } catch (e) { set n <- n + 1; } done",
+    ];
+    let bad = [
+        (
+            "E_MOVED",
+            "let a = new Box(); xs.add(take! a); set n <- show(a);",
+        ),
+        (
+            "E_BORROW",
+            "val v = borrow! xs[0]; xs.add(new Box()); set n <- show(v);",
+        ),
+        ("E_BORROW", "for (const x of xs) { xs.add(new Box()); }"),
+        (
+            "E_BORROW",
+            "let mut Array<int> ys = [1]; ys.add(count(take! ys));",
+        ),
+        (
+            "E_MOVED",
+            "let a = new Box(); for (const x of xs) { set n <- n + eat(take! a); }",
+        ),
+    ];
+    let sources = good
+        .into_iter()
+        .chain(bad.map(|(_, body)| body))
+        .map(|body| format!("{array} {body} return n;"))
+        .collect::<Vec<_>>();
+    let records = records(&sources.iter().map(String::as_str).collect::<Vec<_>>());
+    for record in &records {
+        assert!(record.contains("\"mir\":"), "{record}");
+    }
+    for record in &records[..good.len()] {
+        assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+    }
+    for (record, (code, _)) in records[good.len()..].iter().zip(bad) {
+        assert!(record.contains(&format!("\"code\":\"{code}\"")), "{record}");
+    }
 }
 
 #[test]
