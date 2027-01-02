@@ -7882,6 +7882,82 @@ impl<'d> Checker<'d> {
         }
         Ok(TypedValue::owned(binding.ty, value))
     }
+    /// `take! a.b` and `take! a.b.c`: moves a field out of an object that this
+    /// callable owns. The field of the local that holds it counts as moved, so
+    /// after `take! a.b.c` nothing in `a.b` can be used.
+    fn take_field(
+        &mut self,
+        scope: &mut Scope,
+        place: &Expr,
+    ) -> Result<Option<TypedValue>, String> {
+        let mut names = Vec::new();
+        let mut root = place;
+        while let Expr::Member(receiver, field) = root {
+            names.push(field);
+            root = receiver;
+        }
+        let Expr::Name(name) = root else {
+            return Ok(None);
+        };
+        if names.is_empty() {
+            return Ok(None);
+        }
+        let binding = Self::local(scope, name)?;
+        let mut ty = binding.ty;
+        if !matches!(ty, Ty::Class(_)) {
+            return Ok(None);
+        }
+        let mut value = Value::Local(binding.index);
+        let mut first = None;
+        for name in names.into_iter().rev() {
+            // Only an object that is held by one owner gives up its fields.
+            let Ty::Class(class) = ty else {
+                return Err(error("take requires a local owner place"));
+            };
+            let declaration = &self.declarations.classes[class];
+            let (index, field) = declaration
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, field)| field.name == *name)
+                .ok_or_else(|| error("unknown moved field"))?;
+            if !field.ty.owner()
+                || (self.signature.owner != Some(class)
+                    && !self.opens(field.public, declaration.unit))
+            {
+                return Err(error(
+                    "field move requires exclusive disjoint owner projection",
+                ));
+            }
+            first.get_or_insert((index, &field.name));
+            ty = field.ty;
+            value = Value::Field(class, index, Box::new(value));
+        }
+        let (index, field) = first.expect("a place with a field");
+        if binding.moved_fields.contains(&index) {
+            return Err(error(format!("E_MOVED: field {name}.{field} was moved")));
+        }
+        if binding.access != Access::Own
+            || self.temporary_loans.contains(&binding.index)
+            || self.temporary_exclusive.contains(&binding.index)
+            || self.temporary_field_loans.contains(&(binding.index, index))
+            || scope.values().any(|other| other.borrows(binding.index))
+        {
+            return Err(error(
+                "field move requires exclusive disjoint owner projection",
+            ));
+        }
+        if let Some(audit) = &mut self.audit {
+            audit.unsupported("move of a part outside ownership graph profile");
+        }
+        scope
+            .get_mut(name)
+            .expect("checked binding")
+            .moved_fields
+            .insert(index);
+        self.record_exceptional_ownership(scope);
+        Ok(Some(TypedValue::owned(ty, value)))
+    }
     /// Record that `place` is about to be written or lent for writing.
     fn audit_method_write(&mut self, scope: &Scope, callee: &Expr) {
         if let Expr::Member(receiver, _) = callee {
@@ -9468,47 +9544,8 @@ impl<'d> Checker<'d> {
                             ),
                         ));
                     }
-                    if let Expr::Member(receiver, field) = operand.as_ref()
-                        && let Expr::Name(name) = receiver.as_ref()
-                        && let Ty::Class(class) = Self::local(scope, name)?.ty
-                    {
-                        let fields = &self.declarations.classes[class].fields;
-                        let (index, field) = fields
-                            .iter()
-                            .enumerate()
-                            .find(|(_, f)| f.name == *field)
-                            .ok_or_else(|| error("unknown moved field"))?;
-                        let binding = Self::local(scope, name)?;
-                        if binding.moved_fields.contains(&index) {
-                            return Err(error(format!(
-                                "E_MOVED: field {name}.{} was moved",
-                                field.name
-                            )));
-                        }
-                        if !field.ty.owner()
-                            || (self.signature.owner != Some(class)
-                                && !self.opens(field.public, self.declarations.classes[class].unit))
-                            || binding.access != Access::Own
-                            || self.temporary_loans.contains(&binding.index)
-                            || self.temporary_exclusive.contains(&binding.index)
-                            || self.temporary_field_loans.contains(&(binding.index, index))
-                            || scope.values().any(|other| other.borrows(binding.index))
-                        {
-                            return Err(error(
-                                "field move requires exclusive disjoint owner projection",
-                            ));
-                        }
-                        let ty = field.ty;
-                        let owner = Value::Local(binding.index);
-                        if let Some(audit) = &mut self.audit {
-                            audit.unsupported("move of a part outside ownership graph profile");
-                        }
-                        scope.get_mut(name).unwrap().moved_fields.insert(index);
-                        self.record_exceptional_ownership(scope);
-                        return Ok(TypedValue::owned(
-                            ty,
-                            Value::Field(class, index, Box::new(owner)),
-                        ));
+                    if let Some(value) = self.take_field(scope, operand)? {
+                        return Ok(value);
                     }
                     let Expr::Name(name) = operand.as_ref() else {
                         return Err(error("take requires a local owner place"));
@@ -11804,19 +11841,20 @@ impl<'d> Checker<'d> {
                             continue;
                         }
                         let before = self.temporary_loans.clone();
-                        // A field that was moved out may be set again.
+                        // A field that was moved out may be set again, also while
+                        // other fields are still empty.
                         let empty = self.emptied_field(scope, receiver, name);
-                        if let Some((local, field)) = &empty {
+                        let moved = empty.as_ref().map(|(local, _)| {
                             let binding = scope.get_mut(local).expect("checked binding");
-                            binding.moved_fields.remove(field);
-                        }
+                            std::mem::take(&mut binding.moved_fields)
+                        });
                         let receiver = match self.beside_lent_fields(scope, receiver, name) {
                             Some(object) => object,
                             None => self.expression(scope, receiver)?,
                         };
-                        if let Some((local, field)) = &empty {
+                        if let (Some((local, _)), Some(moved)) = (&empty, moved) {
                             let binding = scope.get_mut(local).expect("checked binding");
-                            binding.moved_fields.insert(*field);
+                            binding.moved_fields = moved;
                         }
                         if matches!(receiver.ty, Ty::Row(_)) {
                             let code = self.set_row_field(scope, receiver, name, value, &before)?;
