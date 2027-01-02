@@ -523,7 +523,11 @@ pub(super) fn emit_descriptors(
     emit_contracts(module, program)?;
     emit_arguments(module, program)?;
     // Why a receive must not run on a hidden copy of its actor, empty if it may.
-    emit_texts(module, "outside", &nominal_frontend::actor_outside(program))?;
+    emit_texts(
+        module,
+        "outside",
+        &crate::nominal_frontend::actor_outside(program),
+    )?;
     mail_schema::emit(module, graph, program)?;
     let mut count = DataDescription::new();
     count.define(
