@@ -48,6 +48,9 @@ pub(crate) struct Builtin {
     pub(crate) name: String,
     /// It changes the object that it is called on.
     pub(crate) writes: bool,
+    /// It is no call, but `new` of a class of this file that has no constructor:
+    /// the field that each argument goes into. The message of an error is none.
+    pub(crate) fields: Option<Vec<Option<String>>>,
 }
 /// The calls of each statement that are built-ins, by written name and number of
 /// arguments. `None` if one of them is not, or is another one.
@@ -139,13 +142,13 @@ pub(crate) struct Flow {
     pub(crate) to: Place,
     pub(crate) from: Range,
     /// How a value that is only a name is passed on.
-    how: How,
+    pub(crate) how: How,
     pub(crate) line: usize,
     pub(crate) column: usize,
     pub(crate) guard: Option<usize>,
 }
 #[derive(Clone, Copy, PartialEq)]
-enum How {
+pub(crate) enum How {
     Move,
     Copy,
     Lend,
@@ -294,10 +297,10 @@ impl Names {
         whole.then_some(last)
     }
     /// How the value of a flow that is not a call comes from a local.
-    pub(crate) fn relation(&self, flow: &Flow) -> &'static str {
-        let named = self.only(flow.from);
+    pub(crate) fn relation(&self, from: Range, how: How) -> &'static str {
+        let named = self.only(from);
         let copies = named.and_then(|local| Some(self.locals[local].found.as_ref()?.copies));
-        match (copies, flow.how) {
+        match (copies, how) {
             (None, _) | (_, How::Part) => "DERIVED_FROM",
             (Some(true), _) | (_, How::Copy) => "COPIED_FROM",
             (_, How::Lend) => "BORROWED_FROM",
@@ -311,11 +314,27 @@ impl Names {
             Place::Through(local, field) => {
                 let local = &self.locals[*local];
                 let found = local.found.as_ref().filter(|found| found.here)?;
-                let field = qualified(&local.module, &found.ty, field);
+                let field = qualified(&local.module, bare_type(&found.ty), field);
                 self.fields.contains(&field).then_some(field)
             }
             _ => None,
         }
+    }
+    /// The fields that `new` of a class in `module` fills, if the source declares
+    /// them all.
+    pub(crate) fn filled(
+        &self,
+        module: &Option<String>,
+        built: &Builtin,
+    ) -> Option<Vec<Option<String>>> {
+        let fields = built.fields.as_ref()?.iter().map(|field| {
+            let Some(field) = field else {
+                return Some(None);
+            };
+            let field = qualified(module, &built.name, field);
+            self.fields.contains(&field).then_some(Some(field))
+        });
+        fields.collect()
     }
     /// What the names are that no local has.
     fn resolve_free(&mut self, program: &Program) {
@@ -555,7 +574,7 @@ impl Parser {
         })
     }
     /// The value in some tokens, without the operator that hands it on.
-    fn handed(&self, tokens: Range, plain: How) -> (Range, How) {
+    pub(super) fn handed(&self, tokens: Range, plain: How) -> (Range, How) {
         let (from, to) = self.bare(tokens);
         let (skip, how) = match self.peek_at(from) {
             "take!" => (1, How::Move),
@@ -838,7 +857,11 @@ impl Declarations {
         let found = self.index_type(ty).map(|name| Found {
             ty: name,
             copies: !ty.owner() || self.copy_sum(ty),
-            here: matches!(ty, Ty::Class(class) if self.classes[class].unit == unit),
+            here: match ty {
+                Ty::Class(class) => self.classes[class].unit == unit,
+                Ty::ErrorClass(class) => self.error_unit(class) == unit,
+                _ => false,
+            },
         });
         let mut known = self.local_types.borrow_mut();
         let entry = known.entry((site, name.to_owned()));
@@ -851,6 +874,7 @@ impl Declarations {
     fn index_type(&self, ty: Ty) -> Option<String> {
         match ty {
             Ty::ActorRef(actor) => Some(format!("ActorRef<{}>", self.actors[actor].name)),
+            Ty::ErrorClass(class) => Some(self.error_name(class).to_owned()),
             Ty::Future(at) | Ty::TaskFuture(at) | Ty::CallFuture(at) => {
                 let result = self.future_types.borrow()[at];
                 Some(format!("Future<{}>", self.index_type(result)?))
@@ -867,6 +891,7 @@ impl Checker<'_> {
             self.calling.found = Some(Builtin {
                 name: name(),
                 writes: false,
+                fields: None,
             });
         }
     }
@@ -903,6 +928,12 @@ impl Checker<'_> {
             receiver.ty,
             Ty::Class(_) | Ty::Shared(_) | Ty::Row(_) | Ty::Interface(_) | Ty::ActorRef(_)
         );
+        // A send is a call of the actor; waiting for its start or end is not.
+        let waits =
+            matches!(receiver.ty, Ty::ActorRef(_)) && matches!(name, "get_done" | "get_ready");
+        if waits {
+            return self.builtin(|| format!("ActorRef.{name}"));
+        }
         if of_sources || self.site.is_none() {
             return;
         }
@@ -953,6 +984,7 @@ impl Checker<'_> {
         let found = built_in.then(|| Builtin {
             name: name.to_owned(),
             writes: false,
+            fields: None,
         });
         self.declarations
             .note_called(site, format!(".{name}"), found);
@@ -973,11 +1005,40 @@ impl Checker<'_> {
             let found = Builtin {
                 name: name.to_owned(),
                 writes: false,
+                fields: None,
             };
             self.declarations
                 .note_called(site, written.to_owned(), Some(found));
         }
     }
+    /// `new` of a class without a constructor puts its arguments into the fields
+    /// that have no value of their own.
+    pub(super) fn note_built(&self, written: &TypeSyntax, ty: Ty, fields: Vec<Option<String>>) {
+        let Some(site) = self.site else {
+            return;
+        };
+        let written = coverage::type_name(written);
+        let class = written.split('<').next().unwrap_or_default();
+        let written = format!("{class}.constructor/{}", fields.len());
+        let declared = match ty {
+            Ty::Class(class) => Some(self.declarations.classes[class].unit),
+            Ty::ErrorClass(class) => Some(self.declarations.error_unit(class)),
+            _ => None,
+        };
+        let here = declared == Some(self.signature.unit);
+        let name = self.declarations.index_type(ty).filter(|_| here);
+        let found = name.map(|name| Builtin {
+            name: bare_type(&name).to_owned(),
+            writes: false,
+            fields: Some(fields),
+        });
+        self.declarations.note_called(site, written, found);
+    }
+}
+
+/// A copy of a generic type without its arguments: the declaration.
+fn bare_type(name: &str) -> &str {
+    name.split('<').next().unwrap_or(name)
 }
 
 impl Declarations {

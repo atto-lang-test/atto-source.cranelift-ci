@@ -431,8 +431,8 @@ pub fnc main(): int {
 fn unsupported_and_wrong_programs_give_no_facts() {
     for (name, source, expected) in [
         (
-            "generic",
-            "fnc first<T>(T a, T b): T { return a; }
+            "channel",
+            "fnc f(Channel<int> c): int { return 0; }
 pub fnc main(): int { return 0; }",
             "E_INDEX_UNSUPPORTED",
         ),
@@ -1107,4 +1107,122 @@ pub susp fnc main(): int { return await both(3, false); }
     for function in ["both/2", "main/0"] {
         assert_eq!(gaps_of(&facts, function), "[]", "{function}");
     }
+}
+
+/// Without a constructor, `new` only puts its arguments into the fields.
+#[test]
+fn new_objects_get_their_fields() {
+    let facts = facts(
+        "fields",
+        "define class Low extends Error as pub val int id; end
+define class Bag<T> as
+  pub val T item;
+  pub let int count = 0;
+  pub val Array<int> many;
+end
+fnc twice(int n): int { return n * 2; }
+fnc pack(int n, String why): Bag<int> {
+  if n == 1 { throw new Low(why, n); }
+  val list = new Array<int>();
+  return new Bag<int>(twice(n), take! list);
+}
+pub fnc main(): int {
+  try { return pack(1, \"one\").item; }
+  catch (Low e) { return e.id; }
+}
+",
+    );
+    assert_eq!(
+        named(&facts, "pack/2"),
+        [
+            "n@0 int param false",
+            "why@0 string param false",
+            "list@0 Array<int> local false",
+            "read n@0 9:6 null",
+            "read why@0 9:29 g0",
+            "read n@0 9:34 g0",
+            "write list@0 10:3 null",
+            "read n@0 11:29 null",
+            "read list@0 11:39 null",
+            "return <- n@0 DERIVED_FROM 11:3 null",
+            "return <- list@0 DERIVED_FROM 11:3 null",
+            "return <- twice/1#return DERIVED_FROM 11:3 null",
+            "write field:Low.id 9:21 g0",
+            "field:Low.id <- n@0 COPIED_FROM 9:21 g0",
+            "twice/1#param0 <- n@0 PASSED_AS 11:23 null",
+            "write field:Bag.item 11:10 null",
+            "field:Bag.item <- twice/1#return RETURNED_FROM 11:10 null",
+            "write field:Bag.many 11:10 null",
+            "field:Bag.many <- list@0 MOVED_FROM 11:10 null",
+        ]
+    );
+    assert_eq!(gaps_of(&facts, "pack/2"), "[]");
+    let main = named(&facts, "main/0");
+    assert!(main.contains(&"e@0 Low local false".into()), "{main:?}");
+    assert!(
+        main.contains(&"read field:Low.id 15:27 null".into()),
+        "{main:?}"
+    );
+}
+
+/// A generic function is one function, whatever it is used with.
+#[test]
+fn generic_functions_have_facts_as_they_are_written() {
+    let facts = facts(
+        "generic",
+        "fnc pick<T>(bool first, T a, T b): T {
+  if first { return a; }
+  return b;
+}
+pub fnc main(): int {
+  val s = pick<String>(true, \"a\", \"b\");
+  return pick<int>(false, 1, s.length);
+}
+",
+    );
+    assert_eq!(
+        named(&facts, "pick/3"),
+        [
+            "first@0 bool param false",
+            "a@0 T param false",
+            "b@0 T param false",
+            "read first@0 2:6 null",
+            "read a@0 2:21 g0",
+            "read b@0 3:10 null",
+            "return <- a@0 DERIVED_FROM 2:14 g0",
+            "return <- b@0 DERIVED_FROM 3:3 null",
+        ]
+    );
+    assert_eq!(
+        calls(&facts),
+        [
+            "main/0 pick/3 EXACT 6:11 null",
+            "main/0 pick/3 EXACT 7:10 null"
+        ]
+    );
+    for function in ["pick/3", "main/0"] {
+        assert_eq!(gaps_of(&facts, function), "[]", "{function}");
+    }
+}
+
+/// To wait for an actor is a built-in, and no call of the actor.
+#[test]
+fn waiting_for_an_actor_is_a_built_in() {
+    let facts = facts(
+        "waiting",
+        "define actor Greeter as
+  receive(ActorMail<int> mail): void { stdio.println(mail.value); }
+end
+pub susp fnc main(): int {
+  val g = spawn Greeter();
+  g.send(4);
+  await g.get_done();
+  return 0;
+}
+",
+    );
+    let calls = calls(&facts);
+    let waiting = "main/0 builtin:ActorRef.get_done EXACT 7:10 null";
+    assert!(calls.iter().any(|call| call == waiting), "{calls:?}");
+    assert_eq!(gaps_of(&facts, "main/0"), "[]");
 }

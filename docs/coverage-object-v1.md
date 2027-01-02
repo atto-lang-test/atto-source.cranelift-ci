@@ -52,12 +52,16 @@ are as above. The map target ends in `-nominal-object`.
 - The statements in `task<T> { ... }` belong to the function that starts the task,
   numbered in the order of the source. They count each time a task reaches them.
   atto-source.rs refuses tasks, so these keys have no counterpart there yet.
+- A generic function or class is one declaration, with the key that it has without
+  its type parameters: `pick/3` for `fnc pick<T>(...)`. The hits of all its copies
+  are added up, and one that is never used has none. atto-source.rs names each copy
+  (`__atto_generic_0_int/3`), and those names change when other code does.
 - Each build also compiles the program without its counters and requires the
   bytes of the ordinary object.
 
 These fail with `E_COVERAGE_UNSUPPORTED`: imports, modules and namespaces;
-channels; `recover`; `match` inside a larger expression; generic declarations; and `mtd` methods outside a class. The last two
-have no agreed site key yet.
+channels; `recover`; `match` inside a larger expression; and `mtd` methods outside a class, which have
+no agreed site key yet.
 
 ## Objects for debugging
 

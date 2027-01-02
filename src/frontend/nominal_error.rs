@@ -221,6 +221,13 @@ impl Parser {
 }
 
 impl Declarations {
+    pub(super) fn error_name(&self, class: usize) -> &str {
+        &self.errors[class].name
+    }
+    /// The file that declares an error class.
+    pub(super) fn error_unit(&self, class: usize) -> usize {
+        self.errors[class].unit
+    }
     /// Names every error class. Their fields come later, because a field can have
     /// the type of an enum.
     pub(super) fn register_errors(&mut self) -> Result<Vec<RawError>, String> {
@@ -410,6 +417,14 @@ impl Checker<'_> {
     /// `new Foo("text", field, ...)`: the message of an Error, then the
     /// fields without a default, inherited ones first. `new Foo()` leaves the
     /// message empty when no field needs a value.
+    /// The field that each argument of `new` goes into. The message is no field.
+    pub(super) fn error_fields(&self, class: usize, arguments: usize) -> Vec<Option<String>> {
+        let fields = self.declarations.errors[class].fields.iter();
+        let given = fields.filter(|field| field.init.is_none());
+        let given: Vec<_> = given.map(|field| Some(field.name.clone())).collect();
+        let message = arguments.saturating_sub(given.len());
+        std::iter::repeat_n(None, message).chain(given).collect()
+    }
     pub(super) fn new_error(
         &mut self,
         scope: &mut Scope,

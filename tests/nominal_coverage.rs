@@ -256,7 +256,7 @@ pub fnc main(): int { return f(1); }
 fn programs_without_a_counter_lowering_are_refused() {
     let main = "pub fnc main(): int { return 0; }";
     for (name, source) in [
-        ("generic", "fnc first<T>(T a, T b): T { return a; }"),
+        ("channel", "fnc f(Channel<int> c): int { return 0; }"),
         (
             "value-match",
             "fnc f(Option<int> o): int { val int x = match o over on Some(v) -> v, on None -> 1, end; return x; }",
@@ -280,4 +280,47 @@ fn programs_without_a_counter_lowering_are_refused() {
         );
         assert!(!dir.0.join("map.json").exists(), "{name}");
     }
+}
+
+/// A generic function or class is one declaration, so the hits of its copies are
+/// added up. One that is never used has no copy and no hits.
+#[test]
+fn the_copies_of_a_generic_declaration_count_together() {
+    let source = "define class Pair<T> as
+  pub val T left;
+  pub val T right;
+  pub pick(bool first): T {
+    if first { return self.left; }
+    return self.right;
+  }
+end
+fnc choose<T>(bool first, T a, T b): T {
+  return new Pair<T>(a, b).pick(first);
+}
+fnc never<T>(T a): T { return a; }
+pub fnc main(): int {
+  val s = choose<String>(false, \"a\", \"bcd\");
+  return choose<int>(true, 1, 2) + choose(false, 4, 5) + s.length;
+}
+";
+    let counts = counted("copies", source);
+    assert_eq!(
+        counts.lines().collect::<Vec<_>>(),
+        [
+            "9",
+            "Pair.pick/1 function 4:7 3",
+            "Pair.pick/1/coverage/4 branch 5:5 2",
+            "Pair.pick/1/g0 branch 5:8 1",
+            "Pair.pick/1/site/0 region 5:5 3",
+            "Pair.pick/1/site/1 region 5:16 1",
+            "Pair.pick/1/site/2 region 6:5 2",
+            "choose/3 function 9:5 3",
+            "choose/3/site/0 region 10:3 3",
+            "main/0 function 13:9 1",
+            "main/0/site/0 region 14:3 1",
+            "main/0/site/1 region 15:3 1",
+            "never/1 function 12:5 0",
+            "never/1/site/0 region 12:24 0",
+        ]
+    );
 }

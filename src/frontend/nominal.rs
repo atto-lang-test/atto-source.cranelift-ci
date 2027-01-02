@@ -8856,8 +8856,10 @@ impl<'d> Checker<'d> {
             }
             Expr::IsError(name, ty) => self.is_error(scope, name, ty)?,
             Expr::Caught(name, ty) => self.caught(scope, name, ty.as_ref())?,
-            Expr::New(ty, arguments) => {
-                let ty = self.declarations.resolve_type(self.signature.unit, ty)?;
+            Expr::New(written, arguments) => {
+                let ty = self
+                    .declarations
+                    .resolve_type(self.signature.unit, written)?;
                 if matches!(ty, Ty::Array(_)) {
                     if !arguments.is_empty() {
                         return Err(error("Array constructor requires no arguments"));
@@ -8878,7 +8880,9 @@ impl<'d> Checker<'d> {
                     ));
                 }
                 if let Ty::ErrorClass(class) = ty {
-                    return self.new_error(scope, class, arguments);
+                    let value = self.new_error(scope, class, arguments)?;
+                    self.note_built(written, ty, self.error_fields(class, arguments.len()));
+                    return Ok(value);
                 }
                 let Ty::Class(class) = ty else {
                     return Err(error("new requires nominal class"));
@@ -8919,6 +8923,9 @@ impl<'d> Checker<'d> {
                 if arguments.len() != expected {
                     return Err(error("constructor arity mismatch"));
                 }
+                let given = fields.iter().filter(|field| field.init.is_none());
+                let given = given.map(|field| Some(field.name.clone())).collect();
+                self.note_built(written, ty, given);
                 let mut actuals = arguments.iter();
                 let mut values = Vec::new();
                 let mutable_mask = fields

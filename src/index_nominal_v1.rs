@@ -206,7 +206,7 @@ fn unit_record(header: &Header<'_>, outcome: &str, diagnostic: &str) -> String {
         false => format!(r#","dependencies":[{}]"#, files.join(",")),
     };
     format!(
-        r#"{{"kind":"unit","schema":"atto-index-facts-v1","unit":{},"source_sha256":"{}","compiler":"atto-source.cranelift","compiler_version":"cranelift-nominal-sites-v6","compiler_git_sha":{},"outcome":"{outcome}","diagnostic":{diagnostic},"precision":"start-pos","lines":{}{dependencies}}}"#,
+        r#"{{"kind":"unit","schema":"atto-index-facts-v1","unit":{},"source_sha256":"{}","compiler":"atto-source.cranelift","compiler_version":"cranelift-nominal-sites-v7","compiler_git_sha":{},"outcome":"{outcome}","diagnostic":{diagnostic},"precision":"start-pos","lines":{}{dependencies}}}"#,
         quoted(header.unit),
         hex_digest(header.source.as_bytes()),
         header.revision.map_or_else(|| "null".into(), quoted),
@@ -319,7 +319,8 @@ fn facts(
     let mut whole: BTreeMap<nominal::Range, (Vec<String>, bool)> = BTreeMap::new();
     let builtins: Vec<_> = (reached.iter())
         .map(|one| {
-            let name = one.builtin.as_ref()?.name.clone();
+            let builtin = one.builtin.as_ref().filter(|one| one.fields.is_none());
+            let name = builtin?.name.clone();
             Some(nominal::CallTarget {
                 kind: "builtin",
                 reached: vec![(None, name)],
@@ -337,6 +338,9 @@ fn facts(
             .filter(|targets| targets.reached.iter().all(|(file, _)| named(file)));
         let reached = functions.or(builtins[at].as_ref());
         let builtin = called.builtin.as_ref().filter(|_| functions.is_none());
+        // Without locals the values of the fields would be missing.
+        let listed = builtin.filter(|_| !inventory.declarations);
+        let filled = listed.and_then(|builtin| names.filled(&call.module, builtin));
         let changed = builtin.filter(|builtin| builtin.writes).map(|_| {
             let object = names.object(call.receiver);
             object.and_then(|place| Some((place_key(place, &call.function)?, place)))
@@ -351,7 +355,7 @@ fn facts(
         calls
             .entry(&call.function)
             .or_default()
-            .push((call, reached, changed));
+            .push((call, reached, changed, filled));
     }
     // The results that a larger value is computed from.
     let results = |value: nominal::Range| -> Vec<String> {
@@ -412,22 +416,24 @@ fn facts(
         };
         if calls
             .iter()
-            .any(|(call, reached, _)| reached.is_some_and(|targets| named(call, targets)))
+            .any(|(call, reached, ..)| reached.is_some_and(|targets| named(call, targets)))
         {
             gaps.push("named-arguments-of-other-files-not-exported");
         }
         // The change of an object that has no name of its own.
-        let unnamed = (calls.iter()).any(|(.., changed)| matches!(changed, Some(None)));
+        let unnamed = (calls.iter()).any(|(_, _, changed, _)| matches!(changed, Some(None)));
         if unnamed && !gaps.contains(&nominal::WRITES) {
             gaps.push(nominal::WRITES);
         }
-        if calls.iter().any(|(_, reached, _)| reached.is_none()) {
+        let unknown =
+            (calls.iter()).any(|(_, reached, _, filled)| reached.is_none() && filled.is_none());
+        if unknown {
             gaps.push("unresolved-calls-not-exported");
         }
         if inventory.declarations
             && calls
                 .iter()
-                .any(|(call, reached, _)| reached.is_some() && call.arity > 0)
+                .any(|(call, reached, ..)| reached.is_some() && call.arity > 0)
         {
             gaps.push("call-argument-reads-not-exported");
         }
@@ -532,24 +538,27 @@ fn facts(
                 guard_key(id, one.guard),
             );
         }
-        for flow in &lists.flows {
-            let Some(to) = place_key(&flow.to, id) else {
-                continue;
-            };
-            let sources: Vec<(String, &str)> = match whole.get(&flow.from) {
+        // What a value that is stored in one place comes from, and how.
+        let origins = |from: nominal::Range, how| -> Vec<(String, &str)> {
+            match whole.get(&from) {
                 Some((targets, true)) => {
                     let results = targets.iter().map(|target| format!("{target}#return"));
                     results.map(|from| (from, "RETURNED_FROM")).collect()
                 }
                 _ => {
-                    let relation = names.relation(flow);
-                    let locals = read_keys(flow.from).into_iter();
-                    let parts = parts(flow.from).into_iter();
+                    let relation = names.relation(from, how);
+                    let locals = read_keys(from).into_iter();
+                    let parts = parts(from).into_iter();
                     let parts = parts.map(|from| (from, "DERIVED_FROM"));
                     locals.map(|from| (from, relation)).chain(parts).collect()
                 }
+            }
+        };
+        for flow in &lists.flows {
+            let Some(to) = place_key(&flow.to, id) else {
+                continue;
             };
-            for (from, relation) in sources {
+            for (from, relation) in origins(flow.from, flow.how) {
                 record!(
                     r#"{{"kind":"flow","fn":{},"dst":{},"src":{},"rel":"{relation}","line":{},"col":{},"guard":{}}}"#,
                     quoted(id),
@@ -561,8 +570,28 @@ fn facts(
                 );
             }
         }
-        for (call, targets, changed) in calls {
+        for (call, targets, changed, filled) in calls {
             let Some(targets) = targets else {
+                // A new object without a constructor gets its fields here.
+                let guard = guard_key(id, call.guard);
+                let (line, column) = (call.line, call.column);
+                for (field, &(from, how)) in filled.iter().flatten().zip(&call.values) {
+                    let Some(field) = field else {
+                        continue;
+                    };
+                    let field = quoted(&format!("field:{field}"));
+                    record!(
+                        r#"{{"kind":"field_ref","field":{field},"fn":{},"access":"write","line":{line},"col":{column},"guard":{guard}}}"#,
+                        quoted(id),
+                    );
+                    for (from, relation) in origins(from, how) {
+                        record!(
+                            r#"{{"kind":"flow","fn":{},"dst":{field},"src":{},"rel":"{relation}","line":{line},"col":{column},"guard":{guard}}}"#,
+                            quoted(id),
+                            quoted(&from),
+                        );
+                    }
+                }
                 continue;
             };
             let arguments = call.args.iter().map(|(tokens, label)| {

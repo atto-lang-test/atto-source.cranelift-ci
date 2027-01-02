@@ -85,6 +85,10 @@ pub(crate) struct CoverCall {
     pub(crate) receiver: names::Range,
     /// The tokens of each argument, and the name of a named one.
     pub(crate) args: Vec<(names::Range, Option<String>)>,
+    /// The values of the arguments, and how each is passed on if it is only a name.
+    pub(crate) values: Vec<(names::Range, names::How)>,
+    /// The module that it is in.
+    pub(crate) module: Option<String>,
 }
 
 /// What a source can do besides failing, so that an object for debugging only
@@ -431,6 +435,10 @@ impl Parser {
     pub(super) fn cover_call(&mut self, start: usize, token: usize, written: String, arity: usize) {
         let end = self.at;
         let awaited = start > 0 && self.peek_at(start - 1) == "await";
+        let arguments = self.cover.as_ref().map_or(&[][..], |plan| &plan.arguments);
+        let values = arguments.iter();
+        let values = values.map(|(one, _)| self.handed(*one, names::How::Move));
+        let values: Vec<_> = values.collect();
         // A field initializer is in no function.
         if let Some(plan) = self.cover.as_mut()
             && plan.current.is_some()
@@ -448,6 +456,8 @@ impl Parser {
                 awaited,
                 receiver: (start, token),
                 args: std::mem::take(&mut plan.arguments),
+                values,
+                module: plan.module.clone(),
             });
         }
     }
