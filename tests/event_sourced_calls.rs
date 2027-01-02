@@ -33,6 +33,10 @@ import module transaction from std.distributed.transaction;
 
 /// Checks `main` with `bank` in the same package. Returns the errors.
 fn check(bank: &str, imports: &str, main: &str) -> Result<(), String> {
+    compile("check-nominal-source-v1", bank, imports, main).map(|_| ())
+}
+
+fn compile(mode: &str, bank: &str, imports: &str, main: &str) -> Result<Vec<u8>, String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let folder: PathBuf =
@@ -49,13 +53,17 @@ fn check(bank: &str, imports: &str, main: &str) -> Result<(), String> {
         &format!("{imports}pub susp fnc main(): int {{ {main} }}\n"),
     );
     let output = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
-        .arg("check-nominal-source-v1")
+        .arg(mode)
         .arg(folder.join("main.atto"))
         .output()
         .expect("run compiler");
     std::fs::remove_dir_all(&folder).expect("remove folder");
     let errors = String::from_utf8_lossy(&output.stderr).into_owned();
-    output.status.success().then_some(()).ok_or(errors)
+    output
+        .status
+        .success()
+        .then_some(output.stdout)
+        .ok_or(errors)
 }
 fn refused(bank: &str, main: &str, message: &str) {
     let error = check(bank, IMPORTS, main).expect_err(main);
@@ -153,22 +161,25 @@ fn a_mistake_in_the_actor_is_shown_with_its_file() {
     );
 }
 
-/// It is checked completely, and then refused with a reason instead of a link error.
+/// The runtime of atto-source.llvm finds the actors in the object of the program.
 #[test]
-fn a_program_cannot_run_here_yet() {
-    let source = std::env::temp_dir().join(format!("atto-actor-run-{}.atto", std::process::id()));
-    let program = "import module transaction from std.distributed.transaction;\n\
-         pub susp fnc main(): int { const r = await transaction.commit(\"a\", []); return 1; }\n";
-    std::fs::write(&source, program).expect("write");
-    let output = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
-        .arg("emit-hosted-nominal-object-v1")
-        .arg(&source)
-        .output()
-        .expect("run compiler");
-    std::fs::remove_file(&source).expect("remove");
-    assert!(!output.status.success() && output.stdout.is_empty());
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("E_EVENT_SOURCED_CALL: only"), "{error}");
+fn the_object_of_a_program_has_its_actors() {
+    let has = |object: &[u8], text: &str| {
+        let text = text.as_bytes();
+        object.windows(text.len()).any(|found| found == text)
+    };
+    let mode = "emit-hosted-nominal-object-v1";
+    let sent = r#"const r = await transaction.submit("open", BankAccount.ref_for("a").command(BankCommand.Close)); return 1;"#;
+    let object = compile(mode, BANK, IMPORTS, sent).unwrap();
+    assert!(has(&object, "atto_event_sourced_programs_v1"));
+    assert!(has(&object, "atto_actor0.atto_event_sourced_decide"));
+    assert!(has(&object, "demo.bank"));
+    let object = compile(mode, BANK, "", "return 1;").unwrap();
+    assert!(!has(&object, "atto_event_sourced") && !has(&object, "demo.bank"));
+    // Without an actor, there is nothing to send to, but the program still starts.
+    let imports = "import module transaction from std.distributed.transaction;\n";
+    let sent = r#"const r = await transaction.commit("a", []); return 1;"#;
+    assert!(compile(mode, BANK, imports, sent).is_ok());
 }
 
 /// Only the library file can send the text of a command to the runtime.
