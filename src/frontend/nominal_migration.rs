@@ -314,7 +314,7 @@ impl Declarations {
             text: format!("{}:{}", slot.name, self.contract_type(slot.ty)),
             cells: match self.state_arrays(slot.ty) {
                 Ok(arrays @ 1..) => arrays,
-                _ => self.enum_cells(slot.ty).map_or(1, <[Ty]>::len),
+                _ => self.state_cells(slot.ty).map_or(1, |cells| cells.len()),
             },
             default,
         }
@@ -401,7 +401,8 @@ impl Checker<'_> {
                 .filter(|from| !dropped[*from]);
             if let Some(from) = carried {
                 read[from] = true;
-                let cells = self.declarations.enum_cells(slot.ty).map_or(1, <[Ty]>::len);
+                let cells = self.declarations.state_cells(slot.ty);
+                let cells = cells.map_or(1, |cells| cells.len());
                 for cell in 0..cells {
                     let value = Value::Cli(CliOp::MailStateGet(source[from].cell + cell), vec![]);
                     let write = CliOp::MailStateSet(slot.cell + cell);
