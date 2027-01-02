@@ -4951,7 +4951,7 @@ impl Declarations {
             }
         }
         if !ty.args.is_empty() {
-            return Err(error("generic type has no nominal lowering"));
+            return Err(error(format!("E_TYPE: the compiler cannot build {} with type arguments here", ty.name.join("."))));
         }
         // A resolved type argument was checked where it was written.
         let mut unit = unit;
@@ -6498,7 +6498,11 @@ impl Declarations {
                     checker.receiver_effects = Some(ReceiverEffects::default());
                 }
                 let checked = checker.callable(&mut None).map(drop);
-                makes_lambda.set(makes_lambda.get() | !checker.lambdas.is_empty());
+                // A lambda that could not keep what it uses may do so once its
+                // callee is known to keep the lambda.
+                let refused = matches!(&checked, Err(why) if why.contains("E_CAPTURE"));
+                let makes = refused || !checker.lambdas.is_empty();
+                makes_lambda.set(makes_lambda.get() | makes);
                 checked
             };
             let lent = checks(HashSet::new());
