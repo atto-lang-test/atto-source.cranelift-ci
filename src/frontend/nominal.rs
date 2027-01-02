@@ -2104,11 +2104,15 @@ impl Parser {
                 let body = self.statements(&[end], depth + 1)?;
                 self.cover_close();
                 self.need(end)?;
-                let mut loop_body = vec![Stmt::If(
-                    Expr::Prefix("!".into(), Box::new(condition)),
-                    vec![Stmt::Break],
-                    Vec::new(),
-                )];
+                let mut loop_body = Vec::new();
+                // `while true` only ends with break or return, as `loop` does.
+                if !matches!(condition, Expr::Bool(true)) {
+                    loop_body.push(Stmt::If(
+                        Expr::Prefix("!".into(), Box::new(condition)),
+                        vec![Stmt::Break],
+                        Vec::new(),
+                    ));
+                }
                 loop_body.extend(body);
                 Stmt::Loop(loop_body)
             } else if self.eat("loop") {
