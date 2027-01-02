@@ -408,7 +408,7 @@ fnc taken(rebind Outer o): int {{
   return match take! o.step.item over on Some(c) -> keep(take! c), on None -> 100 end;
 }}
 pub fnc main(): int {{
-  let Outer o = new Outer();
+  val Outer o = new Outer();
   let int sum = o.step.n;
   match take! o.step.item over on Some(c) -> {{ set sum <- sum + keep(take! c); }} on None -> {{ return 200; }} end
   set sum <- sum + o.other.n;
@@ -440,7 +440,8 @@ fn a_field_of_a_field_is_taken_once_and_only_from_an_owner() {
         "fnc f(rebind Outer o): int { return take! o.step.n; }",
     ] {
         let source = format!("{NESTED}{body} pub fnc main(): int {{ return f(new Outer()); }}");
-        assert!(compile(&source).is_err(), "accepted: {body}");
+        let error = compile(&source).expect_err(body);
+        assert!(error.contains("field move requires"), "{body}: {error}");
     }
 }
 
@@ -450,7 +451,7 @@ fn several_taken_fields_can_be_set_again_one_by_one() {
         "{NESTED}
 fnc size(Outer o): int {{ return o.step.n + o.other.n; }}
 pub fnc main(): int {{
-  let Outer o = new Outer();
+  val Outer o = new Outer();
   val a = take! o.step;
   val b = take! o.other;
   set o.step <- new Step();
@@ -466,8 +467,9 @@ pub fnc main(): int {{
         let source = format!(
             "{NESTED}
 fnc size(Outer o): int {{ return o.step.n + o.other.n; }}
-pub fnc main(): int {{ let Outer o = new Outer(); {body} }}"
+pub fnc main(): int {{ val Outer o = new Outer(); {body} }}"
         );
-        assert!(compile(&source).is_err(), "accepted: {body}");
+        let error = compile(&source).expect_err(body);
+        assert!(!error.contains("E_MUTABILITY"), "{body}: {error}");
     }
 }
