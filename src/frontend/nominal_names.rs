@@ -177,20 +177,18 @@ pub(crate) struct Names {
     /// The declared fields, as `Owner.field`.
     pub(crate) fields: HashSet<String>,
     scope: Vec<(String, Bound)>,
-    /// Around the current token, how many state accesses have a `return` of
-    /// their own.
-    inner: usize,
-    /// The value of the last such `return`.
-    answer: Option<Range>,
-    /// Statements in a state access. Only its `return` goes into the value
-    /// around it.
+    /// The state accesses and tasks around the current token, each with the
+    /// values that its own `return`s give.
+    answers: Vec<Vec<Range>>,
+    /// Statements in a state access or a task. Only what it returns goes into
+    /// the value around it.
     inside: Vec<Range>,
     /// What is read, in the order of the tokens. Filled by `resolve`.
     read: Vec<usize>,
 }
 
 /// What to put back when the parser reads the same tokens again.
-pub(super) struct NamesMark([usize; 9]);
+pub(super) struct NamesMark([usize; 10]);
 
 impl Names {
     pub(super) fn mark(&self) -> NamesMark {
@@ -200,10 +198,11 @@ impl Names {
             self.flows.len(),
             self.missing.len(),
             self.scope.len(),
-            self.inner,
+            self.answers.len(),
             self.inside.len(),
             self.members.len(),
             self.free.len(),
+            self.answers.last().map_or(0, Vec::len),
         ])
     }
     pub(super) fn rewind(&mut self, NamesMark(mark): &NamesMark) {
@@ -212,7 +211,10 @@ impl Names {
         self.flows.truncate(mark[2]);
         self.missing.truncate(mark[3]);
         self.scope.truncate(mark[4]);
-        self.inner = mark[5];
+        self.answers.truncate(mark[5]);
+        if let Some(answers) = self.answers.last_mut() {
+            answers.truncate(mark[9]);
+        }
         self.inside.truncate(mark[6]);
         self.members.truncate(mark[7]);
         self.free.truncate(mark[8]);
@@ -264,8 +266,8 @@ impl Names {
             })
             .map(|one| &one.place)
     }
-    /// Whether a part of a value takes part in it. A state block in it does not:
-    /// only what it returns does.
+    /// Whether a part of a value takes part in it. A state block or a
+    /// task in it does not: only what it returns does.
     pub(crate) fn counts(&self, (from, to): Range, part: Range) -> bool {
         let mut inside = self.inside.iter();
         part.1 <= to
@@ -499,7 +501,7 @@ impl Plan {
         mail: bool,
     ) {
         self.names.leave();
-        self.names.inner = 0;
+        self.names.answers.clear();
         if self.declarations || !self.files.is_empty() {
             return;
         }
@@ -767,10 +769,9 @@ impl Parser {
         let (from, how) = self.handed((value, self.at), How::Move);
         let whole = (value, self.at);
         if let Some(plan) = self.naming() {
-            if plan.names.inner == 0 {
-                plan.flows(Place::Result, head, from, how);
-            } else {
-                plan.names.answer = Some(whole);
+            match plan.names.answers.last_mut() {
+                Some(answers) => answers.push(whole),
+                None => plan.flows(Place::Result, head, from, how),
             }
         }
     }
@@ -778,8 +779,7 @@ impl Parser {
     pub(super) fn names_state(&mut self, name: &str) {
         if let Some(plan) = self.naming() {
             plan.names.scope.push((name.to_owned(), Bound::State));
-            plan.names.inner += 1;
-            plan.names.answer = None;
+            plan.names.answers.push(Vec::new());
         }
     }
     /// The access ends here. Its statements began at `block`, if it has any.
@@ -787,11 +787,21 @@ impl Parser {
         self.names_end(scope);
         let end = self.at;
         if let Some(plan) = self.naming() {
-            plan.names.inner = plan.names.inner.saturating_sub(1);
-            if let Some(start) = block {
-                let (from, to) = plan.names.answer.take().unwrap_or((end, end));
-                plan.names.inside.extend([(start, from), (to, end)]);
+            let answers = plan.names.answers.pop().unwrap_or_default();
+            if let Some(mut start) = block {
+                for (from, to) in answers {
+                    plan.names.inside.push((start, from));
+                    start = to;
+                }
+                plan.names.inside.push((start, end));
             }
+        }
+    }
+    /// The body of a `task<T> { ... }` begins. What it returns is the result of
+    /// the task, and not of the function around it.
+    pub(super) fn names_task(&mut self) {
+        if let Some(plan) = self.naming() {
+            plan.names.answers.push(Vec::new());
         }
     }
     /// The arms of `test ? a : b` have no guards.
@@ -841,6 +851,10 @@ impl Declarations {
     fn index_type(&self, ty: Ty) -> Option<String> {
         match ty {
             Ty::ActorRef(actor) => Some(format!("ActorRef<{}>", self.actors[actor].name)),
+            Ty::Future(at) | Ty::TaskFuture(at) | Ty::CallFuture(at) => {
+                let result = self.future_types.borrow()[at];
+                Some(format!("Future<{}>", self.index_type(result)?))
+            }
             _ => self.written(ty).map(|ty| coverage::type_name(&ty)),
         }
     }

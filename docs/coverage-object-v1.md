@@ -49,11 +49,14 @@ are as above. The map target ends in `-nominal-object`.
   `finally` or `defer` as `cleanup` each time it runs. Their sites are at the
   `try` or `defer`, as in atto-source.rs. When a `try` has more than one
   `catch`, each is at its own.
+- The statements in `task<T> { ... }` belong to the function that starts the task,
+  numbered in the order of the source. They count each time a task reaches them.
+  atto-source.rs refuses tasks, so these keys have no counterpart there yet.
 - Each build also compiles the program without its counters and requires the
   bytes of the ordinary object.
 
-These fail with `E_COVERAGE_UNSUPPORTED`: imports, modules and namespaces; tasks
-and channels; `recover`; `match` inside a larger expression; generic declarations; and `mtd` methods outside a class. The last two
+These fail with `E_COVERAGE_UNSUPPORTED`: imports, modules and namespaces;
+channels; `recover`; `match` inside a larger expression; generic declarations; and `mtd` methods outside a class. The last two
 have no agreed site key yet.
 
 ## Objects for debugging
@@ -96,5 +99,7 @@ neither does output. Only an object of a source with `await` refers to this func
 `orescranelift --instrument-capabilities` prints the capability manifest.
 Coverage is level L1: the backend has no error or cleanup hooks, which L2 needs.
 So is the debugger: spawns, sends and failures of actors name their statement, but
-receives, restarts and ends do not. There are no events for a `throw!` or
-`raise!` in `main`, and none for suspend or resume.
+receives, restarts and ends do not. Going on after a failure, waiting and going on
+after a wait name theirs too. There are no events for a `throw!` or `raise!` in
+`main`, and none for the waits of a task. When an awaited task fails, the failure
+names the `await`, with the reason `other`.

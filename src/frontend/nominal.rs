@@ -1284,9 +1284,12 @@ impl Parser {
             self.need("<")?;
             let result = self.ty(0)?;
             self.need(">")?;
+            let (names, block) = (self.names_begin(), self.at);
+            self.names_task();
             self.need("{")?;
             let body = self.statements(&["}"], depth + 1)?;
             self.need("}")?;
+            self.names_state_end(names, Some(block));
             Expr::Task(result, body)
         } else if self.eat("try") {
             if self.eat("writech") {

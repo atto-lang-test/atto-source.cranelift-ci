@@ -1045,3 +1045,66 @@ pub fnc main(): int { return apply(twice, 3) + shade(Color.Blue) + local(1); }
         r#"["unresolved-calls-not-exported"]"#
     );
 }
+
+/// The statements of a task are in the function that starts it. What they return
+/// is the result of the task, and the function gets that with `await`.
+#[test]
+fn tasks_and_awaited_calls() {
+    let facts = facts(
+        "tasks",
+        "susp fnc twice(int n): int { return n * 2; }
+susp fnc both(int a, bool quick): int {
+  val task_result = task<int> {
+    val b = a + 1;
+    if quick { return b; }
+    return await twice(b);
+  };
+  val later = twice(a);
+  val got = await twice(await later);
+  return got + await task_result;
+}
+pub susp fnc main(): int { return await both(3, false); }
+",
+    );
+    assert_eq!(
+        named(&facts, "both/2"),
+        [
+            "a@0 int param false",
+            "quick@0 bool param false",
+            "b@0 int local false",
+            "task_result@0 Future<int> local false",
+            "later@0 Future<int> local false",
+            "got@0 int local false",
+            "read a@0 4:13 null",
+            "write b@0 4:5 null",
+            "read quick@0 5:8 null",
+            "read b@0 5:23 g0",
+            "read b@0 6:24 null",
+            "write task_result@0 3:3 null",
+            "read a@0 8:21 null",
+            "write later@0 8:3 null",
+            "read later@0 9:31 null",
+            "write got@0 9:3 null",
+            "read got@0 10:10 null",
+            "read task_result@0 10:22 null",
+            "b@0 <- a@0 DERIVED_FROM 4:5 null",
+            "task_result@0 <- b@0 DERIVED_FROM 3:3 null",
+            "task_result@0 <- twice/1#return DERIVED_FROM 3:3 null",
+            "later@0 <- a@0 DERIVED_FROM 8:3 null",
+            "later@0 <- twice/1#return DERIVED_FROM 8:3 null",
+            "got@0 <- twice/1#return RETURNED_FROM 9:3 null",
+            "return <- got@0 DERIVED_FROM 10:3 null",
+            "return <- task_result@0 DERIVED_FROM 10:3 null",
+            "twice/1#param0 <- b@0 PASSED_AS 6:18 null",
+            "twice/1#param0 <- a@0 PASSED_AS 8:15 null",
+            "twice/1#param0 <- later@0 PASSED_DERIVED 9:19 null",
+        ]
+    );
+    assert_eq!(
+        named(&facts, "main/0"),
+        ["return <- both/2#return RETURNED_FROM 12:28 null"]
+    );
+    for function in ["both/2", "main/0"] {
+        assert_eq!(gaps_of(&facts, function), "[]", "{function}");
+    }
+}

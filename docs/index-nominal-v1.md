@@ -66,6 +66,12 @@ array and the subject, and the `x` of `defer (|int x| -> ...)(v)` from `v`;
 atto-source.rs has no record for that, or for the `e` of `catch (e)`. It also puts the
 subject of a `match` under the guard of that match, although it is read before.
 
+**Tasks and suspending calls.** What a `task<T> { ... }` returns goes into the
+task, a `Future<T>`, as `DERIVED_FROM`, and never into `#return` of the function
+around it. `await f(x)` is `RETURNED_FROM` the result of `f`. Without the `await` the
+value is a future, which is `DERIVED_FROM` that result and the arguments. So is the
+value of an `await` of a local from that local.
+
 A function is `full` when nothing is missing. Otherwise its `gaps` say what is:
 
 | Gap | Not in the facts |
@@ -81,7 +87,7 @@ A function is `full` when nothing is missing. Otherwise its `gaps` say what is:
 | `match arms are guarded by the subject only` | which arm a record is in |
 
 `--index-nominal-facts-v1` reads one closed source. It refuses programs with
-tasks, channels, imports, namespaces, modules, generic declarations or a `match` inside an expression with `E_INDEX_UNSUPPORTED`, as
+channels, imports, namespaces, modules, generic declarations or a `match` inside an expression with `E_INDEX_UNSUPPORTED`, as
 coverage objects do. The command in the next section accepts them.
 `--index-facts-v1` is unchanged: it covers closed `int` and `bool` programs,
 without positions.
@@ -108,7 +114,7 @@ The facts are those of `--index-nominal-facts-v1`, and also cover:
   are not listed either, and a call into one is one of a built-in.
 - **Files without `main`**, which others import.
 - **Modules.** `twice` in `module text` is `text.twice/1`.
-- **Statements that have no counter yet**: tasks, channels, lambdas, generic
+- **Statements that have no counter yet**: channels, lambdas, generic
   declarations, methods outside their class, and `match` in an expression. A
   source with one of these has functions, parameters and calls, but no `site` and
   `guard` records. Every function then has the gap

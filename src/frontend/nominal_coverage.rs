@@ -79,6 +79,8 @@ pub(crate) struct CoverCall {
     pub(crate) column: usize,
     pub(crate) guard: Option<usize>,
     pub(crate) tokens: names::Range,
+    /// An `await` is right before them.
+    pub(crate) awaited: bool,
     /// The tokens before the dot of a method call.
     pub(crate) receiver: names::Range,
     /// The tokens of each argument, and the name of a named one.
@@ -115,7 +117,6 @@ pub(crate) struct Inventory {
 
 /// Words with no facts and no counters yet. A source that uses one is refused.
 const REFUSED: &[&str] = &[
-    "task",
     "select",
     "readch",
     "writech",
@@ -426,6 +427,7 @@ impl Parser {
     /// A call that begins at `start` and ends here, and is reported at `token`.
     pub(super) fn cover_call(&mut self, start: usize, token: usize, written: String, arity: usize) {
         let end = self.at;
+        let awaited = start > 0 && self.peek_at(start - 1) == "await";
         // A field initializer is in no function.
         if let Some(plan) = self.cover.as_mut()
             && plan.current.is_some()
@@ -440,6 +442,7 @@ impl Parser {
                 column,
                 guard: plan.open.last().map(|&open| plan.guards[open].number),
                 tokens: (start, end),
+                awaited,
                 receiver: (start, token),
                 args: std::mem::take(&mut plan.arguments),
             });
@@ -888,6 +891,8 @@ pub(crate) struct CallTarget {
     pub(crate) kind: &'static str,
     /// More than one for an interface method.
     pub(crate) reached: Vec<(Option<PathBuf>, String)>,
+    /// It suspends, so that the call itself is a future of the result.
+    pub(crate) waits: bool,
 }
 
 impl Inventory {
@@ -957,7 +962,12 @@ pub(crate) fn resolved_calls(
     let own = HashMap::new();
     let written_as = |(_, key): &(Option<PathBuf>, String)| call_name(key, &own);
     let target = |reach: purity::Reach| {
+        let waits = matches!(reach, purity::Reach::Suspending(_));
         let (kind, written, mut reached) = match reach {
+            purity::Reach::Suspending(target) => {
+                let key = names.get(target).cloned().flatten()?;
+                ("call", written_as(&key), vec![key])
+            }
             purity::Reach::Functions(targets) => {
                 let keys: Option<Vec<_>> = targets
                     .iter()
@@ -986,7 +996,12 @@ pub(crate) fn resolved_calls(
             }
         };
         reached.sort_unstable();
-        Some((written, CallTarget { kind, reached }))
+        let target = CallTarget {
+            kind,
+            reached,
+            waits,
+        };
+        Some((written, target))
     };
     let mut reached: HashMap<(usize, String), Vec<CallTarget>> = HashMap::new();
     // An actor member is in the program once for each call of it.
