@@ -57,6 +57,8 @@ pub(super) fn mailed(body: &[Instruction]) -> Mailed {
 pub(super) enum Reach {
     /// The function, or each implementation of an interface method.
     Functions(Vec<usize>),
+    /// A suspending function: the result comes with the `await` of the call.
+    Suspending(usize),
     /// An actor member, which has no function of its own: its entry site.
     Member(u32),
     /// A general actor, as an index of `Program::mail_actors`.
@@ -199,8 +201,7 @@ impl<'a> Effects<'a> {
             | Value::ProductIndex(_, _, left, right)
             | Value::ArrayGet(left, right)
             | Value::Row(left, right)
-            | Value::ArrayGetCopy(_, left, right)
-            | Value::SumUnwrapOr(_, left, right) => {
+            | Value::ArrayGetCopy(_, left, right) => {
                 self.value(left);
                 self.value(right);
             }
@@ -216,6 +217,9 @@ impl<'a> Effects<'a> {
                 self.value(replacement);
             }
             Value::New(_, _, fields) | Value::ArrayNew(fields) | Value::Product(_, fields) => {
+                if let Some(function) = held::target(value) {
+                    self.placed.push((self.site, Reach::Suspending(function)));
+                }
                 self.values(fields);
             }
             Value::Call(function, args) | Value::CallOrdered(function, args, _) => {
@@ -339,11 +343,15 @@ impl<'a> Effects<'a> {
             Value::SuspCall(function, args) => {
                 self.mark("suspending call");
                 self.calls.insert(*function);
+                self.placed.push((self.site, Reach::Suspending(*function)));
                 self.values(args);
             }
             Value::TrapCall(_, _, value) | Value::TrapFlat(_, value) => self.value(value),
             Value::HeldAwait(future, _, calls) => {
                 self.mark("await");
+                if calls.is_empty() {
+                    self.mark("unresolved interface dispatch");
+                }
                 self.calls
                     .extend(calls.iter().map(|(_, function, _)| *function));
                 self.value(future);
@@ -425,7 +433,11 @@ fn actor_cli(op: CliOp) -> bool {
             CliOp::Bytes(..)
                 | CliOp::ByteOptionSet(_)
                 | CliOp::Nio(
-                    NioOp::Sleep | NioOp::ThreadJoin(_) | NioOp::ReadText | NioOp::WriteText
+                    NioOp::Sleep
+                        | NioOp::ThreadJoin(_)
+                        | NioOp::ReadText
+                        | NioOp::WriteText
+                        | NioOp::DurableCall
                 )
                 | CliOp::ThreadCreate(..)
                 | CliOp::ThreadRun
