@@ -14,6 +14,8 @@ struct Effects<'a> {
     /// First operation that needs the scheduler, which a native thread has not.
     scheduled: Option<&'static str>,
     calls: BTreeSet<usize>,
+    /// The calls made while critical code holds the state of an actor.
+    guarded_calls: BTreeSet<usize>,
     dispatched: BTreeSet<usize>,
     conditionals: Vec<&'a Value>,
     /// The counter in front of the current instruction.
@@ -55,6 +57,8 @@ pub(super) fn mailed(body: &[Instruction]) -> Mailed {
 pub(super) enum Reach {
     /// The function, or each implementation of an interface method.
     Functions(Vec<usize>),
+    /// A suspending function: the result comes with the `await` of the call.
+    Suspending(usize),
     /// An actor member, which has no function of its own: its entry site.
     Member(u32),
     /// A general actor, as an index of `Program::mail_actors`.
@@ -213,6 +217,9 @@ impl<'a> Effects<'a> {
                 self.value(replacement);
             }
             Value::New(_, _, fields) | Value::ArrayNew(fields) | Value::Product(_, fields) => {
+                if let Some(function) = held::target(value) {
+                    self.placed.push((self.site, Reach::Suspending(function)));
+                }
                 self.values(fields);
             }
             Value::Call(function, args) | Value::CallOrdered(function, args, _) => {
@@ -336,6 +343,7 @@ impl<'a> Effects<'a> {
             Value::SuspCall(function, args) => {
                 self.mark("suspending call");
                 self.calls.insert(*function);
+                self.placed.push((self.site, Reach::Suspending(*function)));
                 self.values(args);
             }
             Value::TrapCall(_, _, value) | Value::TrapFlat(_, value) => self.value(value),
@@ -369,7 +377,10 @@ impl<'a> Effects<'a> {
             }
             Value::StateGuard(body, result) => {
                 self.mark_inside("ambient actor state access");
+                let outside = std::mem::take(&mut self.calls);
                 self.block(body, result);
+                self.guarded_calls.extend(&self.calls);
+                self.calls.extend(outside);
             }
             Value::ActorInline(body, result) => {
                 if let Some(entry) = body.iter().find_map(cover) {
@@ -568,6 +579,68 @@ pub(super) fn dispatched(function: &Function) -> BTreeSet<usize> {
     let mut summary = Effects::default();
     summary.statements(&function.body);
     summary.dispatched
+}
+
+/// Marks every function that starts tasks, or gets one from a call, because its
+/// scope ends them. An ordinary function has no scope: what it starts belongs to
+/// the suspending function that called it, so there has to be one.
+pub(super) fn task_scopes(
+    declarations: &Declarations,
+    functions: &mut [Function],
+    tasks: &mut [TaskSignature],
+    entry: Option<usize>,
+) -> Result<(), String> {
+    fn effects(body: &[Instruction]) -> (BTreeSet<usize>, BTreeSet<usize>) {
+        let mut summary = Effects::default();
+        summary.statements(body);
+        (summary.calls, summary.guarded_calls)
+    }
+    let summaries: Vec<_> = functions.iter().map(|f| effects(&f.body)).collect();
+    let gives = |functions: &[Function], callee: usize| {
+        let callee = &functions[callee];
+        callee.spawns_tasks && (!callee.suspends || callee.gives_task)
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (index, (calls, _)) in summaries.iter().enumerate() {
+            if !functions[index].spawns_tasks && calls.iter().any(|c| gives(functions, *c)) {
+                functions[index].spawns_tasks = true;
+                changed = true;
+            }
+        }
+    }
+    let refused = |name: &str, place: &str| {
+        error(format!(
+            "E_TASK_HOST: {name} starts a task, or calls a function that does, {place}"
+        ))
+    };
+    let starts = |functions: &[Function], callee: &usize| {
+        !functions[*callee].suspends && functions[*callee].spawns_tasks
+    };
+    const ORDINARY: &str = "but nothing here can wait for it; make it a susp function";
+    const CRITICAL: &str = "inside critical code; start it before or after";
+    for (index, (_, guarded)) in summaries.iter().enumerate() {
+        let function = &functions[index];
+        let name = || declarations.callable_name(index);
+        if !function.suspends
+            && function.spawns_tasks
+            && (Some(index) == entry || function.routine || function.actor.is_some())
+        {
+            return Err(refused(name(), ORDINARY));
+        }
+        if guarded.iter().any(|callee| starts(functions, callee)) {
+            return Err(refused(name(), CRITICAL));
+        }
+    }
+    for task in tasks {
+        let (calls, guarded) = effects(&task.function.body);
+        if guarded.iter().any(|callee| starts(functions, callee)) {
+            return Err(refused("a task or receive", CRITICAL));
+        }
+        task.function.spawns_tasks |= calls.iter().any(|callee| gives(functions, *callee));
+    }
+    Ok(())
 }
 
 pub(super) fn check(

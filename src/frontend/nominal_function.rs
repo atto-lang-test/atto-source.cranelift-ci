@@ -514,6 +514,7 @@ impl FunctionType {
             routine: false,
             suspends: true,
             spawns_tasks: false,
+            gives_task: false,
             actor: None,
             result: self.result,
             parameters: local_types.len(),
@@ -671,6 +672,7 @@ impl Checker<'_> {
                 "E_FUNCTION_TYPE: {name} is a routine, and a function value cannot be one yet"
             )));
         }
+        let index = *index;
         same_effect(suspends, target.suspends)?;
         let matches = target.named_lifetime.is_none()
             && target.result == result
@@ -684,6 +686,7 @@ impl Checker<'_> {
                 "E_FUNCTION_TYPE: the parameters or the result of {name} do not match the function type"
             )));
         }
+        self.note_function_value(callee, index);
         let names: Vec<_> = (0..params.len()).map(|n| format!("${n}")).collect();
         let mut call = Expr::Call(
             Box::new(callee.clone()),
@@ -861,6 +864,7 @@ impl Checker<'_> {
             routine: false,
             suspends: syntax.suspends,
             spawns_tasks: tasks,
+            gives_task: false,
             actor: None,
             result,
             parameters: 1 + syntax.params.len(),

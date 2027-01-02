@@ -57,6 +57,7 @@ const RESERVED: &[&str] = &[
     "Option",
     "Result",
     "Shared",
+    "TaskFuture",
     "TryWriteResult",
 ];
 
@@ -130,7 +131,6 @@ impl Parser {
                 )));
             }
         }
-        self.cover_refuse("generic declarations");
         Ok(names)
     }
     /// Builders are made per written `ActorTargets<T>`, before copies exist.

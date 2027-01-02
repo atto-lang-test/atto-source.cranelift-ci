@@ -42,7 +42,7 @@ mod thread;
 use generic_actor::{GenericActorImports, TaskImports};
 #[path = "nominal_actor_v2_native.rs"]
 mod actor_v2;
-use crate::nominal_frontend::ActorValueLayout;
+use crate::nominal_frontend::{ActorValueLayout, Says};
 #[path = "nominal_control_native.rs"]
 mod control;
 use control::{Control, Reason};
@@ -214,6 +214,8 @@ struct ProcessImports<T> {
 struct Imports<T> {
     begin: T,
     end: T,
+    /// The lowest stack address that guest code may reach on this thread.
+    stack_limit: T,
     rounds: Option<RoundImports<T>>,
     new: T,
     new_mutable: T,
@@ -234,6 +236,8 @@ struct Imports<T> {
     generic_actor: Option<GenericActorImports<T>>,
     task: Option<TaskImports<T>>,
     v2: Option<V2Imports<T>>,
+    /// Only for a program with a function that returns a task.
+    hand_over: Option<T>,
     pipe: Option<PipeImports<T>>,
     channel_probe: Option<ChannelProbeImports<T>>,
     nio: Option<NioImports<T>>,
@@ -322,6 +326,20 @@ impl Imports<FuncId> {
             || !program.threads.is_empty())
         .then(|| V2Imports::declare(module))
         .transpose()?;
+        let hand_over = program
+            .functions
+            .iter()
+            .any(|f| f.suspends && f.spawns_tasks && f.gives_task)
+            .then(|| {
+                declare(
+                    module,
+                    "ores_source_cli_task_hand_over",
+                    Linkage::Import,
+                    1,
+                    &[I32],
+                )
+            })
+            .transpose()?;
         let pipe = program
             .actors
             .iter()
@@ -448,6 +466,7 @@ impl Imports<FuncId> {
             from_double,
             begin: import("ores_record_region_begin", 0, I64)?,
             end: import("ores_record_region_end", 0, I64)?,
+            stack_limit: import("atto_native_stack_limit_v1", 0, I64)?,
             rounds: if rounds & array_lifetime::RECORDS != 0 {
                 Some(RoundImports {
                     mark: import("ores_record_region_mark", 0, I64)?,
@@ -474,6 +493,7 @@ impl Imports<FuncId> {
             generic_actor,
             task,
             v2,
+            hand_over,
             pipe,
             channel_probe,
             nio,
@@ -495,6 +515,9 @@ impl Imports<FuncId> {
             .map(|actor| actor.references(module, ctx));
         let task = self.task.as_ref().map(|task| task.references(module, ctx));
         let v2 = self.v2.as_ref().map(|v2| v2.references(module, ctx));
+        let hand_over = self
+            .hand_over
+            .map(|function| module.declare_func_in_func(function, &mut ctx.func));
         let pipe = self.pipe.as_ref().map(|pipe| pipe.references(module, ctx));
         let channel_probe = self
             .channel_probe
@@ -513,6 +536,7 @@ impl Imports<FuncId> {
             generic_actor,
             task,
             v2,
+            hand_over,
             pipe,
             channel_probe,
             nio,
@@ -521,6 +545,7 @@ impl Imports<FuncId> {
             mail,
             begin: reference(self.begin),
             end: reference(self.end),
+            stack_limit: reference(self.stack_limit),
             rounds: self.rounds.map(|rounds| RoundImports {
                 mark: reference(rounds.mark),
                 release: reference(rounds.release),
@@ -662,8 +687,9 @@ impl<'a> FunctionGraph<'a> {
     ) -> Counters<'a, cranelift_codegen::ir::GlobalValue> {
         match self.counters {
             Counters::Skipped => Counters::Skipped,
-            Counters::Sites(list, rows) => {
-                Counters::Sites(module.declare_data_in_func(list, &mut ctx.func), rows)
+            Counters::Sites(list, rows, says) => {
+                let list = module.declare_data_in_func(list, &mut ctx.func);
+                Counters::Sites(list, rows, says)
             }
             Counters::At(data, order) => {
                 Counters::At(module.declare_data_in_func(data, &mut ctx.func), order)
@@ -788,8 +814,17 @@ enum Counters<'a, T> {
     /// function only sees its own row.
     Calls(T, &'a [Option<u32>]),
     /// No counters: spawns, sends and failures name their statement. The digest
-    /// of the list of statements, and the row of each site in it.
-    Sites(T, &'a [Option<u32>]),
+    /// of the list of statements, and what each site is.
+    Sites(T, &'a [SiteRow], Says),
+}
+/// What a site is in an object for debugging.
+#[derive(Clone, Copy)]
+pub(crate) enum SiteRow {
+    None,
+    /// This row of the list of statements.
+    Statement(u32),
+    /// The start of a `catch`, which belongs to the statement around it.
+    Catch,
 }
 /// One past the largest count of a profiler row, so that it means "more".
 const CALLS_MAX: i64 = 1 << 32;
@@ -1305,6 +1340,7 @@ impl Lower<'_, '_> {
                      bound to a local before it is used in a larger expression"
             )
         })?;
+        self.check_stack();
         let emitted = self.builder.ins().call(function, &args);
         let value = self.builder.inst_results(emitted)[0];
         let status = self.builder.inst_results(emitted)[1];
@@ -1568,6 +1604,7 @@ impl Lower<'_, '_> {
                         }
                         let function =
                             self.functions[*function].ok_or("E_NOMINAL_DYNAMIC_CALL_TARGET")?;
+                        self.check_stack();
                         let emitted = self.builder.ins().call(function, &actuals);
                         let value = self.builder.inst_results(emitted)[0];
                         let status = self.builder.inst_results(emitted)[1];
@@ -2128,11 +2165,11 @@ impl Lower<'_, '_> {
         match self.counters {
             Counters::Refused => return Err("E_COVERAGE_UNSUPPORTED".into()),
             Counters::Skipped | Counters::Calls(..) => {}
-            Counters::Sites(_, rows) => {
-                if let Some(row) = rows[site as usize] {
-                    self.begin_statement(row)?;
-                }
-            }
+            Counters::Sites(_, rows, _) => match rows[site as usize] {
+                SiteRow::Statement(row) => self.begin_statement(row)?,
+                SiteRow::Catch => self.caught(),
+                SiteRow::None => {}
+            },
             Counters::At(block, order) => {
                 let base = self.builder.ins().symbol_value(I64, block);
                 let counter = order[site as usize];
@@ -2698,8 +2735,8 @@ fn emit_function(
         None
     };
     let parameters = parameters.collect::<Vec<_>>();
-    let bounded = Lower::bounded_depth(&mut builder, depth);
-    // A call past the depth limit never enters the function.
+    let (bounded, frame_check) = Lower::bounded_depth(&mut builder, depth);
+    // A call past the limit never enters the function.
     let refused = match counters {
         Counters::Calls(..) => builder.create_block(),
         _ => fail,
@@ -2804,6 +2841,7 @@ fn emit_function(
         let status = builder.ins().iconst(I32, status);
         builder.ins().return_(&[error, status]);
     }
+    frame_check.complete(builder.func);
     builder.finalize(module.target_config());
     module
         .define_function(function_id, &mut ctx)
@@ -3030,7 +3068,7 @@ fn emit_wrapper(
     } else {
         None
     };
-    let depth = constant(&mut builder, 0);
+    let depth = control::entry_depth(&mut builder, &refs, 0);
     let mut args = vec![depth];
     args.extend(array_context);
     let invocation = builder.ins().call(guest, &args);
@@ -3118,12 +3156,13 @@ pub(crate) fn emit_profiled(program: &Program, rows: &[Option<u32>]) -> Result<V
 }
 
 /// The object of a program from `parse_covered` whose spawns, sends and failures
-/// tell the runtime their statement: row `rows[i]` of the list named `digest` for site `i`.
+/// tell the runtime their statement: site `i` is `rows[i]` in the list named `digest`.
 #[allow(dead_code)] // used by the CLI, not the library build
 pub(crate) fn emit_actor_sites(
     program: &Program,
     digest: [u8; 32],
-    rows: &[Option<u32>],
+    rows: &[SiteRow],
+    says: Says,
 ) -> Result<Vec<u8>, String> {
     emit_with(program, |module| {
         let name = "atto_source_mail_sites_v1";
@@ -3133,7 +3172,7 @@ pub(crate) fn emit_actor_sites(
         let mut data = DataDescription::new();
         data.define(digest.into());
         module.define_data(list, &data).map_err(|e| e.to_string())?;
-        Ok(Counters::Sites(list, rows))
+        Ok(Counters::Sites(list, rows, says))
     })
 }
 
@@ -3309,8 +3348,8 @@ fn build<'a>(
     let handles = array_lifetime::ArrayLifetimes::new(program, array_lifetime::Kind::Handles);
     let rounds = handles.tables(program);
     let mut imports = Imports::declare(&mut module, program, operations.as_ref(), rounds)?;
-    if let (Counters::Sites(..), Some(mail)) = (counters, &mut imports.mail) {
-        mail.declare_sites(&mut module)?;
+    if let (Counters::Sites(_, _, says), Some(mail)) = (counters, &mut imports.mail) {
+        mail.declare_sites(&mut module, says)?;
     }
     let mut texts = BTreeMap::new();
     for (index, (text, ())) in literals.into_iter().enumerate() {
