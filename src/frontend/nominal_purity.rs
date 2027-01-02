@@ -438,6 +438,7 @@ fn actor_cli(op: CliOp) -> bool {
                         | NioOp::ThreadJoin(_)
                         | NioOp::ReadText
                         | NioOp::WriteText
+                        | NioOp::HttpGet
                         | NioOp::DurableCall
                 )
                 | CliOp::ThreadCreate(..)
