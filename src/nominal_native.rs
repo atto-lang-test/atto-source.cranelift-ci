@@ -34,7 +34,7 @@ mod cli;
 use cli::CliImports;
 #[path = "nominal_nio_native.rs"]
 mod nio;
-use nio::{EnvImports, FileImports, NioImports};
+use nio::{DurableCallImports, EnvImports, FileImports, NioImports};
 #[path = "nominal_actor_native.rs"]
 mod generic_actor;
 #[path = "nominal_thread_native.rs"]
@@ -246,6 +246,7 @@ struct Imports<T> {
     channel_start: Option<ChannelStartImports<T>>,
     nio: Option<NioImports<T>>,
     files: Option<FileImports<T>>,
+    durable_calls: Option<DurableCallImports<T>>,
     env: Option<EnvImports<T>>,
     mail: Option<MailImports<T>>,
 }
@@ -377,6 +378,10 @@ impl Imports<FuncId> {
         let files = program
             .uses_files
             .then(|| FileImports::declare(module))
+            .transpose()?;
+        let durable_calls = program
+            .uses_durable_calls
+            .then(|| DurableCallImports::declare(module))
             .transpose()?;
         let env = program
             .uses_env
@@ -520,6 +525,7 @@ impl Imports<FuncId> {
             channel_start,
             nio,
             files,
+            durable_calls,
             env,
             mail,
         })
@@ -552,6 +558,10 @@ impl Imports<FuncId> {
             .files
             .as_ref()
             .map(|files| files.references(module, ctx));
+        let durable_calls = self
+            .durable_calls
+            .as_ref()
+            .map(|calls| calls.references(module, ctx));
         let channel_start = self
             .channel_start
             .map(|start| start.references(module, ctx));
@@ -571,6 +581,7 @@ impl Imports<FuncId> {
             channel_start,
             nio,
             files,
+            durable_calls,
             env,
             mail,
             begin: reference(self.begin),
