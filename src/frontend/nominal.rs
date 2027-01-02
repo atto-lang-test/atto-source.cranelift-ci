@@ -48,6 +48,8 @@ mod enums;
 mod errors;
 #[path = "nominal_function.rs"]
 mod function;
+#[path = "nominal_sort.rs"]
+mod sort;
 #[path = "nominal_started.rs"]
 mod started;
 pub(crate) use function::Targets;
@@ -674,6 +676,8 @@ struct RawUnit {
     targets: Vec<TypeSyntax>,
     /// `T` of every written `InvertedArray<T>`.
     stores: Vec<TypeSyntax>,
+    /// Whether the file may sort rows.
+    sorts: bool,
     /// Type aliases and whether each is public, until `alias::expand`.
     aliases: Vec<(String, TypeSyntax, Visibility)>,
     /// Top-level constants, until `constant::expand`.
@@ -3516,6 +3520,7 @@ impl Parser {
             errors,
             targets: std::mem::take(&mut self.targets),
             stores: std::mem::take(&mut self.stores),
+            sorts: sort::sorts(&self.tokens),
             aliases,
             consts,
             imports: HashMap::new(),
@@ -5791,7 +5796,7 @@ impl Declarations {
         let constants = constant::expand(&mut units)?;
         let templates = generics::expand(&mut units, answers)?;
         targets::add_builder_classes(&mut units);
-        inverted::add_store_classes(&mut units);
+        inverted::add_store_classes(&mut units)?;
         let mut result = Self {
             units,
             classes: Vec::new(),
