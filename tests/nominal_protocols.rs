@@ -113,6 +113,19 @@ fn a_function_value_cannot_keep_a_handle() {
     }
 }
 
+/// A handle is a class of sendable parts, but only its owner may finish it.
+#[test]
+fn a_handle_is_not_sendable() {
+    for argument in ["take! shut", "Some(take! shut)"] {
+        let main = format!(
+            "{DOOR} fnc keep<T: Sendable>(rebind T value): T {{ return value; }}
+            pub susp fnc main(): int {{ val shut = await spawn Door(); val same = keep({argument}); return 42; }}"
+        );
+        let error = refused(&main, &[]);
+        assert!(error.contains("E_GENERIC_BOUND"), "{error}");
+    }
+}
+
 #[test]
 fn a_program_without_protocols_may_still_use_the_words() {
     let main = "

@@ -6265,6 +6265,7 @@ impl Declarations {
             }
         }
         result.refuse_kept_handles()?;
+        result.check_sendable()?;
         result.infer_kept_parameters();
         result.infer_receivers();
         result.check_implementations()?;
