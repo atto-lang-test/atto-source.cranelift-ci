@@ -80,6 +80,8 @@ mod names;
 mod namespace;
 pub(crate) use names::{Flow, Place, Range, Use};
 pub(crate) use namespace::{published_names, shared_names};
+#[path = "nominal_members.rs"]
+mod members;
 #[path = "nominal_pair.rs"]
 mod pair;
 #[path = "nominal_protocol.rs"]
@@ -669,8 +671,12 @@ struct RawUnit {
     /// declarations of files in `named`, and no own ones.
     facade: bool,
     pairs: pair::Use,
+    /// Whether the file may call a method whose body is a shared function.
+    calls_members: bool,
     /// Brought along by the compiler. It does not count as a file of the program.
     built_in: bool,
+    /// Holds the methods of `Option` or `Result` that are shared functions.
+    members_of: Option<members::Of>,
     /// The words of the source, until its imports are bound.
     words: HashSet<String>,
     provider: Option<cli::Provider>,
@@ -3384,7 +3390,9 @@ impl Parser {
             reexports,
             facade: false,
             pairs: self.pair_use(),
+            calls_members: self.calls_members(),
             built_in: false,
+            members_of: None,
             words: std::mem::take(&mut self.words),
             provider: None,
             library: None,
@@ -9114,10 +9122,13 @@ impl<'d> Checker<'d> {
                 }
                 "copy!" => {
                     let inner = self.expression(scope, operand)?;
-                    if inner.ty.owner() {
+                    if self.declarations.copy_sum(inner.ty) {
+                        self.share_copy_sum(inner)
+                    } else if inner.ty.owner() {
                         return Err(error("object copy requires typed copy lowering"));
+                    } else {
+                        inner
                     }
-                    inner
                 }
                 "!" | "not" => TypedValue::plain(
                     Ty::Bool,
@@ -12032,6 +12043,7 @@ fn checked_root(
     }
     graph.share_modules();
     graph.add_pairs()?;
+    graph.add_members()?;
     let mut pass = |units, answers: &_, found| {
         checked_units(
             units,
