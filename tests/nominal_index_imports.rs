@@ -346,12 +346,13 @@ pub fnc main(): int {
   c.add(same<int>(2));
   try { return checked(c.count); } catch (e) { return 1; }
 }
+susp fnc pause(): void { rt cooperate; return; }
 ";
     let tree = Tree::new(&[("main.atto", source)]);
     let facts = tree.accepted("main.atto");
     assert_eq!(
         functions(&facts),
-        ["Counter.add/1", "checked/1", "same/1", "main/0"]
+        ["Counter.add/1", "checked/1", "same/1", "main/0", "pause/0"]
     );
     assert_eq!(
         calls(&facts),
@@ -371,7 +372,16 @@ pub fnc main(): int {
         .iter()
         .map(|row| (field(row, "line"), field(row, "end_line")))
         .collect();
-    assert_eq!(places, [("4", "4"), ("5", "8"), ("9", "9"), ("10", "14")]);
+    assert_eq!(
+        places,
+        [
+            ("4", "4"),
+            ("5", "8"),
+            ("9", "9"),
+            ("10", "14"),
+            ("15", "15")
+        ]
+    );
 }
 
 #[test]
