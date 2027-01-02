@@ -2823,11 +2823,10 @@ impl Parser {
                 }
                 continue;
             }
-            if matches!(self.peek(), "let" | "val") {
-                has_state = true;
-                let field = self.actor_field(false)?;
-                mail::add_actor_field(&mut fields, field)?;
-                continue;
+            if matches!(self.peek(), "let" | "val" | "var") {
+                return Err(error(
+                    "E_ACTOR_FIELD: an actor keeps its fields in a state block: state { let int count = 0; }",
+                ));
             }
             let private = self.eat("private");
             let suspends = self.eat("susp") || self.eat("suspends");
@@ -12138,8 +12137,7 @@ mod library_checks {
             r#"
             define enum Job { Write { text: String }, Stop }
             define actor Clerk as
-              let Job last = Job.Stop;
-              let Array<int> seen = new Array<int>();
+              state { let Job last = Job.Stop; let Array<int> seen = new Array<int>(); }
               init(String first): void { }
               receive(ActorMail<Job | String> mail): void { }
             end
