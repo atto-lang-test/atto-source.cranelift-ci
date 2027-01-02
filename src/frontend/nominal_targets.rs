@@ -798,11 +798,13 @@ impl Checker<'_> {
         code: &mut Vec<Instruction>,
     ) -> Result<Option<Stmt>, String> {
         let mut statement = statement.clone();
+        let ran = self.try_statement(scope, &mut statement, code)?;
         let (Stmt::Let(_, _, value, _)
         | Stmt::TupleLet(_, value, _)
         | Stmt::Set(_, value)
         | Stmt::InitField(_, value)
         | Stmt::Eval(value)
+        | Stmt::Give(value)
         | Stmt::Return(Some(value))
         | Stmt::Panic(value)
         | Stmt::Throw(value)
@@ -815,6 +817,7 @@ impl Checker<'_> {
         };
         let mut steps = Steps {
             whole: true,
+            moved: ran,
             ..Steps::default()
         };
         self.hoist_early(scope, value, code, &mut steps)?;
@@ -920,6 +923,10 @@ impl Checker<'_> {
                     self.hoist_early(scope, left, code, steps)?;
                     steps.effects = true;
                 }
+                return Ok(());
+            }
+            Expr::Try(_) => {
+                steps.effects = true;
                 return Ok(());
             }
             // Only the condition always runs.
