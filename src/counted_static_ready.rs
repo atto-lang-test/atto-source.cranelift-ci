@@ -128,9 +128,9 @@ impl Parser {
                 while i < raw.len() && raw[i].is_ascii_digit() {
                     i += 1
                 }
-            } else if i < raw.len()
-                && matches!(
-                    (b, raw[i]),
+            } else if raw.get(i).is_some_and(|next| {
+                matches!(
+                    (b, *next),
                     (b'-', b'>')
                         | (b'=', b'=')
                         | (b'!', b'=')
@@ -138,10 +138,8 @@ impl Parser {
                         | (b'>', b'=')
                         | (b'&', b'&')
                         | (b'|', b'|')
-                )
-            {
-                i += 1
-            } else if b == b'<' && raw.get(i) == Some(&b'-') && writes_a_variable(&tokens) {
+                ) || (b, *next) == (b'<', b'-') && writes_a_variable(&tokens)
+            }) {
                 i += 1
             } else if !b"(){}[]:;,+-*<>=.".contains(&b) {
                 return Err(err("unsupported token"));

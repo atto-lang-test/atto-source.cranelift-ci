@@ -370,7 +370,7 @@ fn cleanups_in_cleanups(depth: usize) -> String {
 #[test]
 fn each_way_out_has_a_cleanup_of_its_own() {
     let start =
-        "let mut a = new Box(); let int n = 0; while n < 9 do n = n + 1; try { set n <- show(a);";
+        "let mut a = new Box(); let int n = 0; while n < 9 do set n <- n + 1; try { set n <- show(a);";
     let end =
         "} finally { val w = borrow! mut a; set n <- w.grow(); } set n <- show(a); done return n;";
     // A failure and the end of the body are ways out of every one.
@@ -406,7 +406,7 @@ fn each_way_out_has_a_cleanup_of_its_own() {
 fn a_cleanup_sees_what_every_way_out_did() {
     let body = |leave: &str, cleanup: &str, after: &str| {
         format!(
-            "let a = new Box(); let int n = 0; while n < 3 do n = n + 1; \
+            "let a = new Box(); let int n = 0; while n < 3 do set n <- n + 1; \
              try {{ if n > 1 {{ {leave} }} }} finally {{ {cleanup} }} {after} done return n;"
         )
     };
@@ -776,7 +776,7 @@ fn a_loan_that_one_path_ended_is_still_shown_on_the_other() {
     // The handler throws again for other failures, and that path needs `w` no more.
     let records = records(&[
         "let mut a = new Box(); val w = borrow! mut a; let int n = 0; \
-         try { n = 2; } catch (Error e) { } finally { set a <- new Box(); } \
+         try { set n <- 2; } catch (Error e) { } finally { set a <- new Box(); } \
          return n + w.grow();",
     ]);
     assert!(
