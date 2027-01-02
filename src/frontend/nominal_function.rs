@@ -514,6 +514,7 @@ impl FunctionType {
             routine: false,
             suspends: true,
             spawns_tasks: false,
+            gives_task: false,
             actor: None,
             result: self.result,
             parameters: local_types.len(),
@@ -861,6 +862,7 @@ impl Checker<'_> {
             routine: false,
             suspends: syntax.suspends,
             spawns_tasks: tasks,
+            gives_task: false,
             actor: None,
             result,
             parameters: 1 + syntax.params.len(),
@@ -1067,6 +1069,7 @@ impl Checker<'_> {
         self.uses_cleanup |= inner.uses_cleanup;
         self.uses_nio |= inner.uses_nio;
         self.uses_files |= inner.uses_files;
+        self.uses_env |= inner.uses_env;
         self.uses_stdout |= inner.uses_stdout;
         self.uses_process |= inner.uses_process;
         self.uses_cli |= inner.uses_cli;
