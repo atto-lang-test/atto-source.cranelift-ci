@@ -344,12 +344,12 @@ fn copies_its_values(op: CliOp) -> bool {
     matches!(
         op,
         CliOp::Nio(NioOp::Sleep | NioOp::ReadText | NioOp::WriteText)
-            | CliOp::EnvState
-            | CliOp::EnvText
             | CliOp::Stdin
             | CliOp::Read(..)
             | CliOp::Select(..)
             | CliOp::StreamNext(..)
+            | CliOp::EnvState
+            | CliOp::EnvText
             | CliOp::Write(..)
             | CliOp::MailSend(..)
             | CliOp::MailRestarted
