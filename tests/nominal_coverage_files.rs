@@ -12,11 +12,11 @@ use std::{
 const COVERAGE: &str = "emit-coverage-nominal-object-v1";
 const CALLS: &str = "emit-profile-nominal-object-v1";
 const MAIN: &str = r#"import fnc clamp from "./lib/util.atto";
-import class Box from "./lib/util.atto";
+import class Bin from "./lib/util.atto";
 import fnc twice from "./other/more.atto";
 fnc helper(int n): int { return n + 1; }
 pub fnc main(): int {
-  val b = new Box(3);
+  val b = new Bin(3);
   return helper(1) + twice(4) + clamp(9) + clamp(2) + b.get();
 }
 "#;
@@ -24,7 +24,7 @@ const UTIL: &str = "/* é */ pub fnc clamp(int n): int {
   if n > 5 { return 5; } else { return n; }
 }
 fnc never(): int { return 7; }
-pub define class Box as
+pub define class Bin as
   pub let int v = 0;
   pub constructor(int v) { self.v = v; }
   pub mtd get(): int { return self.v; }
@@ -135,10 +135,10 @@ fn every_file_of_a_program_counts() {
     assert_eq!(
         hits,
         [
-            "src/lib/util.atto::Box.constructor/1 7:3 1",
-            "src/lib/util.atto::Box.constructor/1/site/0 7:28 1",
-            "src/lib/util.atto::Box.get/0 8:11 1",
-            "src/lib/util.atto::Box.get/0/site/0 8:24 1",
+            "src/lib/util.atto::Bin.constructor/1 7:3 1",
+            "src/lib/util.atto::Bin.constructor/1/site/0 7:28 1",
+            "src/lib/util.atto::Bin.get/0 8:11 1",
+            "src/lib/util.atto::Bin.get/0/site/0 8:24 1",
             "src/lib/util.atto::clamp/1 1:17 3",
             "src/lib/util.atto::clamp/1/g0 2:8 1",
             "src/lib/util.atto::clamp/1/g1 2:3 2",
@@ -228,8 +228,8 @@ fn calls_are_counted_in_every_file() {
     assert_eq!(
         functions,
         [
-            "src/lib/util.atto::Box.constructor/1",
-            "src/lib/util.atto::Box.get/0",
+            "src/lib/util.atto::Bin.constructor/1",
+            "src/lib/util.atto::Bin.get/0",
             "src/lib/util.atto::clamp/1",
             "src/lib/util.atto::never/0",
             "src/main.atto::helper/1",
