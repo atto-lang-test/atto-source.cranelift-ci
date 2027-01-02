@@ -12,10 +12,8 @@ define class Page as
     return text;
   }
 end
-susp fnc fill(mut Page page, String text): void { set page.body <- text; }
 pub susp fnc main(): int {
-  val page = new Page("");
-  await fill(page, "one");
+  val page = new Page("one");
   val first = await page.text();
   let String second = "";
   try { set second <- await page.text(); } catch (Error e) { set second <- e.message; }

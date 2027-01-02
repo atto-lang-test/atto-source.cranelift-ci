@@ -197,6 +197,7 @@ fn the_proxy_client_keeps_its_rules() {
     accepts(
         "import namespace http from std.http;\npub susp fnc main(): int {\n  val pool = http.configure_pool(\"http://127.0.0.1:1\", 1, 1, 1, 1, 1);\n  return 42;\n}\n",
     );
+    accepts(include_str!("fixtures/http-get-v1/proxy.atto"));
     refuses(
         "import namespace http from std.http;\npub susp fnc main(): int {\n  val answer = http.request();\n  return 42;\n}\n",
         "HTTP client request requires an admitted suspendable HTTP actor",

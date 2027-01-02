@@ -3563,6 +3563,8 @@ impl ModuleGraph {
             }
             let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(true, false)?;
             parsed.provider = match unit.exported_name.as_str() {
+                // Only tests of the proxy client alone give it without the library file.
+                "http" => Some(cli::Provider::HttpClient),
                 "sqlite" => Some(cli::Provider::Sqlite),
                 "stream" => Some(cli::Provider::Stream),
                 "rx" => Some(cli::Provider::Rx),
@@ -4326,6 +4328,8 @@ pub(crate) struct Program {
     pub(crate) starts_channels: bool,
     pub(crate) uses_nio: bool,
     pub(crate) uses_files: bool,
+    /// Something in it gets web pages. Only a host of tenants needs to know.
+    #[allow(dead_code)]
     pub(crate) uses_http_get: bool,
     pub(crate) uses_durable_calls: bool,
     pub(crate) uses_env: bool,

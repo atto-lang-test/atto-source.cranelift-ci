@@ -1016,8 +1016,8 @@
     {
       "source": "stdlib/std/http.atto",
       "output": "stdlib/std/http.atto",
-      "source_sha256": "142c5b9fa43150f88f5b11bf9049602b07bb30d8e28bfa2c41688427af924a43",
-      "output_sha256": "142c5b9fa43150f88f5b11bf9049602b07bb30d8e28bfa2c41688427af924a43"
+      "source_sha256": "fd4bde9c9895c75d7c735cef71ce9c3e12c72202f09c42ef0520f9d02ca4d405",
+      "output_sha256": "fd4bde9c9895c75d7c735cef71ce9c3e12c72202f09c42ef0520f9d02ca4d405"
     },
     {
       "source": "stdlib/std/http_response_policy.atto",
