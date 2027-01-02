@@ -126,6 +126,12 @@ fn return_gives_up_a_local_in_either_body() {
          pub fnc main(): int {{ return make(1).x * 1000 + make(5).x; }}"
     );
     assert_eq!(run(&source), Some(10_004));
+    // Also where the value only goes to a local.
+    gives(
+        10_007,
+        "let C kept = try let mut c = new C(); set c.x <- risky(n); return c; \
+         catch (e) let mut d = new C(); set d.x <- 7; return d; end; return kept.x;",
+    );
 }
 
 #[test]

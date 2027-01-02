@@ -211,7 +211,11 @@ impl Parser {
                 return Ok(());
             }
             Some(Stmt::Throw(_) | Stmt::Raise(_) | Stmt::Panic(_)) => return Ok(()),
-            Some(Stmt::Eval(value) | Stmt::Return(Some(value))) => value.clone(),
+            Some(Stmt::Eval(value)) => value.clone(),
+            // `return p` gives up what the local owns, wherever the value goes.
+            Some(Stmt::Return(Some(value))) => {
+                Expr::Prefix("return".into(), Box::new(value.clone()))
+            }
             _ => {
                 return Err(refuse(
                     "this body of a try value ends without an expression; add one, or write 'do try … end' for the statement",

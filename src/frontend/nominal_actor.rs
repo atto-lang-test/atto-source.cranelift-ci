@@ -256,10 +256,10 @@ impl Checker<'_> {
                     "E_SEALED: an ActorTargets field is only broadcast to",
                 ));
             }
-            if ty.owner() {
+            if self.declarations.state_cells(ty).is_none() {
                 return self.mail_state_array(index, ty, mutable);
             }
-            return Ok(self.mail_state_read(index, ty));
+            return self.mail_state_read(index, ty);
         }
         if self.state_taken.contains(&index) {
             return Err(error("state read after take"));
@@ -763,6 +763,7 @@ impl Checker<'_> {
             routine: false,
             suspends: true,
             actor: None,
+            instance_receiver: false,
             implicit_receiver: false,
             params: vec![],
             result,
@@ -812,6 +813,7 @@ impl Checker<'_> {
             starts_channels: false,
             uses_nio: false,
             uses_files: false,
+            uses_env: false,
             tail_initial_reads: 0,
             channel_reads: 0,
             tasks: Vec::new(),
@@ -822,6 +824,7 @@ impl Checker<'_> {
             task_base: self.task_base + self.tasks.len(),
             capture_limit: Some(self.locals),
             external_reads: HashSet::new(),
+            kept_variables: self.kept_variables.clone(),
             lends_lambda: false,
             uses_pop: false,
             uses_codepoints: false,
@@ -843,6 +846,7 @@ impl Checker<'_> {
             loop_edges: Vec::new(),
             exceptional_ownership: Vec::new(),
             given: Vec::new(),
+            caught: Vec::new(),
             enclosing_loans: EnclosingLoans::default(),
             needs: Default::default(),
             arm_needs: Default::default(),
