@@ -172,6 +172,54 @@ fn erase_swap_moves_the_last_row() {
 }
 
 #[test]
+fn insert_and_remove_at_keep_the_order() {
+    // Each digit is one row.
+    let digits =
+        "let int all = 0; for (const p of ps) { set all <- all * 10 + p.x + p.y - 7; } return all;";
+    for (edits, expected) in [
+        (
+            "ps.insert(0, 1, 7); ps.insert(1, 2, 7); ps.insert(0, 3, 7); ps.insert(1, 4, 7);",
+            3412,
+        ),
+        (
+            "for (let int i = 1; i < 7; i++) { ps.insert(i - 1, i, 7); } ps.remove_at(0); ps.remove_at(2); ps.remove_at(3);",
+            235,
+        ),
+        (
+            "for (let int i = 1; i < 7; i++) { ps.insert(0, Point { x: i, y: 7 }); } ps.insert(2, ps.snapshot(5));",
+            6_514_321,
+        ),
+        ("ps.push(1, 7); ps.remove_at(0); ps.insert(0, 2, 7);", 2),
+    ] {
+        check(&points(&format!("{edits} {digits}")), expected);
+    }
+    for edit in [
+        "insert(3, 1, 7)",
+        "insert(-1, 1, 7)",
+        "remove_at(2)",
+        "remove_at(-1)",
+    ] {
+        let source = points(&format!(
+            "ps.push(1, 7); ps.push(2, 7); ps.{edit}; return 1;"
+        ));
+        assert_eq!(run(&source), None, "{source}");
+    }
+    for edit in ["ps.insert(0);", "ps.insert(0, 1);", "ps.remove_at();"] {
+        assert!(compile(&points(&format!("{edit} return 0;"))).is_err());
+    }
+    rejects(
+        &points("for (const p of ps) { ps.remove_at(0); } return 0;"),
+        "E_BORROW",
+    );
+    rejects(
+        &format!(
+            "{POINT}fnc change(InvertedArray<Point> ps): void {{ ps.insert(0, 1, 2); }} pub fnc main(): int {{ return 0; }}"
+        ),
+        "E_BORROW",
+    );
+}
+
+#[test]
 fn columns_that_grow_are_read_where_they_are_now() {
     check(
         &format!(
