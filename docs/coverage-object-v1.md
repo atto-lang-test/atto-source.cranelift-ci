@@ -59,9 +59,7 @@ have no agreed site key yet.
 ## Objects for debugging
 
 `orescranelift emit-debug-nominal-object-v1 SOURCE.atto UNIT MAP.json > OBJECT`
-compiles the same nominal programs for atto-debugger, except those with `catch` or
-`trap!` (`E_DEBUG_UNSUPPORTED`): the runtime would report a failure that the
-program went on from. Nothing is counted.
+compiles the same nominal programs for atto-debugger. Nothing is counted.
 Instead, each spawn, send and broadcast of a general actor first calls
 `atto_source_mail_site_v1(SITES, ROW)`, which the native runtime of
 atto-source.llvm stores with the event (its `docs/ACTOR_EVENTS_V1.md`). And each
@@ -71,6 +69,12 @@ shift count or an index out of range, and as "other" for everything else. The
 runtime keeps the first call of a turn, so the event of an actor that failed in a
 function names the statement in that function. Code that does not fail runs no
 call.
+
+A `catch`, and a `trap!` that turns a failure into a value, first call
+`atto_source_mail_caught_v1(SITES, ROW)`, with the statement of the `try` or the
+`trap!`. The runtime records where the failure began and where the program went on,
+and forgets it. A `catch` of another type calls nothing. Only an object of a source
+with one of these words refers to this function.
 
 - `MAP.json` is a map as above with one site for each statement, and `ROW` is its
   position. The statement of a call inside an argument

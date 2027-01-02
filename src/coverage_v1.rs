@@ -194,11 +194,7 @@ pub(crate) fn emit_calls(source: &str, unit: &str) -> Result<(Vec<u8>, String), 
 /// the runtime which row of the map they are, for the actor events of atto-debugger.
 pub(crate) fn emit_actor_sites(source: &str, unit: &str) -> Result<(Vec<u8>, String), String> {
     let (program, inventory) = instrument_nominal(source, unit)?;
-    if inventory.catches {
-        // The runtime would report a failure that the program went on from.
-        return Err("E_DEBUG_UNSUPPORTED: 'catch' and 'trap!'".into());
-    }
-    let sites = inventory.sites;
+    let (sites, catches) = (inventory.sites, inventory.catches);
     let used = nominal_frontend::actor_sites(&program, &sites)?;
     if used.is_empty() {
         return Err("E_DEBUG_UNSUPPORTED: no spawn or send of a general actor".into());
@@ -208,15 +204,21 @@ pub(crate) fn emit_actor_sites(source: &str, unit: &str) -> Result<(Vec<u8>, Str
     if order.windows(2).any(|w| sites[w[0]].key == sites[w[1]].key) {
         return Err("E_DEBUG_UNSUPPORTED: two functions share a name and arity".into());
     }
-    let mut rows = vec![None; sites.len()];
+    let mut rows: Vec<_> = sites
+        .iter()
+        .map(|site| match site.is_catch() {
+            true => nominal_native::SiteRow::Catch,
+            false => nominal_native::SiteRow::None,
+        })
+        .collect();
     let mut list = format!("atto-actor-sites-v1\n{}\n", hex_digest(source.as_bytes()));
     for (row, &at) in order.iter().enumerate() {
-        rows[at] = Some(row as u32);
+        rows[at] = nominal_native::SiteRow::Statement(row as u32);
         let (site, unit) = (&sites[at], unit);
         list += &format!("{unit}::{}\t{}\t{}\n", site.key, site.line, site.column);
     }
     let digest = orescranelift::sha256::sha256(list.as_bytes());
-    let object = nominal_native::emit_actor_sites(&program, digest, &rows)?;
+    let object = nominal_native::emit_actor_sites(&program, digest, &rows, catches)?;
     let sites = order.iter().map(|&at| {
         let site = &sites[at];
         let (key, function) = (site.key.as_str(), site.function.as_str());
@@ -264,7 +266,7 @@ const COVERAGE_CONFIG: Config = (
 );
 const DEBUG_CONFIG: Config = (
     "atto-debug-config-v1;mode=actor-sites",
-    "site-abi=atto_source_mail_site_v1,atto_source_mail_fault_v1",
+    "site-abi=atto_source_mail_site_v1,atto_source_mail_fault_v1,atto_source_mail_caught_v1",
 );
 const PROFILE_CONFIG: Config = (
     "atto-profile-config-v1;mode=calls",

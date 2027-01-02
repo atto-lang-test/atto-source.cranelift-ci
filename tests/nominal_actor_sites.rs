@@ -120,29 +120,25 @@ fn programs_without_actors_are_refused_and_nothing_is_written() {
     assert!(!dir.0.join("m").exists());
 }
 
-/// The runtime would report a failure that the program went on from.
+/// Only a program that can go on from a failure tells the runtime that it did.
 #[test]
-fn a_program_that_catches_failures_is_refused_and_a_cleanup_is_not() {
-    let caught = "'catch' and 'trap!'";
-    for (name, body, refused) in [
+fn a_program_that_catches_failures_says_so() {
+    let call = b"atto_source_mail_caught_v1";
+    for (name, body, catches) in [
         ("try", "try { return a; } catch (e) { return 1; }", true),
-        ("trap", "val r = trap! (a + 1); return 1;", true),
+        ("trap", "val r = trap! more(a + 1); return 1;", true),
         ("finally", "try { return a; } finally { }", false),
         ("defer", "defer { }; return a;", false),
     ] {
         let source = format!("{}\nfnc more(int a): int {{ {body} }}\n", fixture("places"));
         let dir = dir(name, &source);
-        let out = debug(&dir);
-        let error = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.success(), !refused, "{name}: {error}");
-        assert_eq!(out.stdout.is_empty(), refused, "{name}");
-        assert_eq!(
-            error.contains("E_DEBUG_UNSUPPORTED"),
-            refused,
-            "{name}: {error}"
-        );
-        assert_eq!(error.contains(caught), refused, "{name}: {error}");
-        assert_eq!(dir.0.join("m").exists(), !refused, "{name}");
+        let object = ok(debug(&dir));
+        assert_eq!(has(&object, call), catches, "{name}");
+        // A `catch` is no statement, so the list does not have it.
+        let listed = sites(&dir, "m");
+        assert!(!listed.is_empty() && listed.iter().all(|(kind, _)| kind != "cleanup"));
+        let plain = ok(compiler(&dir, &["emit-hosted-nominal-object-v1", "p.atto"]));
+        assert!(!has(&plain, call), "{name}");
     }
 }
 
@@ -249,6 +245,7 @@ fn recorded_failures_name_their_line_and_reason() {
             let mut seen = Vec::new();
             for event in events {
                 let fields: Vec<_> = event.split('\t').collect();
+                assert_ne!(fields[5], "catch", "{event}");
                 if fields[5] == "panic_notice" {
                     let row: usize = fields[8].parse().unwrap();
                     seen.push((rows[row], fields[9].to_owned()));
@@ -259,5 +256,65 @@ fn recorded_failures_name_their_line_and_reason() {
             assert_eq!(seen.len(), expected.len());
             assert_eq!(seen.into_iter().collect::<BTreeSet<_>>(), expected);
         }
+    }
+}
+
+/// A failure that the program went on from is a `catch` with both statements,
+/// and no failure of the turn.
+#[test]
+#[ignore = "needs ATTO_NATIVE_BUILDER, the runtime linker of atto-source.llvm"]
+fn caught_failures_name_where_they_began_and_ended() {
+    let builder = std::env::var("ATTO_NATIVE_BUILDER")
+        .expect("ATTO_NATIVE_BUILDER: path of atto-source.llvm/scripts/build-native-source-cli.sh");
+    let source = fixture("catches");
+    // The line and the words behind each mark.
+    let marked = |mark: &str| -> Vec<(usize, Vec<&str>)> {
+        let lines = source.lines().enumerate();
+        let lines = lines.filter(|(_, line)| !line.starts_with("//"));
+        lines
+            .filter_map(|(at, line)| Some((at + 1, line.split_once(mark)?.1.split(' ').collect())))
+            .collect()
+    };
+    let began = marked("//# ");
+    let mut expected: Vec<_> = marked("//@ ")
+        .into_iter()
+        .map(|(line, name)| {
+            let (origin, words) = began.iter().find(|(_, words)| words[0] == name[0]).unwrap();
+            (line, words[1].to_owned(), *origin)
+        })
+        .collect();
+    expected.sort_unstable();
+    assert_eq!((expected.len(), began.len()), (9, 9));
+    let dir = dir("run-catches", &source);
+    let shared = self::dir("catch-runtime", "");
+    link(&dir, &shared.0, &builder);
+    let rows = rows(&dir);
+    for carriers in ["1", "4"] {
+        let run = |object: &str, args: &[&str]| {
+            let program = dir.0.join(object).join("native-cli");
+            let out = Command::new(program).args(args).output().unwrap();
+            (out.status.code(), out.stdout)
+        };
+        let file = dir.0.join(format!("events-{carriers}"));
+        let file = file.to_str().unwrap();
+        let args = ["--carriers", carriers, "--actor-events", file, "--"];
+        assert_eq!(
+            run("debug", &args),
+            run("plain", &["--carriers", carriers, "--"])
+        );
+        let events = fs::read_to_string(file).unwrap();
+        let (mut caught, mut failed) = (Vec::new(), Vec::new());
+        for event in events.lines().filter(|line| line.starts_with("event\t")) {
+            let fields: Vec<_> = event.split('\t').collect();
+            let line = |field: &str| rows[field.parse::<usize>().unwrap()];
+            match fields[5] {
+                "catch" => caught.push((line(fields[8]), fields[9].into(), line(fields[10]))),
+                "panic_notice" => failed.push((line(fields[8]), vec![fields[9]])),
+                _ => assert_eq!(fields[9..], ["-", "-"], "{event}"),
+            }
+        }
+        caught.sort_unstable();
+        assert_eq!(caught, expected);
+        assert_eq!(failed, marked("//! "));
     }
 }

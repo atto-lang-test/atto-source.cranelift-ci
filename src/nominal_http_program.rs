@@ -499,6 +499,7 @@ impl RootLower<'_, '_, '_> {
         self.return_status(ROOT_SUSPENDED);
         self.lower.builder.switch_to_block(rejected);
         self.lower.builder.seal_block(rejected);
+        self.lower.failure(control::Reason::Other);
         let thrown = self
             .lower
             .builder
@@ -3241,6 +3242,7 @@ impl ActorLower<'_, '_, '_> {
             .jump(join, &[BlockArg::Value(result)]);
         self.lower.builder.switch_to_block(thrown);
         self.lower.builder.seal_block(thrown);
+        self.lower.caught();
         let error = self.lower.builder.block_params(thrown)[0];
         let error = self.lower.caught_error(error)?;
         let tag = constant(self.lower.builder, 0);
@@ -3450,6 +3452,7 @@ impl ActorLower<'_, '_, '_> {
         self.cleanup()?;
         self.lower.builder.switch_to_block(rejected);
         self.lower.builder.seal_block(rejected);
+        self.lower.failure(control::Reason::Other);
         let thrown = self
             .lower
             .builder

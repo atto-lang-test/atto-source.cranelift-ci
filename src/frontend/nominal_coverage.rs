@@ -24,6 +24,10 @@ impl CoverSite {
     pub(crate) fn is_statement(&self) -> bool {
         self.key[self.function.len()..].starts_with("/site/")
     }
+    /// Whether it counts how often a `catch` is entered.
+    pub(crate) fn is_catch(&self) -> bool {
+        self.kind == "error" && !self.is_statement()
+    }
 }
 
 /// The condition of an arm, a loop or a match: `<fn>/g<number>`.
