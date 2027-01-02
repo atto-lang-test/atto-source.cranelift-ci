@@ -64,6 +64,10 @@ const ERROR_VALUE: u32 = 11;
 /// match ORES_SOURCE_VALUE_FUNCTION.
 const FUNCTION_VALUE: u32 = 12;
 
+/// The code that runs before a task, and for each value that the task takes along its
+/// name and the channel it goes through.
+type Carried = (Vec<Instruction>, Vec<(String, String)>);
+
 /// Where a value goes, which decides what it may be.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Goes {
@@ -939,11 +943,7 @@ impl Checker<'_> {
     /// A task reads scalars, strings and channels of the code around it. Anything
     /// else that it uses goes through a channel for one value, and so is copied:
     /// the task has its own memory. An object moves.
-    fn carry_into_task(
-        &mut self,
-        scope: &mut Scope,
-        body: &[Stmt],
-    ) -> Result<(Vec<Instruction>, Vec<(String, String)>), String> {
+    fn carry_into_task(&mut self, scope: &mut Scope, body: &[Stmt]) -> Result<Carried, String> {
         let (mut code, mut carried) = (Vec::new(), Vec::new());
         for name in function::free_names(std::iter::empty(), body)? {
             let Some(binding) = scope.get(&name) else {
