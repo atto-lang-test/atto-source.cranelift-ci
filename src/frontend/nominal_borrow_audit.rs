@@ -293,7 +293,7 @@ impl Audit {
         })
     }
     /// A use through `local` needs every loan on the way to the owner.
-    fn read_through(&mut self, local: usize) {
+    pub(super) fn read_through(&mut self, local: usize) {
         let loans: Vec<_> = self
             .chain(local)
             .map(|alias| Op::ReadThrough(alias.lender, alias.loan))
@@ -583,8 +583,13 @@ impl Audit {
                 self.push(Op::Drop(Self::owner(binding.index)));
             } else if let Some(alias) = self.aliases.get(&binding.index).filter(|alias| !alias.cell)
             {
-                if let Some(handle) = alias.handle {
+                let (handle, lender) = (alias.handle, alias.lender);
+                if let Some(handle) = handle {
                     self.push(Op::Drop(handle));
+                }
+                if lender == Self::owner(binding.index) {
+                    // The array of a loop that has no other name.
+                    self.push(Op::Drop(lender));
                 }
             } else if binding.ty.owner()
                 && (binding.access == Access::Own || self.is_cell(binding.index))
@@ -712,6 +717,22 @@ impl Audit {
             calls: edge.calls,
         });
         self.leave_to(&target, scope);
+    }
+    /// The loop over an array has another element, or it ends.
+    pub(super) fn loop_element(&mut self) {
+        let (body, end) = self.split();
+        let exit = self.loops.last().expect("audited loop").exit;
+        self.enter(end);
+        self.jump(exit);
+        self.enter(body);
+    }
+    /// What the loop over an array kept for itself ends with it.
+    pub(super) fn leave_array_loop(&mut self, around: &Scope, scope: &Scope, array: usize) {
+        if self.current.is_some() {
+            self.cleanup(around, scope, true);
+        }
+        // No name is left for what the loop and its body borrowed.
+        self.aliases.retain(|local, _| *local < array);
     }
     /// The condition of a `for` is done. It leads to the end, or to the body.
     pub(super) fn loop_test(&mut self) {

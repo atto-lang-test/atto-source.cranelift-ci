@@ -7709,6 +7709,11 @@ impl<'d> Checker<'d> {
         Ok(TypedValue::owned(binding.ty, value))
     }
     /// Record that `place` is about to be written or lent for writing.
+    fn audit_method_write(&mut self, scope: &Scope, callee: &Expr) {
+        if let Expr::Member(receiver, _) = callee {
+            self.audit_write(scope, receiver);
+        }
+    }
     fn audit_write(&mut self, scope: &Scope, place: &Expr) {
         if let Some(audit) = &mut self.audit
             && let Expr::Name(name) = place
@@ -7862,6 +7867,22 @@ impl<'d> Checker<'d> {
         }
         Ok(value)
     }
+    /// The graph lends an array while the other values of its call are computed.
+    fn lend_array(&mut self, array: &TypedValue) -> Option<usize> {
+        let (audit, root) = (self.audit.as_mut()?, array.root?);
+        let local = match array.value {
+            Value::Local(local) => Some(local),
+            _ => None,
+        };
+        let mark = audit.call_begin();
+        audit.call_borrow(local, root, false);
+        Some(mark)
+    }
+    fn array_lent(&mut self, lent: Option<usize>) {
+        if let (Some(audit), Some(mark)) = (&mut self.audit, lent) {
+            audit.call_end(mark, None, true);
+        }
+    }
     fn array_get(
         &mut self,
         scope: &mut Scope,
@@ -7873,7 +7894,9 @@ impl<'d> Checker<'d> {
             return Err(error("indexed receiver must be Array"));
         };
         let element = self.declarations.array_element(kind);
+        let lent = self.lend_array(&array);
         let index = self.expression(scope, index)?.expect(Ty::Int, false)?;
+        self.array_lent(lent);
         if array.access == Access::Own && element.owner() {
             return Err(error("element loan from temporary Array"));
         }
@@ -8519,6 +8542,10 @@ impl<'d> Checker<'d> {
                 args => args.len() == 1,
             },
             Some(Ty::Text) => args.iter().all(|arg| Self::gives_plain_data(scope, arg)),
+            Some(Ty::Array(_)) => matches!(
+                method.as_str(),
+                "get" | "get_copy" | "set" | "add" | "pop" | "size" | "length"
+            ),
             Some(ty) => plain && !ty.owner(),
             None if matches!(name.as_str(), "stdio" | "Integer" | "Double") => {
                 args.iter().all(|arg| Self::gives_plain_data(scope, arg))
@@ -8573,6 +8600,7 @@ impl<'d> Checker<'d> {
                     | Expr::Text(_)
                     | Expr::Name(_)
                     | Expr::Member(..)
+                    | Expr::Index(..)
                     | Expr::Call(..)
                     | Expr::Variant(..)
                     | Expr::Cover(..)
@@ -8947,6 +8975,11 @@ impl<'d> Checker<'d> {
             }
             Expr::Index(array, index) => {
                 let array = self.expression(scope, array)?;
+                if let Some(audit) = &mut self.audit
+                    && !matches!(array.ty, Ty::Array(_))
+                {
+                    audit.unsupported("row or tuple part outside bounded ownership observation");
+                }
                 if let Ty::Product(product) = array.ty {
                     let (element, count) = self.declarations.product_types.borrow()[product];
                     let index = self.expression(scope, index)?.expect(Ty::Int, false)?;
@@ -10129,6 +10162,7 @@ impl<'d> Checker<'d> {
                                     return Err(error("Array.pop arity"));
                                 }
                                 let element = self.declarations.array_element(kind);
+                                self.audit_method_write(scope, callee);
                                 receiver = self.acquire_write(scope, receiver, &previous_reads)?;
                                 let ty = self.declarations.option_type(element);
                                 self.uses_arrays = true;
@@ -10147,8 +10181,10 @@ impl<'d> Checker<'d> {
                                 if element.owner() {
                                     return Err(error("Array.get_copy requires Copy element"));
                                 }
+                                let lent = self.lend_array(&receiver);
                                 let index =
                                     self.expression(scope, index)?.expect(Ty::Int, false)?;
+                                self.array_lent(lent);
                                 let option = self.declarations.option_type(element);
                                 let schema =
                                     Declarations::sum_schema(option).expect("Option schema");
@@ -10173,12 +10209,15 @@ impl<'d> Checker<'d> {
                                     return Err(error("Array.set arity"));
                                 };
                                 let element_type = self.declarations.array_element(kind);
+                                let lent = self.lend_array(&receiver);
                                 let index =
                                     self.expression(scope, index)?.expect(Ty::Int, false)?;
                                 let element =
                                     self.expression_expected(scope, element, Some(element_type))?;
                                 let element =
                                     self.expect_value(element, element_type, element_type.owner())?;
+                                self.array_lent(lent);
+                                self.audit_method_write(scope, callee);
                                 receiver = self.acquire_write(scope, receiver, &previous_reads)?;
                                 self.uses_arrays = true;
                                 self.uses_array_set = true;
@@ -10207,10 +10246,13 @@ impl<'d> Checker<'d> {
                                     return Err(error("Array.add arity"));
                                 };
                                 let element_type = self.declarations.array_element(kind);
+                                let lent = self.lend_array(&receiver);
                                 let element =
                                     self.expression_expected(scope, element, Some(element_type))?;
                                 let element =
                                     self.expect_value(element, element_type, element_type.owner())?;
+                                self.array_lent(lent);
+                                self.audit_method_write(scope, callee);
                                 receiver = self.acquire_write(scope, receiver, &previous_reads)?;
                                 self.uses_arrays = true;
                                 Ok(TypedValue::plain(
@@ -11145,6 +11187,7 @@ impl<'d> Checker<'d> {
                         | Stmt::Return(..)
                         | Stmt::Loop(..)
                         | Stmt::For(..)
+                        | Stmt::ForEach(..)
                         | Stmt::Break
                         | Stmt::Continue
                         | Stmt::Try(..)
@@ -11576,6 +11619,9 @@ impl<'d> Checker<'d> {
                         array = self.acquire_write(scope, array, &before)?;
                     }
                     if let Some(class) = self.declarations.stored_rows(array.ty) {
+                        if let Some(audit) = &mut self.audit {
+                            audit.unsupported("row loop outside bounded ownership observation");
+                        }
                         let code =
                             self.row_statement(scope, name, *exclusive, array, class, body)?;
                         self.loan_control_depth -= 1;
@@ -11592,6 +11638,12 @@ impl<'d> Checker<'d> {
                         ));
                     }
                     let mut loop_scope = scope.clone();
+                    if let (Some(audit), Value::Local(source)) = (&mut self.audit, &array.value)
+                        && !*exclusive
+                        && array.root.is_some()
+                    {
+                        audit.next_bind_from = Some(*source);
+                    }
                     let array_index = self.bind(
                         &mut loop_scope,
                         format!("$array{}", self.locals),
@@ -11610,6 +11662,17 @@ impl<'d> Checker<'d> {
                         BindingFlavor::Rebind,
                         None,
                     )?;
+                    let around = loop_scope.clone();
+                    if let Some(audit) = &mut self.audit {
+                        audit.loop_enter(&around);
+                        audit.read_through(array_index);
+                        audit.loop_element();
+                        audit.next_bind_from = match (*exclusive, &array.value) {
+                            (false, _) => Some(array_index),
+                            (true, Value::Local(source)) => Some(*source),
+                            (true, _) => None,
+                        };
+                    }
                     let element_index = self.bind(
                         &mut loop_scope,
                         name.clone(),
@@ -11630,6 +11693,10 @@ impl<'d> Checker<'d> {
                     )?;
                     self.enter_loop_edges();
                     let (body, body_terminates) = self.arm(&mut loop_scope, body)?;
+                    if let Some(audit) = &mut self.audit {
+                        audit.loop_exit(&loop_scope);
+                        audit.leave_array_loop(&around, scope, array_index);
+                    }
                     let edges = self.leave_loop_edges(body_terminates)?;
                     self.loan_control_depth -= 1;
                     if !body_terminates {
