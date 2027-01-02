@@ -687,7 +687,7 @@ impl Declarations {
         let hooks: Vec<_> = std::iter::once(&first.0)
             .chain(on_start.as_ref().map(|(hook, _)| hook))
             .collect();
-        let replaced = migration::start_may_assign(&hooks, &actor.members);
+        let (replaced, named) = migration::start_may_assign(&hooks, &actor.members);
         let (mut fields, mut defaults) = (vec![], vec![]);
         let (mut state_kinds, mut slots, mut literals) = (vec![], vec![], vec![]);
         for field in actor.fields {
@@ -704,13 +704,8 @@ impl Declarations {
                 cell: state_kinds.len(),
             });
             let mut kinds = self.state_array_kinds(ty)?;
-            if actor.durable && kinds.contains(&STATE_TEXT_ARRAY) {
-                return Err(error(format!(
-                    "E_NON_PERSISTABLE_STATE: an array of String cannot be stored yet: {}",
-                    field.name
-                )));
-            }
-            if kinds.is_empty() {
+            let array = !kinds.is_empty();
+            if !array {
                 kinds = self.state_kinds(ty)?;
             }
             state_kinds.extend(kinds);
@@ -718,7 +713,13 @@ impl Declarations {
                 .init
                 .as_ref()
                 .filter(|_| !replaced.contains(&field.name));
-            literals.push(kept.and_then(migration::literal));
+            literals.push(if array {
+                // No elements, unless a start hook may add some.
+                kept.filter(|value| migration::no_elements(value) && !named.contains(&field.name))
+                    .map(|_| MailDefault::Empty)
+            } else {
+                kept.and_then(migration::literal)
+            });
             if self.target_message(ty).is_some() && (field.mutable || field.init.is_some()) {
                 return Err(error(
                     "E_STATE: an ActorTargets field is `val` and set by init",
