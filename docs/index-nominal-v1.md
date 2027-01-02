@@ -72,6 +72,14 @@ around it. `await f(x)` is `RETURNED_FROM` the result of `f`. Without the `await
 value is a future, which is `DERIVED_FROM` that result and the arguments. So is the
 value of an `await` of a local from that local.
 
+**Lambdas.** The parameters and locals of a lambda are locals of the function that
+it is written in. The value of a lambda is `DERIVED_FROM` the locals from outside
+that it reads, because it keeps them. What it is called with and what it returns
+is a gap.
+
+**Channels.** `writech c, v` is a write of `c`, and a flow into it from `v`. What
+`readch c` gives is `DERIVED_FROM` `c`, and so is the name in an arm of a `select`.
+
 **New objects.** `new C(a, b)` of a class without a constructor is no call. Each
 argument is a write of its field and a flow into it. This holds for classes of the
 same file, also for error classes. The message of an `Error` is no field.
@@ -91,11 +99,13 @@ A function is `full` when nothing is missing. Otherwise its `gaps` say what is:
 | `writes-into-objects-not-exported` | the flow into a deeper field, as in `a.b.c = v` and `a.b.c.add(v)`, or into a part of an element |
 | `constants-and-function-names-not-exported` | reads of a constant of another file |
 | `sources-of-caught-errors-not-exported` | what the `e` of `catch (e)` was thrown by |
+| `parameters-and-results-of-lambdas-not-exported` | what a lambda is called with, and where its result goes |
+| `select arms are not guard-indexed` | that only one arm of a `select` runs |
 | `ternary arms are not guard-indexed` | that only one arm of a value `if` or `? :` runs |
 | `match arms are guarded by the subject only` | which arm a record is in |
 
 `--index-nominal-facts-v1` reads one closed source. It refuses programs with
-channels, imports, namespaces, modules or a `match` inside an expression with `E_INDEX_UNSUPPORTED`, as
+imports, namespaces or modules with `E_INDEX_UNSUPPORTED`, as
 coverage objects do. The command in the next section accepts them.
 `--index-facts-v1` is unchanged: it covers closed `int` and `bool` programs,
 without positions.
@@ -122,8 +132,7 @@ The facts are those of `--index-nominal-facts-v1`, and also cover:
   are not listed either, and a call into one is one of a built-in.
 - **Files without `main`**, which others import.
 - **Modules.** `twice` in `module text` is `text.twice/1`.
-- **Statements that have no counter yet**: channels, lambdas, methods
-  outside their class, and `match` in an expression. A
+- **Statements that have no counter yet**: `rt cooperate`, HTTP servers and streams. A
   source with one of these has functions, parameters and calls, but no `site` and
   `guard` records. Every function then has the gap
   `statements-and-guards-not-exported`, and a call is told apart from others of

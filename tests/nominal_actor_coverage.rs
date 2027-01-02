@@ -269,3 +269,57 @@ fn tasks_count_on_the_native_runtime() {
     let rows = counted("tasks", TASKS, 0);
     assert_eq!(of_tasks(&rows), COUNTED_TASKS);
 }
+
+/// A channel between a task and its function, and a `select`, whose arms have no
+/// sites of their own.
+const CHANNEL: &str = "susp fnc pass(int count): int {
+  val line = Channel<int>.bounded(2);
+  val writer = task<void> {
+    for (let int i = 0; i < count; set i <- i + 1) {
+      writech line, i;
+    }
+  };
+  let int sum = 0;
+  for (let int i = 0; i < count; set i <- i + 1) {
+    val n = readch line;
+    set sum <- sum + n;
+  }
+  await writer;
+  writech line, 5;
+  val last = await select<int> over
+    when readch line: int n -> n + sum
+  end;
+  return last;
+}
+pub susp fnc main(): int { return await pass(4); }
+";
+
+#[test]
+#[ignore = "needs ATTO_NATIVE_BUILDER, the runtime linker of atto-source.llvm"]
+fn channels_count_on_the_native_runtime() {
+    let rows = counted("channel", CHANNEL, 11);
+    assert_eq!(
+        rows,
+        [
+            "main/0 function 20:14 1",
+            "main/0/site/0 region 20:28 1",
+            "pass/1 function 1:10 1",
+            "pass/1/site/0 region 2:3 1",
+            "pass/1/site/1 region 3:3 1",
+            "pass/1/site/10 region 11:5 4",
+            "pass/1/site/11 region 9:34 4",
+            "pass/1/site/12 region 13:3 1",
+            "pass/1/site/13 region 14:3 1",
+            "pass/1/site/14 region 15:3 1",
+            "pass/1/site/15 region 18:3 1",
+            "pass/1/site/2 region 4:5 1",
+            "pass/1/site/3 region 4:10 1",
+            "pass/1/site/4 region 5:7 4",
+            "pass/1/site/5 region 4:36 4",
+            "pass/1/site/6 region 8:3 1",
+            "pass/1/site/7 region 9:3 1",
+            "pass/1/site/8 region 9:8 1",
+            "pass/1/site/9 region 10:5 4",
+        ]
+    );
+}
