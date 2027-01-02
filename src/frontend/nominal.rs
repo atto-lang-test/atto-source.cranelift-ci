@@ -8015,6 +8015,36 @@ impl<'d> Checker<'d> {
         let field = fields.iter().position(|field| field.name == *name)?;
         Some((root, field))
     }
+    /// `object`, if all that is lent for writing of it are fields other than
+    /// `name`. Every other use of it is refused then, so nothing else can change
+    /// that field meanwhile: a loop over `object.rows` may read and set it.
+    fn beside_lent_fields(
+        &mut self,
+        scope: &Scope,
+        object: &Expr,
+        name: &str,
+    ) -> Option<TypedValue> {
+        let place = Expr::Member(Box::new(object.clone()), name.to_string());
+        let (root, field) = self.field_of_local(scope, &place)?;
+        let mut lent = scope
+            .values()
+            .filter(|other| other.borrows(root) && other.access == Access::Write)
+            .peekable();
+        lent.peek()?;
+        if !lent.all(|other| other.loan_field.is_some_and(|lent| lent != field)) {
+            return None;
+        }
+        let owner = scope.values().find(|binding| binding.index == root)?;
+        if self.capture_limit.is_some_and(|limit| root < limit) {
+            self.external_reads.insert(root);
+        }
+        let mut value = TypedValue::borrowed(owner.ty, Value::Local(root));
+        value.root = Some(root);
+        value.place = Some(root);
+        value.writable = owner.access == Access::Write
+            || (owner.access == Access::Own && owner.flavor.writable());
+        Some(value)
+    }
     /// Values that a plain store can move. Handles with their own retirement
     /// rules (sockets, bytes, channels) are not.
     fn exchangeable(&self, ty: Ty) -> bool {
@@ -9136,7 +9166,10 @@ impl<'d> Checker<'d> {
                 } else {
                     None
                 };
-                let receiver = if let Some(binding) = &direct
+                let receiver = if let Some(object) = self.beside_lent_fields(scope, receiver, name)
+                {
+                    object
+                } else if let Some(binding) = &direct
                     && !binding.moved_fields.is_empty()
                 {
                     let root = binding.loan_root.unwrap_or(binding.index);
@@ -9504,11 +9537,16 @@ impl<'d> Checker<'d> {
                             .find(|(_, f)| f.name == *field)
                             .ok_or_else(|| error("unknown moved field"))?;
                         let binding = Self::local(scope, name)?;
+                        if binding.moved_fields.contains(&index) {
+                            return Err(error(format!(
+                                "E_MOVED: field {name}.{} was moved",
+                                field.name
+                            )));
+                        }
                         if !field.ty.owner()
                             || (self.signature.owner != Some(class)
                                 && !self.opens(field.public, self.declarations.classes[class].unit))
                             || binding.access != Access::Own
-                            || binding.moved_fields.contains(&index)
                             || self.temporary_loans.contains(&binding.index)
                             || self.temporary_exclusive.contains(&binding.index)
                             || self.temporary_field_loans.contains(&(binding.index, index))
@@ -11004,7 +11042,14 @@ impl<'d> Checker<'d> {
         }
         Ok(())
     }
-    fn check_loop_backedge(&mut self, before: &Scope, after: &Scope) -> Result<(), String> {
+    /// What a round of a loop leaves must fit what the next one starts with. The
+    /// result frees the arrays that this round made for names that were empty.
+    fn check_loop_backedge(
+        &mut self,
+        before: &Scope,
+        after: &Scope,
+    ) -> Result<Vec<Instruction>, String> {
+        let mut refilled = Vec::new();
         for (name, original) in before {
             let Some(next) = after.get(name).filter(|next| next.index == original.index) else {
                 continue;
@@ -11015,6 +11060,18 @@ impl<'d> Checker<'d> {
             if (original.moved || original.loan_ended || self.set_in_each_round(name))
                 && matches!(original.ty, Ty::Class(_))
             {
+                continue;
+            }
+            // The name was empty when the round began, so nothing but this round
+            // used the array.
+            if original.moved
+                && !next.moved
+                && next.access == Access::Own
+                && !next.lender_gone
+                && next.lent_by().next().is_none()
+                && matches!(original.ty, Ty::Array(_))
+            {
+                refilled.push(next.index);
                 continue;
             }
             if !original.ty.owner()
@@ -11039,7 +11096,19 @@ impl<'d> Checker<'d> {
                 return Err(error("loop-carried owner move has no ownership join"));
             }
         }
-        Ok(())
+        refilled.sort_unstable();
+        Ok(refilled
+            .into_iter()
+            .map(|index| Instruction::DropArray(Value::Local(index)))
+            .collect())
+    }
+    /// The same for a `continue` that goes to the next round directly. Nothing
+    /// runs on the way there, so nothing can free an array.
+    fn check_loop_continue(&mut self, before: &Scope, after: &Scope) -> Result<(), String> {
+        if self.check_loop_backedge(before, after)?.is_empty() {
+            return Ok(());
+        }
+        Err(error("loop-carried owner move has no ownership join"))
     }
     fn can_scope_channel_loop(
         &self,
@@ -11797,7 +11866,10 @@ impl<'d> Checker<'d> {
                             let binding = scope.get_mut(local).expect("checked binding");
                             binding.moved_fields.remove(field);
                         }
-                        let receiver = self.expression(scope, receiver)?;
+                        let receiver = match self.beside_lent_fields(scope, receiver, name) {
+                            Some(object) => object,
+                            None => self.expression(scope, receiver)?,
+                        };
                         if let Some((local, field)) = &empty {
                             let binding = scope.get_mut(local).expect("checked binding");
                             binding.moved_fields.insert(*field);
@@ -11939,11 +12011,11 @@ impl<'d> Checker<'d> {
                     let body_end = (!body_terminates).then_some(body_scope);
                     let mut step_scope = loop_scope;
                     Self::join_arms(&mut step_scope, body_end.into_iter().chain(edges.continues));
-                    let (step, _) = self.statements(&mut step_scope, step)?;
+                    let (mut step, _) = self.statements(&mut step_scope, step)?;
                     self.loan_control_depth -= 1;
                     // A backedge must preserve live outer owners. A break
                     // may consume one, so its state is joined at loop exit.
-                    self.check_loop_backedge(&before, &step_scope)?;
+                    step.extend(self.check_loop_backedge(&before, &step_scope)?);
                     if let Some(audit) = &mut self.audit {
                         audit.loop_exit(&step_scope);
                         audit.leave_scope(&before, scope);
@@ -11966,7 +12038,7 @@ impl<'d> Checker<'d> {
                     let lent_field = self.field_of_local(scope, array);
                     let mut array = self.expression(scope, array)?;
                     let lent_field = lent_field
-                        .filter(|(root, _)| !*exclusive && array.root == Some(*root))
+                        .filter(|(root, _)| array.root == Some(*root))
                         .map(|(_, field)| field);
                     if *exclusive {
                         array = self.acquire_write(scope, array, &before)?;
@@ -11975,8 +12047,9 @@ impl<'d> Checker<'d> {
                         if let Some(audit) = &mut self.audit {
                             audit.unsupported("row loop outside bounded ownership observation");
                         }
+                        let store = (array, lent_field);
                         let code =
-                            self.row_statement(scope, name, *exclusive, array, class, body)?;
+                            self.row_statement(scope, name, *exclusive, store, class, body)?;
                         self.loan_control_depth -= 1;
                         result.push(code);
                         continue;
@@ -12050,7 +12123,7 @@ impl<'d> Checker<'d> {
                         }
                     }
                     self.enter_loop_edges();
-                    let (body, body_terminates) = self.arm(&mut loop_scope, body)?;
+                    let (mut body, body_terminates) = self.arm(&mut loop_scope, body)?;
                     if let Some(audit) = &mut self.audit {
                         audit.loop_exit(&loop_scope);
                         audit.leave_array_loop(&around, scope, array_index);
@@ -12058,10 +12131,10 @@ impl<'d> Checker<'d> {
                     let edges = self.leave_loop_edges(body_terminates)?;
                     self.loan_control_depth -= 1;
                     if !body_terminates {
-                        self.check_loop_backedge(scope, &loop_scope)?;
+                        body.extend(self.check_loop_backedge(scope, &loop_scope)?);
                     }
                     if let Some(continuing) = &edges.continues {
-                        self.check_loop_backedge(scope, continuing)?;
+                        self.check_loop_continue(scope, continuing)?;
                     }
                     if let Some(breaking) = &edges.breaks {
                         self.check_request_join(scope, scope, breaking)?;
@@ -12085,17 +12158,17 @@ impl<'d> Checker<'d> {
                     let channel_reads_before = self.channel_reads;
                     let body_local_start = self.locals;
                     self.enter_loop_edges();
-                    let (body, body_terminates) = self.arm(&mut inner, body)?;
+                    let (mut body, body_terminates) = self.arm(&mut inner, body)?;
                     if let Some(audit) = &mut self.audit {
                         audit.loop_exit(&inner);
                     }
                     let edges = self.leave_loop_edges(body_terminates)?;
                     self.loan_control_depth -= 1;
                     if !body_terminates {
-                        self.check_loop_backedge(scope, &inner)?;
+                        body.extend(self.check_loop_backedge(scope, &inner)?);
                     }
                     if let Some(continuing) = &edges.continues {
-                        self.check_loop_backedge(scope, continuing)?;
+                        self.check_loop_continue(scope, continuing)?;
                     }
                     // Only a `break` leads to the code after the loop.
                     Self::join_arms(scope, edges.breaks.into_iter());
