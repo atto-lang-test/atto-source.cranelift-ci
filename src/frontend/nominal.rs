@@ -6519,6 +6519,8 @@ struct Checker<'a> {
     member_suspends: Option<bool>,
     loop_edges: Vec<LoopOwnershipEdges>,
     exceptional_ownership: Vec<Scope>,
+    /// What the code around each `try` that catches every error can still see.
+    caught: Vec<HashSet<String>>,
     /// The loans of the calls around a statement that is part of an argument.
     enclosing_loans: EnclosingLoans,
     /// The named loans that the code around the current block still needs, and
@@ -6640,6 +6642,7 @@ impl<'d> Checker<'d> {
             member_suspends: None,
             loop_edges: Vec::new(),
             exceptional_ownership: Vec::new(),
+            caught: Vec::new(),
             enclosing_loans: EnclosingLoans::default(),
             needs: Default::default(),
             arm_needs: Default::default(),
@@ -10965,6 +10968,10 @@ impl<'d> Checker<'d> {
                             .ok_or_else(|| error(format!("unbound name {name}")))?
                             .clone();
                         arrow::refuse_self_move(name, value)?;
+                        // To the catch of a `try` around this, the old value has moved.
+                        for seen in &mut self.caught {
+                            seen.remove(name);
+                        }
                         if binding.flavor.rebinds()
                             && binding.access == Access::Own
                             && let Some(schema) = self.declarations.byte_option_schema(binding.ty)
@@ -11370,7 +11377,12 @@ impl<'d> Checker<'d> {
                     if let Some(audit) = &mut self.audit {
                         audit.try_enter(scope);
                     }
+                    let outside = protocol::takes_every_error(catch).then(|| self.caught.len());
+                    if outside.is_some() {
+                        self.caught.push(scope.keys().cloned().collect());
+                    }
                     let (body, body_returns) = self.arm(&mut normal, body)?;
+                    self.caught.truncate(outside.unwrap_or(self.caught.len()));
                     let normal_end = self
                         .audit
                         .as_mut()
@@ -11441,9 +11453,7 @@ impl<'d> Checker<'d> {
                         _ => errors::Capability::Panicable,
                     };
                     let failure = self.failure_value(scope, expression, capability)?;
-                    if !matches!(statement, Stmt::Panic(_)) {
-                        self.require_finished(scope)?;
-                    }
+                    self.require_finished(scope, statement)?;
                     if matches!(statement, Stmt::Throw(_))
                         && let Some(audit) = &mut self.audit
                     {
