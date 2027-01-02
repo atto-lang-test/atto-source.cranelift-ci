@@ -9863,15 +9863,13 @@ impl<'d> Checker<'d> {
                         return self.cli_channel_close(receiver, args);
                     }
                     if let Some(schema) = Declarations::sum_schema(receiver.ty) {
-                        if name == "unwrap_or" && matches!(receiver.ty, Ty::Option(_)) {
+                        if name == "unwrap_or" {
                             let [fallback] = args else {
-                                return Err(error("Option.unwrap_or arity"));
+                                return Err(error("unwrap_or needs one fallback value"));
                             };
                             let payload = self.declarations.sum_payload(receiver.ty, true)?;
                             if payload.owner() {
-                                return Err(error(
-                                    "Option.unwrap_or currently requires Copy payload",
-                                ));
+                                return Err(error("unwrap_or currently requires Copy payload"));
                             }
                             let fallback = self
                                 .expression_expected(scope, fallback, Some(payload))?
@@ -11694,9 +11692,13 @@ impl<'d> Checker<'d> {
                 }
                 Stmt::Eval(value) => {
                     let value = self.expression(scope, value)?;
+                    // A send or a reply is also written as a statement of its own.
+                    let sent = [(Ty::SendAck, Ty::SendError), (Ty::Void, Ty::ReplyError)]
+                        .into_iter()
+                        .any(|(ok, failed)| value.ty == self.declarations.result_type(ok, failed));
                     // The answer to a send has no name and holds no loan.
                     if value.ty.owner()
-                        && value.ty != self.declarations.result_type(Ty::SendAck, Ty::SendError)
+                        && !sent
                         && let Some(audit) = &mut self.audit
                     {
                         audit.unsupported(
@@ -11714,6 +11716,13 @@ impl<'d> Checker<'d> {
                     }
                     if let Some(unused) = self.declarations.must_use(value.ty) {
                         return Err(error(format!("{unused} or transferred")));
+                    }
+                    // An error that nobody looks at is a bug (atto-spec
+                    // pipeline-effect-proof-v1, "Static must-handle policy").
+                    if matches!(value.ty, Ty::Result(_)) && !sent {
+                        return Err(error(
+                            "E_UNUSED: a Result must be used: match it, return it, or call unwrap or is_err",
+                        ));
                     }
                     if matches!(value.ty, Ty::TaskFuture(_)) {
                         self.uses_nio = true;
