@@ -1,10 +1,10 @@
 //! `Future.all(fs)`, `Future.settle(f)`, `f.map(g)` and `f.flat_map(g)`. Their bodies
-//! are shared Atto functions in `alloc/future_with`; this has the three operations
+//! are shared Atto functions in `std/future_with`; this has the three operations
 //! that those need from the runtime, and `Err(#cancelled)`.
 use super::*;
 
 /// The code of the error that `#cancelled` stands for. No program can give an error a
-/// code, so only `alloc/future_with` makes one.
+/// code, so only `std/future_with` makes one.
 const CANCELLED: i64 = 0x7fff_0001;
 const SYMBOL: &str = "cancelled";
 /// The functions that `Future.` has besides the methods.
@@ -99,7 +99,7 @@ impl Checker<'_> {
         let error = Value::Product(ERROR_SCHEMA, vec![Value::Int(CANCELLED), message]);
         Some(TypedValue::owned(Ty::Error, error))
     }
-    /// `runtime.watch(fs)`, `runtime.state(f)` and `runtime.end_cancelled()` in `alloc/future_with`.
+    /// `runtime.watch(fs)`, `runtime.state(f)` and `runtime.end_cancelled()` in `std/future_with`.
     pub(super) fn future_operation(
         &mut self,
         scope: &mut Scope,

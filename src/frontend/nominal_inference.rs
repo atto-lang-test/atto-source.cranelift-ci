@@ -592,13 +592,21 @@ impl Checker<'_> {
                 functions.push((&parameter.ty, arg));
                 continue;
             }
-            // So do the lambdas in a list.
+            // A list without a declared type is read item by item.
             if let (Expr::List(items), [element]) = (arg, parameter.ty.args.as_slice())
                 && matches!(parameter.ty.name.as_slice(), [name] if name == "List" || name == "Array")
-                && function::is_function(element)
-                && items.iter().all(|item| self.function_literal(scope, item))
             {
-                functions.extend(items.iter().map(|item| (element, item)));
+                for item in items {
+                    // Its lambdas take their parameter types from the other arguments too.
+                    if function::is_function(element) && self.function_literal(scope, item) {
+                        functions.push((element, item));
+                        continue;
+                    }
+                    match self.expression(scope, item) {
+                        Ok(value) => declarations.learn(&mut known, element, value.ty),
+                        Err(message) => problem = problem.or(Some(message)),
+                    }
+                }
                 continue;
             }
             match self.expression(scope, arg) {

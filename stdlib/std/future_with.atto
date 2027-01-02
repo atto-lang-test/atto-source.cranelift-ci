@@ -1,14 +1,15 @@
-// alloc/future_with: Future.all(fs) and Future.settle(f), and the bodies of future.map(f) and
-// future.flat_map(f), for a compiler that does not have them built in.
+// std/future_with: the bodies of Future.all(fs), Future.settle(f), future.map(f) and
+// future.flat_map(f), for a compiler that does not have them built in. They are listed in
+// contracts/virtual-members-v1.
 //
 // Contract: atto-spec language/std-async-composition-v1.md. All of them only observe the Futures
 // they are given: cancelling the result leaves those running.
 //
 // The compiler supplies three operations, which only this file may use:
-//   await runtime.watch(fs)     until every Future in fs has ended, or one has failed or was cancelled;
-//                          fs is a list of Futures or one Future, and is not used up
-//   runtime.state(f)            0: f still runs, 1: it gave a value, 2: it failed, 3: it was cancelled
-//   runtime.end_cancelled()     ends this task as if its owner had cancelled it
+//   await runtime.watch(fs)   waits until every Future in fs has ended, or one has failed or was
+//                             cancelled. fs is a list of Futures or one Future, and is not used up.
+//   runtime.state(f)          0: f still runs, 1: it gave a value, 2: it failed, 3: it was cancelled
+//   runtime.end_cancelled()   ends this task as if its owner had cancelled it
 define pub module future_with as
   pub fnc all<T>(rebind List<Future<T>> inputs): Future<List<T>> {
     return task {
