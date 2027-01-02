@@ -797,6 +797,21 @@ impl Parser {
     }
     fn name(&mut self) -> Result<String, String> {
         let value = self.peek();
+        // `done(` names a function. `shared` and `untrusted` are words of an actor header
+        // only. After a dot, the reader of the member reports a name that nothing can have.
+        let allowed = self.generated
+            || matches!(value, "self" | "void" | "shared" | "untrusted")
+            || matches!(value, "do" | "done")
+                && self
+                    .tokens
+                    .get(self.at + 1)
+                    .is_some_and(|next| matches!(next.as_str(), "(" | "<"))
+            || self.at > 0 && self.tokens[self.at - 1] == ".";
+        if !allowed && crate::module_names::reserved(value) {
+            return Err(error(format!(
+                "E_RESERVED: expected identifier, and {value} is a reserved word"
+            )));
+        }
         if !value.as_bytes().first().is_some_and(|c| {
             c.is_ascii_alphabetic() || *c == b'_' || (self.generated && *c == b'$')
         }) || !value.bytes().all(|c| {
@@ -816,7 +831,6 @@ impl Parser {
                 | "if"
                 | "ifnot"
                 | "unless"
-                | "do"
                 | "guard"
                 | "else"
                 | "elif"
@@ -2386,7 +2400,9 @@ impl Parser {
                         "E_LIFETIME: expected contiguous lt! or lifetime! declaration",
                     ));
                 }
-                let lifetime = self.name()?;
+                let lifetime = self
+                    .name()
+                    .map_err(|_| error("E_LIFETIME: invalid lifetime name"))?;
                 if matches!(lifetime.as_str(), "static" | "lt" | "lifetime")
                     || lifetimes.contains(&lifetime)
                     || type_parameter.as_ref() == Some(&lifetime)
@@ -6915,6 +6931,10 @@ impl<'d> Checker<'d> {
             "Option" | "Result" | "Some" | "None" | "Ok" | "Err" | "Array" | "TryWriteResult"
         ) {
             return Err(error("prelude name cannot be shadowed"));
+        }
+        // `name()` also reads the receiver and the type `void`.
+        if name == "void" || name == "self" && self.signature.owner.is_none() {
+            return Err(error(format!("E_RESERVED: {name} is a reserved word")));
         }
         if self.locals >= MAX_LOCALS
             || (scope.contains_key(&name) && !scalar_shadow)
