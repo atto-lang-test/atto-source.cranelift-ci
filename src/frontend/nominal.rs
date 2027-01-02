@@ -6878,7 +6878,13 @@ impl<'d> Checker<'d> {
         )))
     }
     fn expect_value(&self, value: TypedValue, expected: Ty, own: bool) -> Result<Value, String> {
-        self.coerce(value, expected)?.expect(expected, own)
+        let value = self.coerce(value, expected)?;
+        let value = if own {
+            self.share_copy_sum(value)
+        } else {
+            value
+        };
+        value.expect(expected, own)
     }
     fn argument_value(
         &mut self,
@@ -7870,7 +7876,8 @@ impl<'d> Checker<'d> {
                         let element = self.declarations.sum_payload(ty, true)?;
                         (
                             ty,
-                            self.expression_expected(scope, payload, Some(element))?
+                            self.expression_expected(scope, payload, Some(element))
+                                .map(|value| self.share_copy_sum(value))?
                                 .expect(element, element.owner())?,
                         )
                     }
@@ -7882,6 +7889,7 @@ impl<'d> Checker<'d> {
                         }
                         let element = value.ty;
                         let ty = self.declarations.option_type(element);
+                        let value = self.share_copy_sum(value);
                         (ty, value.expect(element, element.owner())?)
                     }
                 };
@@ -7893,7 +7901,8 @@ impl<'d> Checker<'d> {
                 let success = variant == "Ok";
                 let element = self.declarations.sum_payload(ty, success)?;
                 let value = self
-                    .expression_expected(scope, payload, Some(element))?
+                    .expression_expected(scope, payload, Some(element))
+                    .map(|value| self.share_copy_sum(value))?
                     .expect(element, element.owner())?;
                 (ty, i64::from(success), value)
             };
@@ -7911,7 +7920,8 @@ impl<'d> Checker<'d> {
             let mut values = Vec::with_capacity(items.len());
             for item in items {
                 values.push(
-                    self.expression_expected(scope, item, Some(element))?
+                    self.expression_expected(scope, item, Some(element))
+                        .map(|value| self.share_copy_sum(value))?
                         .expect(element, element.owner())?,
                 );
             }
@@ -9400,7 +9410,8 @@ impl<'d> Checker<'d> {
                 ));
             }
             let value = self
-                .expression_expected(scope, arg, Some(ty))?
+                .expression_expected(scope, arg, Some(ty))
+                .map(|value| self.share_copy_sum(value))?
                 .expect(ty, ty.owner())?;
             self.declarations
                 .note_parameter(self.signature.unit, &member.body, &param.name, ty);
@@ -9447,7 +9458,8 @@ impl<'d> Checker<'d> {
             let result = result.map(|value| self.returned(&member_scope, &value));
             let value = match result {
                 Some(value) => self
-                    .expression_expected(&mut member_scope, &value, Some(result_ty))?
+                    .expression_expected(&mut member_scope, &value, Some(result_ty))
+                    .map(|value| self.share_copy_sum(value))?
                     .expect(result_ty, result_ty.owner())?,
                 None if result_ty == Ty::Void => Value::Int(0),
                 None => return Err(error("actor member missing return")),
@@ -9735,6 +9747,7 @@ impl<'d> Checker<'d> {
                         if ty == Ty::Void {
                             return Err(error("Array.of cannot contain void"));
                         }
+                        let value = self.share_copy_sum(value);
                         values.push(value.expect(ty, ty.owner())?);
                     }
                     let element = element
@@ -10830,7 +10843,8 @@ impl<'d> Checker<'d> {
             binding.moved_fields.insert(index);
         }
         let value = self
-            .expression_expected(scope, value, Some(ty))?
+            .expression_expected(scope, value, Some(ty))
+            .map(|value| self.share_copy_sum(value))?
             .expect(ty, ty.owner())?;
         if let Some(binding) = scope.get_mut(owner) {
             binding.moved_fields.remove(&index);
@@ -10991,6 +11005,12 @@ impl<'d> Checker<'d> {
                         ));
                     }
                     let value = self.coerce(value, ty)?;
+                    // `val b = a;` copies a value, as it does for an int or an enum.
+                    let value = if lent || explicit_shared_loan {
+                        value
+                    } else {
+                        self.share_copy_sum(value)
+                    };
                     let returned_read_loan = matches!(&value.value, Value::Call(index, _)
                         if self.declarations.callable(*index).named_lifetime.is_some());
                     if returned_read_loan && flavor.rebinds() {
@@ -11078,7 +11098,8 @@ impl<'d> Checker<'d> {
                                 return Err(error("byte option rebind conflicts with live loan"));
                             }
                             let rhs = self
-                                .expression_expected(scope, value, Some(binding.ty))?
+                                .expression_expected(scope, value, Some(binding.ty))
+                                .map(|value| self.share_copy_sum(value))?
                                 .expect(binding.ty, true)?;
                             result.push(Instruction::Eval(Value::Cli(
                                 CliOp::ByteOptionSet(schema),
@@ -11146,7 +11167,8 @@ impl<'d> Checker<'d> {
                                 .is_some_and(|id| self.declarations.actors[id].owned_state())
                             {
                                 let rhs = self
-                                    .expression_expected(scope, value, Some(ty))?
+                                    .expression_expected(scope, value, Some(ty))
+                                    .map(|value| self.share_copy_sum(value))?
                                     .expect(ty, ty.owner())?;
                                 if scope
                                     .values()
@@ -11799,7 +11821,8 @@ impl<'d> Checker<'d> {
         for (index, field) in fields.iter().enumerate() {
             if let Some(initial) = &field.init {
                 let value = self
-                    .expression_expected(scope, initial, Some(field.ty))?
+                    .expression_expected(scope, initial, Some(field.ty))
+                    .map(|value| self.share_copy_sum(value))?
                     .expect(field.ty, true)?;
                 let local = self.bind(
                     scope,
@@ -11875,7 +11898,8 @@ impl<'d> Checker<'d> {
                         scope.remove(&format!("$field{index}"));
                     }
                     let value = self
-                        .expression_expected(scope, value, Some(field.ty))?
+                        .expression_expected(scope, value, Some(field.ty))
+                        .map(|value| self.share_copy_sum(value))?
                         .expect(field.ty, true)?;
                     let local = self.bind(
                         scope,

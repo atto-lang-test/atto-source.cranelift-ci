@@ -374,7 +374,7 @@ impl Checker<'_> {
         value: &Expr,
         ty: Ty,
     ) -> Result<Value, String> {
-        let owner = ty.owner();
+        let owner = ty.owner() && !self.declarations.copy_sum(ty);
         if owner && names_a_place(value) && !self.function_literal(scope, value) {
             return Err(field_transfer(field));
         }
