@@ -529,6 +529,8 @@ struct Cleanup {
     /// A braced `defer` may not suspend. `susp defer`, a delayed statement
     /// with its own `await`, and `finally` may.
     suspends: bool,
+    /// `finally`, whose error goes on as an error. One of `defer` is a panic.
+    finally: bool,
 }
 /// Whether every path through a guard failure block leaves the guard. A jump that
 /// ends the block acts on a loop around the guard; an inner loop keeps its own.
@@ -2067,6 +2069,7 @@ impl Parser {
                             captures: Vec::new(),
                             body,
                             suspends: true,
+                            finally: true,
                         },
                     )
                 } else {
@@ -2172,6 +2175,7 @@ impl Parser {
                 captures: Vec::new(),
                 body,
                 suspends,
+                finally: false,
             });
         }
         self.need("{")?;
@@ -2194,6 +2198,7 @@ impl Parser {
                 .collect(),
             body,
             suspends,
+            finally: false,
         })
     }
     /// The arms of a channel write outcome or a `Result`.
@@ -3726,6 +3731,8 @@ fn primitive_type(name: &str) -> Option<Ty> {
         _ => return None,
     })
 }
+/// The schemas of `Result` types start here, those of `Option` types below.
+pub(crate) const RESULT_SCHEMAS: i64 = 1 << 21;
 pub(crate) const ERROR_SCHEMA: i64 = 1 << 25;
 
 impl Ty {
@@ -3973,8 +3980,8 @@ pub(crate) enum Instruction {
     Raise(Value),
     Try(Vec<Instruction>, usize, Vec<Instruction>),
     /// Statements, then the locals that keep the pending exit and its value
-    /// while the cleanup runs, then the cleanup.
-    Protect(Vec<Instruction>, usize, usize, Vec<Instruction>),
+    /// while the cleanup runs, then the cleanup and whether it is a `finally`.
+    Protect(Vec<Instruction>, usize, usize, Vec<Instruction>, bool),
     Return(Option<Value>),
     If(Value, Vec<Instruction>, Vec<Instruction>),
     Eval(Value),
@@ -3987,7 +3994,7 @@ pub(crate) fn loop_can_exit(body: &[Instruction]) -> bool {
         Instruction::If(_, yes, no) | Instruction::Try(yes, _, no) => {
             loop_can_exit(yes) || loop_can_exit(no)
         }
-        Instruction::Protect(body, _, _, _) => loop_can_exit(body),
+        Instruction::Protect(body, _, _, _, _) => loop_can_exit(body),
         _ => false,
     })
 }
@@ -4503,7 +4510,7 @@ impl Declarations {
         // Distinct nominal record schema spaces, independent of class IDs.
         match ty {
             Ty::Option(index) => Some((1 << 20) + index as i64),
-            Ty::Result(index) => Some((1 << 21) + index as i64),
+            Ty::Result(index) => Some(RESULT_SCHEMAS + index as i64),
             _ => None,
         }
     }
@@ -6390,6 +6397,8 @@ struct Checker<'a> {
     member_suspends: Option<bool>,
     loop_edges: Vec<LoopOwnershipEdges>,
     exceptional_ownership: Vec<Scope>,
+    /// The loans of the calls around a statement that is part of an argument.
+    enclosing_loans: EnclosingLoans,
     /// The named loans that the code around the current block still needs, and
     /// the same for the arms and the handler of the current statement.
     needs: liveness::Needs,
@@ -6509,6 +6518,7 @@ impl<'d> Checker<'d> {
             member_suspends: None,
             loop_edges: Vec::new(),
             exceptional_ownership: Vec::new(),
+            enclosing_loans: EnclosingLoans::default(),
             needs: Default::default(),
             arm_needs: Default::default(),
             handler_needs: Default::default(),
@@ -6953,7 +6963,7 @@ impl<'d> Checker<'d> {
             },
         );
         if let Some(audit) = &mut self.audit {
-            audit.bind(index, ty, access, loan_root);
+            audit.bind(index, ty, access, loan_root, flavor.rebinds());
         }
         Ok(index)
     }
@@ -7200,9 +7210,9 @@ impl<'d> Checker<'d> {
         self.cleanup_suspends = suspends && cleanup.suspends;
         let nested = std::mem::replace(&mut self.in_cleanup, true);
         let before = on_exit.clone();
-        let (mut cleanup, cleanup_ends) = self.handler(&mut on_exit, &cleanup.body)?;
+        let (mut code, cleanup_ends) = self.handler(&mut on_exit, &cleanup.body)?;
         if let Some(handle) = ends {
-            cleanup.push(Instruction::Eval(Value::Cli(
+            code.push(Instruction::Eval(Value::Cli(
                 CliOp::TaskScopeClose,
                 vec![Value::Local(handle), Value::Local(pending[0])],
             )));
@@ -7243,7 +7253,13 @@ impl<'d> Checker<'d> {
             }
         }
         self.record_exceptional_ownership(scope);
-        result.push(Instruction::Protect(body, pending[0], pending[1], cleanup));
+        result.push(Instruction::Protect(
+            body,
+            pending[0],
+            pending[1],
+            code,
+            cleanup.finally,
+        ));
         Ok(body_returns || cleanup_ends)
     }
     /// A failed task stops this body like a cancellation, so only code outside
@@ -7277,6 +7293,7 @@ impl<'d> Checker<'d> {
             captures: Vec::new(),
             body: Vec::new(),
             suspends: true,
+            finally: false,
         };
         self.protect(scope, body, &cleanup, Some(handle), result)
     }
@@ -7956,7 +7973,8 @@ impl<'d> Checker<'d> {
         self.state_taken.clear();
         let lowered = (|| {
             let mut guard_scope = scope.clone();
-            let (body, returned) = self.statements(&mut guard_scope, body)?;
+            let needs = self.needs.clone();
+            let (body, returned) = self.argument_block(&mut guard_scope, body, needs)?;
             if returned {
                 return Err(error("critical state arm cannot return from receive"));
             }
@@ -9654,6 +9672,9 @@ impl<'d> Checker<'d> {
                             if payload == Ty::Text {
                                 self.uses_text = true;
                             }
+                            if let Some(audit) = &mut self.audit {
+                                audit.may_throw(scope);
+                            }
                             let value = Value::SumUnwrap(schema, 1, Box::new(receiver.value));
                             return Ok(if payload.owner() {
                                 if receiver.access == Access::Own {
@@ -10641,17 +10662,7 @@ impl<'d> Checker<'d> {
             self.end_unused_loans(scope, &body[statement_index..]);
             self.enter_statement(scope, &body[statement_index..]);
             self.widen_for_rounds(scope, statement);
-            if let Some(audit) = &mut self.audit
-                && scope.values().any(|binding| binding.widened)
-            {
-                // It may borrow before the graph gets to what makes it borrow.
-                audit.unsupported(
-                    "local that borrows after a round outside ownership graph profile",
-                );
-            }
-            self.temporary_loans.clear();
-            self.temporary_field_loans.clear();
-            self.temporary_exclusive.clear();
+            self.end_call_loans();
             if returned {
                 return Err(error("unreachable statement"));
             }
@@ -10986,9 +10997,7 @@ impl<'d> Checker<'d> {
                     let (init, _) =
                         self.statements(&mut loop_scope, std::slice::from_ref(init.as_ref()))?;
                     Self::merge_moves(scope, &loop_scope);
-                    self.temporary_loans.clear();
-                    self.temporary_field_loans.clear();
-                    self.temporary_exclusive.clear();
+                    self.end_call_loans();
                     let before = loop_scope.clone();
                     let condition = self
                         .expression(&mut loop_scope, condition)?
@@ -12910,6 +12919,52 @@ mod library_checks {
         );
         let failure = check(&unsupported_storage, &[]).unwrap_err();
         assert!(failure.contains("E_LIFETIME"), "{failure}");
+    }
+
+    #[test]
+    fn every_case_of_a_match_may_reply_once() {
+        let actor = |body: &str| {
+            format!(
+                "define class N implements UnaryRequest<R> as pub val int n; end define class R as pub val int r; end
+                 define enum Way {{ Up, Down }}
+                 fnc half(int n): Option<int> {{ if n > 3 {{ return Some(n); }} return None; }}
+                 fnc way(int n): Way {{ if n > 3 {{ return Way.Up; }} return Way.Down; }}
+                 define serial actor A receives N sends R as
+                   state {{ let int n = 0; }}
+                   receive(ActorMail<N> mail): void using state.read, state.write {{ {body} }}
+                 end
+                 pub fnc main(): int {{ return 0; }}"
+            )
+        };
+        for (head, first, second) in [
+            ("do match half(mail.value.n) over", "on Some(v)", "on None"),
+            ("do match way(mail.value.n) over", "on Up", "on Down"),
+        ] {
+            let both = |one: &str, other: &str, after: &str| {
+                actor(&format!(
+                    "{head} {first} -> {{ {one} }} {second} -> {{ {other} }} end {after}"
+                ))
+            };
+            let reply = "mail.respond_with(new R(1));";
+            let leaving = "mail.respond_with(new R(1)); return;";
+            for accepted in [
+                both(reply, reply, ""),
+                both(leaving, "", reply),
+                both("", leaving, reply),
+                both(leaving, leaving, ""),
+            ] {
+                parse(&accepted, &[]).unwrap_or_else(|failure| panic!("{accepted}: {failure}"));
+            }
+            for refused in [
+                both(reply, "", reply),
+                both("", reply, reply),
+                both(reply, reply, reply),
+                both(leaving, reply, reply),
+            ] {
+                let failure = parse(&refused, &[]).err().unwrap();
+                assert!(failure.contains("explicit reply"), "{refused}: {failure}");
+            }
+        }
     }
 
     #[test]
