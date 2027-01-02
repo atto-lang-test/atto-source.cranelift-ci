@@ -1052,7 +1052,8 @@ impl Expander {
             Some(Answer::Member(of, receiver, mut arguments)) => {
                 let owner = self.members[&of];
                 self.settle(unit, &mut arguments)?;
-                let function = self.functions[&(owner, name.clone(), arity + 1)].clone();
+                let function = members::function_name(name).to_owned();
+                let function = self.functions[&(owner, function, arity + 1)].clone();
                 let copy = self.function_copy(unit, owner, function, &arguments)?;
                 let local = members::local(of, receiver, &copy);
                 self.called.push((unit, local.clone(), (owner, copy)));
@@ -1400,7 +1401,7 @@ impl Expander {
         let mut units = self.members.values();
         units.any(|unit| {
             self.functions
-                .contains_key(&(*unit, name.to_owned(), arity + 1))
+                .contains_key(&(*unit, members::function_name(name).to_owned(), arity + 1))
         })
     }
     /// Inference reads the signatures of generic functions and methods and the

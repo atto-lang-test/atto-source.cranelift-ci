@@ -1093,7 +1093,9 @@ impl Parser {
                 let mut label = None;
                 let mut start = self.at;
                 // `|| : int -> 1` has no parameters and is not an argument called `||`.
+                // `twice::compose inc` starts with a function, not with a label.
                 if !self.at_lambda()
+                    && !self.at_tokens_after(1, &[":", ":"])
                     && self
                         .tokens
                         .get(self.at + 1)
@@ -1132,8 +1134,12 @@ impl Parser {
         Ok(args)
     }
     fn at_tokens(&self, expected: &[&str]) -> bool {
+        self.at_tokens_after(0, expected)
+    }
+    fn at_tokens_after(&self, skipped: usize, expected: &[&str]) -> bool {
+        let at = self.at + skipped;
         self.tokens
-            .get(self.at..self.at + expected.len())
+            .get(at..at + expected.len())
             .is_some_and(|tokens| {
                 tokens
                     .iter()
@@ -1552,6 +1558,10 @@ impl Parser {
             chain += 1;
             if chain > MAX_DEPTH {
                 return Err(error("expression chain limit"));
+            }
+            if self.at_function_method() {
+                value = self.function_method(value, depth)?;
+                continue;
             }
             if self.eat(".") {
                 root = self.at - 1;

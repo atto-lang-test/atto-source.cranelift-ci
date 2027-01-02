@@ -462,10 +462,18 @@ impl Checker<'_> {
         if let Some(Answer::Plain) = declarations.found.borrow().get(site) {
             return self.call(scope, callee, args, false);
         }
-        let ty = self.receiver_type(scope, receiver)?;
-        if let Some((of, unit)) = ty.and_then(|ty| self.shared_member(ty, name, args.len())) {
-            let function = &declarations.templates.functions[&(unit, name.clone(), args.len() + 1)];
-            let how = self.receiver_use(scope, receiver, ty.expect("a receiver"));
+        // The name of a function has no type of its own, so `f::compose g` is not asked for it.
+        let (ty, shared) = if members::is_function_method(name) {
+            (None, self.function_method_body(name))
+        } else {
+            let ty = self.receiver_type(scope, receiver)?;
+            let shared = ty.and_then(|ty| self.shared_member(ty, name, args.len()));
+            (ty, shared)
+        };
+        if let Some((of, unit)) = shared {
+            let function = &declarations.templates.functions
+                [&(unit, members::function_name(name).to_owned(), args.len() + 1)];
+            let how = self.receiver_use(scope, receiver, ty);
             let mut all = vec![receiver.as_ref().clone()];
             all.extend_from_slice(args);
             let (answer, ty) = self.read_call(scope, unit, function, written, &all)?;

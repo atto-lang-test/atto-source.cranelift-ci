@@ -48,7 +48,7 @@ fn every_function_of_the_shared_files_is_a_method() {
         .into_iter()
         .map(|(_, _, source)| source)
         .collect::<String>();
-    for file in ["option_with", "result_with", "array_with"] {
+    for file in ["option_with", "result_with", "array_with", "callable"] {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("stdlib/alloc")
             .join(file)
@@ -59,9 +59,13 @@ fn every_function_of_the_shared_files_is_a_method() {
             .filter_map(|line| line.trim_start().strip_prefix("pub fnc "))
             .map(|rest| rest.split('<').next().unwrap())
             .collect::<Vec<_>>();
-        assert!(names.len() >= 3, "{file}: {names:?}");
+        assert!(names.len() >= 2, "{file}: {names:?}");
         for name in names {
-            assert!(used.contains(&format!(".{name}(")), "no test of {name}");
+            let called = [format!(".{name}("), format!("::{name} ")];
+            assert!(
+                called.iter().any(|call| used.contains(call)),
+                "no test of {name}"
+            );
         }
     }
 }
