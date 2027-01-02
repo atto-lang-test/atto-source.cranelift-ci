@@ -38,7 +38,7 @@ out/native-cli --journal bank.db
 ```
 
 The guide describes the results, several files, and journals on several computers. If a program
-dies during a transfer between two files, the next program that opens them finishes the transfer. An object
+dies during a transfer between two files, another program that uses them finishes it. An object
 with counters for test coverage cannot have these actors so far.
 
 ## Moving between compilers
