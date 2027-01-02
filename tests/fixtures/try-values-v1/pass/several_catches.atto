@@ -29,7 +29,8 @@ fnc list(int n): int {
   return xs.size * 100 + xs[0];
 }
 pub susp fnc main(): int {
-  stdio.println(to_string(value(1) + value(2) + value(3) + value(4)));
+  val int a = value(1); val int b = value(2); val int c = value(3); val int d = value(4);
+  stdio.println(to_string(a + b + c + d));
   stdio.println(text(1) + text(2) + text(3) + try text(4) catch (e) e.message end);
   stdio.println(to_string(list(1)) + " " + to_string(list(2)) + " " + to_string(list(3)));
   return 42;
