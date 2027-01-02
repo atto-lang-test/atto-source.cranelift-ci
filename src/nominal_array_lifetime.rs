@@ -421,7 +421,10 @@ impl<'a> Region<'a> {
     }
     fn fresh_value(&self, value: &Guest) -> bool {
         match value {
-            Guest::New(..) | Guest::ArrayNew(_) | Guest::TextSplit(..) => true,
+            Guest::New(..)
+            | Guest::ArrayNew(_)
+            | Guest::TextSplit(..)
+            | Guest::TextCodepoints(_) => true,
             Guest::Local(local) => self.fresh.contains(local),
             Guest::Call(function, _) | Guest::CallOrdered(function, _, _) => {
                 self.lifetimes.fresh_result[*function]
@@ -449,7 +452,6 @@ impl<'a> Region<'a> {
             | Guest::TextField(..)
             | Guest::Replace(..)
             | Guest::TextLength(_)
-            | Guest::TextCodepoints(_)
             | Guest::TextFromCodepoints(..)
             | Guest::StartsWith(..)
             | Guest::TextContains(..)
@@ -506,6 +508,9 @@ impl<'a> Region<'a> {
             Guest::Local(local) if self.whole && *local < self.function.parameters => {
                 stores.parameters.insert(*local);
             }
+            // An object owns what its fields and elements hold, and what several
+            // owners share never changes. So nothing else can reach the target.
+            Guest::Field(_, _, owner) | Guest::ArrayGet(owner, _) => self.store_into(owner, stores),
             _ => stores.anywhere = true,
         }
     }
@@ -586,7 +591,9 @@ impl<'a> Region<'a> {
     fn makes_arrays(&self) -> bool {
         self.nodes.iter().any(|node| match node {
             Node::Code(_) => false,
-            Node::Value(Guest::ArrayNew(_) | Guest::TextSplit(..)) => true,
+            Node::Value(Guest::ArrayNew(_) | Guest::TextSplit(..) | Guest::TextCodepoints(_)) => {
+                true
+            }
             Node::Value(Guest::Call(function, _) | Guest::CallOrdered(function, ..)) => {
                 self.lifetimes.leaves_arrays[*function]
             }
