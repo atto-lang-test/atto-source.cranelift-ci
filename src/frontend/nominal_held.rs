@@ -75,7 +75,6 @@ fn parts(value: &mut Value) -> (Option<&mut Vec<Instruction>>, Vec<&mut Value>) 
         | Value::ToText(_, a)
         | Value::ChannelNew(_, a)
         | Value::Await(_, a)
-        | Value::HeldAwait(a, _, _)
         | Value::TrapAwait(_, a)
         | Value::TrapCall(_, _, a)
         | Value::TrapFlat(_, a) => vec![&mut **a],
@@ -108,6 +107,9 @@ fn parts(value: &mut Value) -> (Option<&mut Vec<Instruction>>, Vec<&mut Value>) 
         Value::InterfaceCall(_, receiver, all) => {
             std::iter::once(&mut **receiver).chain(all).collect()
         }
+        Value::HeldAwait(from, _, calls) => std::iter::once(&mut **from)
+            .chain(calls.iter_mut().flat_map(|(_, _, all)| all))
+            .collect(),
         Value::Sum(_, _, payload) => payload.iter_mut().map(|a| &mut **a).collect(),
         Value::CliStaticSelect(_, _, all, arms) => all
             .iter_mut()
