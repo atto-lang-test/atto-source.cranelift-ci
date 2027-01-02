@@ -19,6 +19,23 @@ function emit(text,ok=true){
 }
 try{
   const object=emit(source);assert.deepEqual(object,emit(source));
+  const canonical=`define durable actor Counter as
+  state {
+    let int count: 0;
+  }
+  receive(ActorMail<int> mail): void using state.write {
+    self.handle_state(critical-write |s| -> { set s.count += mail.value; });
+  }
+end`;
+  const expanded=canonical.replace('+=','<- s.count +');
+  for(const text of [canonical,expanded])assert.deepEqual(object,emit(text));
+  for(const bad of [
+    canonical.replace(' using state.write',''),canonical.replace('state.write','state.read'),
+    canonical.replace('): void',') -> void'),canonical.replace('set ', ''),
+    canonical.replace('+=','+ ='),expanded.replace('<-','< -'),
+    canonical.replace('critical-write','critical-read'),canonical.replace('s.count','self.count'),
+    expanded.replace('s.count +','s.balance +'),canonical.replace('+=','= s.count +'),
+  ])emit(bad,false);
   assert.deepEqual(object,emit(source.replaceAll('mail','event')));
   assert.notDeepEqual(object,emit(source.replaceAll('count','balance')));
   const block=source.replace('state count: int = 0;', 'state { let int count = 0; }');

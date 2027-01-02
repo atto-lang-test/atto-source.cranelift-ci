@@ -8011,7 +8011,11 @@ pub fn durable_counter_descriptor(source: &str) -> Result<Vec<u8>, String> {
     if !block {
         expect(&mut p, &[Punct(b':'), Word("int")])?;
     }
-    expect(&mut p, &[Punct(b'='), Number("0"), Punct(b';')])?;
+    let explicit_set = block && p.take(Punct(b':'))?;
+    if !explicit_set {
+        expect(&mut p, &[Punct(b'=')])?;
+    }
+    expect(&mut p, &[Number("0"), Punct(b';')])?;
     if block {
         expect(&mut p, &[Punct(b'}')])?;
     }
@@ -8031,15 +8035,25 @@ pub fn durable_counter_descriptor(source: &str) -> Result<Vec<u8>, String> {
         _ => return Err(deny()),
     };
     expect(&mut p, &[Word(mail), Punct(b')')])?;
-    // The existing lexer represents the arrow as two punctuators. Require
-    // contiguity before consuming them, not subtraction followed by >.
-    if p.current != Punct(b'-') || source.as_bytes().get(p.pos) != Some(&b'>') {
-        return Err(deny());
+    // The scalar lexer splits operators. Do not join across whitespace.
+    let compound = |p: &mut Parser<'_>, left, right| {
+        if p.current != Punct(left) || source.as_bytes().get(p.pos) != Some(&right) {
+            return Err(deny());
+        }
+        expect(p, &[Punct(left), Punct(right)])
+    };
+    if explicit_set {
+        expect(
+            &mut p,
+            &[
+                Punct(b':'), Word("void"), Word("using"), Word("state"),
+                Punct(b'.'), Word("write"), Punct(b'{'),
+            ],
+        )?;
+    } else {
+        compound(&mut p, b'-', b'>')?;
+        expect(&mut p, &[Word("void"), Punct(b'{')])?;
     }
-    expect(
-        &mut p,
-        &[Punct(b'-'), Punct(b'>'), Word("void"), Punct(b'{')],
-    )?;
     // Every actor, durable ones included, reaches its state through handle_state.
     let mut scan = Parser::new(source)?;
     let mut seen = [End; 3];
@@ -8078,23 +8092,25 @@ pub fn durable_counter_descriptor(source: &str) -> Result<Vec<u8>, String> {
         _ => return Err(deny()),
     };
     expect(&mut p, &[Word(guard), Punct(b'|')])?;
-    if p.current != Punct(b'-') || source.as_bytes().get(p.pos) != Some(&b'>') {
-        return Err(deny());
+    compound(&mut p, b'-', b'>')?;
+    expect(&mut p, &[Punct(b'{')])?;
+    if explicit_set {
+        expect(&mut p, &[Word("set")])?;
+    }
+    expect(&mut p, &[Word(guard), Punct(b'.'), Word(field)])?;
+    if explicit_set && p.current == Punct(b'+') {
+        compound(&mut p, b'+', b'=')?;
+    } else {
+        if explicit_set {
+            compound(&mut p, b'<', b'-')?;
+        } else {
+            expect(&mut p, &[Punct(b'=')])?;
+        }
+        expect(&mut p, &[Word(guard), Punct(b'.'), Word(field), Punct(b'+')])?;
     }
     expect(
         &mut p,
         &[
-            Punct(b'-'),
-            Punct(b'>'),
-            Punct(b'{'),
-            Word(guard),
-            Punct(b'.'),
-            Word(field),
-            Punct(b'='),
-            Word(guard),
-            Punct(b'.'),
-            Word(field),
-            Punct(b'+'),
             Word(mail),
             Punct(b'.'),
             Word("value"),
