@@ -243,7 +243,7 @@ impl Parser {
 }
 
 /// The hidden class behind `InvertedArray<class>`.
-fn store_class(class: &RawClass) -> RawClass {
+fn store_class(class: &RawClass, orders: &[RawFunction]) -> RawClass {
     let int = || syntax("int", vec![]);
     let method = |name: &str, params: Vec<(TypeSyntax, String)>, body| RawFunction {
         name: name.into(),
@@ -313,6 +313,12 @@ fn store_class(class: &RawClass) -> RawClass {
         erase.push(invoke(column.clone(), "pop", vec![]));
     }
     let (insert, remove) = ordered_edits(&columns, &values);
+    let mut sorting = orders.to_vec();
+    if !sorting.is_empty() {
+        let order = (syntax("Array", vec![int()]), "$order".to_owned());
+        let reorder = sort::reorder(&columns, &values);
+        sorting.push(method("$reorder", vec![order], reorder));
+    }
     let mut row_values = vec![(int(), "$row".to_owned())];
     row_values.extend(values.iter().cloned());
     RawClass {
@@ -337,13 +343,16 @@ fn store_class(class: &RawClass) -> RawClass {
                 }
             })
             .collect(),
-        methods: vec![
+        methods: [
             method("$push", values, push),
             method("$replace", row_values.clone(), replace),
             method("$insert", row_values, insert),
             method("erase_swap", vec![(int(), "$row".into())], erase),
             method("remove_at", vec![(int(), "$row".into())], remove),
-        ],
+        ]
+        .into_iter()
+        .chain(sorting)
+        .collect(),
         constructor: None,
         extends: None,
         implements: Vec::new(),
@@ -406,7 +415,12 @@ fn ordered_edits(columns: &[Expr], values: &[(TypeSyntax, String)]) -> (Vec<Stmt
 
 /// Adds one store for each inverted class and for each other class written
 /// as `InvertedArray<T>`, beside the class it stores.
-pub(super) fn add_store_classes(units: &mut [RawUnit]) {
+pub(super) fn add_store_classes(units: &mut [RawUnit]) -> Result<(), String> {
+    let orders = if units.iter().any(|unit| unit.sorts) {
+        sort::orders()?
+    } else {
+        Vec::new()
+    };
     let mut stored: Vec<(usize, String)> = Vec::new();
     for (unit, raw) in units.iter().enumerate() {
         stored.extend(
@@ -437,10 +451,11 @@ pub(super) fn add_store_classes(units: &mut [RawUnit]) {
         }
         // An unknown name is reported where its type is resolved.
         if let Some(class) = classes.iter().find(|class| class.name == name) {
-            let class = store_class(class);
+            let class = store_class(class, &orders);
             classes.push(class);
         }
     }
+    Ok(())
 }
 
 impl Declarations {
@@ -1272,7 +1287,16 @@ impl Checker<'_> {
                 let row = self.row_place(take(receiver), class, index, false)?;
                 self.snapshot(class, row.value)?
             }
-            ("erase_swap" | "remove_at", [_]) => {
+            ("sort_by_key", [_]) => {
+                return Err(error(
+                    "E_SORT_KEY: sort_by_key is a statement on a variable or a field that holds the rows",
+                ));
+            }
+            (
+                "erase_swap" | "remove_at" | "$reorder" | "$ordered_int" | "$ordered_bool"
+                | "$ordered_double" | "$ordered_text",
+                _,
+            ) => {
                 // An ordinary method; its bodies are declared with the store.
                 self.uses_arrays = true;
                 return Ok(None);

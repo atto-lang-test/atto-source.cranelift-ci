@@ -298,8 +298,8 @@ impl Checker<'_> {
                     "E_SEALED: an ActorTargets field is only broadcast to",
                 ));
             }
-            if self.declarations.state_cells(ty).is_none() {
-                return self.mail_state_array(scope, index, ty, mutable);
+            if matches!(ty, Ty::Class(_)) || self.declarations.state_cells(ty).is_none() {
+                return self.mail_state_owner(scope, index, ty, mutable);
             }
             return self.mail_state_read(index, ty);
         }
@@ -896,7 +896,7 @@ impl Checker<'_> {
             message_arms: Vec::new(),
             state_taken: HashSet::new(),
             in_init: false,
-            state_arrays: BTreeMap::new(),
+            state_owners: BTreeMap::new(),
             state_guard: None,
             migration_source: None,
             actor_member_stack: vec![],
