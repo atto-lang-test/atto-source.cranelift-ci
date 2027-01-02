@@ -507,19 +507,28 @@ impl Checker<'_> {
         self.arm_needs = arms;
         self.needs = nested;
     }
-    /// Before an arm of an `if` or `match` that gives a value. If that value is
+    /// Check an arm of an `if` or `match` that gives a value. If that value is
     /// all that the statement has left to do, `after` is what the code after it
     /// needs, and a loan ends here unless this arm uses it.
-    pub(super) fn enter_value_arm(
+    pub(super) fn value_arm(
         &mut self,
         scope: &mut Scope,
         arm: &Expr,
+        expected: Option<Ty>,
         after: &Option<BTreeSet<String>>,
-    ) {
+    ) -> Result<TypedValue, String> {
         if let Some(after) = after {
             Self::end_loans_unless(scope, |name, _| after.contains(name) || names(arm, name));
         }
         self.value_needs = after.clone().filter(|_| chooses(arm));
+        let value = self.expression_expected(scope, arm, expected);
+        if value.is_err()
+            && let Some(audit) = &mut self.audit
+        {
+            // Other loans are open here than around the statement.
+            audit.stopped(scope);
+        }
+        value
     }
     /// The names that hold a loan, or that a block of `statement` may set to one.
     fn may_lend<'s>(scope: &'s Scope, statement: &'s Stmt) -> impl Iterator<Item = &'s String> {

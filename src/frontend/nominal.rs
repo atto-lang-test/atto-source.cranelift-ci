@@ -7559,7 +7559,7 @@ impl<'d> Checker<'d> {
         let mut inner = scope.clone();
         let first = self.locals;
         let code = self.arm_bindings(&mut inner, before, arm)?;
-        let value = self.expression_expected(&mut inner, arm, expected)?;
+        let value = self.value_arm(&mut inner, arm, expected, &None)?;
         if value.root.is_some_and(|root| root >= first) {
             return Err(error(
                 "E_LIFETIME: the value of an if arm cannot borrow a binding of that arm",
@@ -7593,8 +7593,7 @@ impl<'d> Checker<'d> {
         });
         let mut loans = ArmLoans::before(self);
         let taken = self.state_taken.clone();
-        self.enter_value_arm(scope, yes, &after);
-        let yes = self.expression_expected(scope, yes, expected)?;
+        let yes = self.value_arm(scope, yes, expected, &after)?;
         loans.next_arm(self);
         let yes_taken = std::mem::replace(&mut self.state_taken, taken);
         let yes_end = match (&mut self.audit, paths) {
@@ -7605,8 +7604,7 @@ impl<'d> Checker<'d> {
             }
             _ => None,
         };
-        self.enter_value_arm(&mut alternate, no, &after);
-        let no = self.expression_expected(&mut alternate, no, expected.or(Some(yes.ty)))?;
+        let no = self.value_arm(&mut alternate, no, expected.or(Some(yes.ty)), &after)?;
         if let (Some(audit), Some((moves, _))) = (&mut self.audit, paths) {
             let no_end = audit.leave_value(moves);
             audit.join(yes_end, no_end);
