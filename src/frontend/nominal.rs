@@ -48,7 +48,7 @@ mod errors;
 mod function;
 pub(crate) use function::Targets;
 #[allow(unused_imports)] // Used by the copy in atto-source.rs.
-pub(crate) use interface::{ActorInterface, ActorKind, ActorType};
+pub(crate) use interface::{ActorInterface, ActorKind, ActorType, Widths};
 #[path = "nominal_export.rs"]
 mod export;
 #[path = "nominal_extension.rs"]
@@ -4083,6 +4083,8 @@ pub(crate) struct Program {
     /// The actors another host could run, in source order.
     #[allow(dead_code)]
     pub(crate) actor_interfaces: Vec<ActorInterface>,
+    #[allow(dead_code)]
+    pub(crate) widths: Widths,
     /// For each function and then each task that suspends, how each local is laid
     /// out. `None` if another host cannot put its values away and read them back.
     #[allow(dead_code)]
@@ -12032,12 +12034,14 @@ fn checked_units(
     let actor_interfaces = declarations.actor_interfaces()?;
     let local_layouts = declarations.local_layouts(&functions, &tasks);
     let error_layouts = declarations.error_layouts();
+    let widths = declarations.widths();
     let array_free = declarations.array_free_types();
     let threads = declarations.thread_entries.take();
     Ok(entry.map(|entry| Program {
         local_types: declarations.local_types.take(),
         mail_actors,
         actor_interfaces,
+        widths,
         local_layouts,
         error_layouts,
         errors: declarations.error_identities(),
@@ -12919,6 +12923,23 @@ mod library_checks {
         );
         let failure = check(&unsupported_storage, &[]).unwrap_err();
         assert!(failure.contains("E_LIFETIME"), "{failure}");
+    }
+
+    #[test]
+    fn a_type_has_a_word_for_its_case_and_each_cell() {
+        let source = "define enum Color { Red, Green }
+define enum Shape { Dot, Box { wide: int, high: int }, Line { size: int, color: Color } }
+fnc color(): Color { return Color.Red; }
+fnc shape(): Shape { return Shape.Dot; }
+fnc maybe(): Option<Shape> { return None; }
+fnc both(): Result<Option<Option<int>>, Error> { return Ok(None); }
+pub fnc main(): int { return 0; }";
+        let program = parse(source, &[]).unwrap();
+        let words: Vec<usize> = (program.functions.iter())
+            .map(|function| program.widths.of(function.result))
+            .collect();
+        // The fields of `Line` use the places of `Box`.
+        assert_eq!(words, [1, 3, 4, 4, 1]);
     }
 
     #[test]
