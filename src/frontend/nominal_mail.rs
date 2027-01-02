@@ -523,7 +523,10 @@ impl Declarations {
         };
         let kind = |ty: &Ty| match ty {
             Ty::Int | Ty::Double | Ty::Bool | Ty::Enum(_) => Ok(STATE_ARRAY),
-            Ty::Text => Ok(STATE_TEXT_ARRAY),
+            Ty::Text => {
+                self.text_in_state.set(true);
+                Ok(STATE_TEXT_ARRAY)
+            }
             _ => Err(error(
                 "E_STATE: an array in actor state holds int, double, bool, String or plain enum values",
             )),
