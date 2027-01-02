@@ -369,8 +369,7 @@ fn cleanups_in_cleanups(depth: usize) -> String {
 
 #[test]
 fn each_way_out_has_a_cleanup_of_its_own() {
-    let start =
-        "let mut a = new Box(); let int n = 0; while n < 9 do set n <- n + 1; try { set n <- show(a);";
+    let start = "let mut a = new Box(); let int n = 0; while n < 9 do set n <- n + 1; try { set n <- show(a);";
     let end =
         "} finally { val w = borrow! mut a; set n <- w.grow(); } set n <- show(a); done return n;";
     // A failure and the end of the body are ways out of every one.
