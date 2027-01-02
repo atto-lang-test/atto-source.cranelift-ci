@@ -1279,7 +1279,12 @@ impl Checker<'_> {
         let takes = subject.access == Access::Own;
         // A payload that has to be awaited, joined or closed would be dropped by
         // an arm that does not name it.
-        if takes && !self.declarations.enum_owns(subject.ty) {
+        let optional_error = matches!(subject.ty, Ty::Option(_))
+            && matches!(
+                self.declarations.sum_payload(subject.ty, true)?,
+                Ty::Error | Ty::ErrorClass(_)
+            );
+        if takes && !optional_error && !self.declarations.enum_owns(subject.ty) {
             return Err(error(
                 "E_TYPE: this match requires int, bool, String, enum, or nested Option and Result payloads, or ones that an arm can own",
             ));
