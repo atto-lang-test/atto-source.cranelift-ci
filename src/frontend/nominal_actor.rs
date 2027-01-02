@@ -60,11 +60,25 @@ fn no_control(name: &str, owner: &str) -> String {
 }
 /// An error in a layout. Must match ORES_SOURCE_VALUE_ERROR.
 const ERROR_VALUE: u32 = 11;
-/// A function value in a layout. Must match ORES_SOURCE_VALUE_FUNCTION.
+/// A value that is one of several records, such as a function value, in a layout. Must
+/// match ORES_SOURCE_VALUE_FUNCTION.
 const FUNCTION_VALUE: u32 = 12;
 /// A Future that a task gets or brings: only its handle moves.
 const FUTURE_VALUE: u32 = 13;
 
+/// Where a value goes, which decides what it may be.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Goes {
+    /// To an actor.
+    Mail,
+    /// To or from a task: also errors, products, Futures and `Sendable`
+    /// functions.
+    Task,
+    /// Nowhere. An actor or a waiting function keeps it: also values that are one of
+    /// several records, which are function values, kept calls and objects behind an
+    /// interface.
+    Stays,
+}
 impl Declarations {
     pub(super) fn union_members(&self, ty: Ty) -> Vec<Ty> {
         if let Ty::Union(index) = ty {
@@ -83,16 +97,12 @@ impl Declarations {
         Ty::Channel(id)
     }
     pub(super) fn actor_value_layout(&self, ty: Ty) -> Result<ActorValueLayout, String> {
-        let layout = self.value_layout(ty, false)?;
-        if layout.nodes.iter().any(|node| node.kind == FUNCTION_VALUE) {
-            return Err(error("a function cannot be sent to an actor"));
-        }
-        Ok(layout)
+        self.value_layout(ty, Goes::Mail)
     }
     /// What goes to or comes from a task, also through a channel. That may hold
     /// `Sendable` functions, which `settle_functions` fills in at the end.
     pub(super) fn task_value_layout(&self, ty: Ty) -> Result<ActorValueLayout, String> {
-        self.value_layout(ty, true)
+        self.value_layout(ty, Goes::Task)
     }
     /// Gives each function value and error in `layout` the records that it can be.
     /// That is known once every function value of the program has been checked.
@@ -114,7 +124,10 @@ impl Declarations {
                 layout.nodes[at].schema = 0;
             }
             let records = match ty {
-                Some(ty) => self.function_records(ty),
+                Some(ty) => (self.records.borrow().iter())
+                    .filter(|record| record.of == Ty::Worker(ty))
+                    .map(|record| (record.class, record.fields.clone()))
+                    .collect(),
                 None => self.error_records(),
             };
             if let Some(&(child_begin, child_count)) = known.get(&ty) {
@@ -161,11 +174,10 @@ impl Declarations {
         }
         Ok(())
     }
-    /// With `stays`, also of what an actor can keep but not send: errors and products.
-    pub(super) fn value_layout(&self, ty: Ty, stays: bool) -> Result<ActorValueLayout, String> {
+    pub(super) fn value_layout(&self, ty: Ty, goes: Goes) -> Result<ActorValueLayout, String> {
         fn visit(
             d: &Declarations,
-            stays: bool,
+            goes: Goes,
             ty: Ty,
             stack: &mut Vec<Ty>,
             layout: &mut ActorValueLayout,
@@ -174,6 +186,19 @@ impl Declarations {
                 return Err(error("recursive or excessive Sendable value shape"));
             }
             stack.push(ty);
+            if goes == Goes::Stays
+                && matches!(
+                    ty,
+                    Ty::Interface(_) | Ty::Function(_) | Ty::Worker(_) | Ty::Future(_)
+                )
+            {
+                let children = one_of(d, ty, stack, layout)?;
+                if children.is_empty() {
+                    return Err(error("nothing of this type is ever made"));
+                }
+                stack.pop();
+                return Ok(node(layout, (FUNCTION_VALUE, 0, children, 0)));
+            }
             let (kind, schema, children, writable_fields) = match ty {
                 Ty::Int => (1, 0, vec![], 0),
                 // A general actor reference is an unforgeable address.
@@ -185,8 +210,11 @@ impl Declarations {
                 Ty::Channel(id) => (10, 0, vec![d.channel_types.borrow()[id]], 0),
                 Ty::Void => (5, 0, vec![], 0),
                 Ty::Enum(_) => (1, 0, vec![], 0),
-                Ty::Future(_) | Ty::TaskFuture(_) if stays => (FUTURE_VALUE, 0, vec![], 0),
-                Ty::Worker(id) => (FUNCTION_VALUE, id as i64 + 1, vec![], 0),
+                Ty::Future(_) | Ty::TaskFuture(_) if goes == Goes::Task => {
+                    (FUTURE_VALUE, 0, vec![], 0)
+                }
+                // `settle_functions` turns the number into the records.
+                Ty::Worker(id) if goes == Goes::Task => (FUNCTION_VALUE, id as i64 + 1, vec![], 0),
                 Ty::Data(id) => (
                     4,
                     Declarations::enum_schema(id),
@@ -216,22 +244,30 @@ impl Declarations {
                     (7, Declarations::sum_schema(ty).unwrap(), vec![ok, err], 0)
                 }
                 Ty::Array(id) => (8, 0, vec![d.array_element(id)], 0),
-                Ty::Product(id) | Ty::OwningProduct(id) if stays => {
+                Ty::Product(id) | Ty::OwningProduct(id) if goes != Goes::Mail => {
                     let parts = d.product_types.borrow()[id].clone();
                     (4, Declarations::product_schema(id), parts, 0)
                 }
                 // Its class, which `Program::error_layouts` lists, is in the record.
-                Ty::Error | Ty::ErrorClass(_) if stays => (ERROR_VALUE, ERROR_SCHEMA, vec![], 0),
+                Ty::Error | Ty::ErrorClass(_) if goes != Goes::Mail => {
+                    (ERROR_VALUE, ERROR_SCHEMA, vec![], 0)
+                }
                 _ => return Err(error("non-Sendable actor/task transfer shape")),
             };
             let mut edges = Vec::new();
             for child in children {
-                edges.push(visit(d, stays, child, stack, layout)?);
+                edges.push(visit(d, goes, child, stack, layout)?);
             }
+            stack.pop();
+            Ok(node(layout, (kind, schema, edges, writable_fields)))
+        }
+        fn node(
+            layout: &mut ActorValueLayout,
+            (kind, schema, children, writable_fields): (u32, i64, Vec<u64>, u64),
+        ) -> u64 {
             let child_begin = layout.edges.len() as u64;
-            let child_count = edges.len() as u64;
-            layout.edges.extend(edges);
-            let index = layout.nodes.len() as u64;
+            let child_count = children.len() as u64;
+            layout.edges.extend(children);
             layout.nodes.push(ActorValueNode {
                 kind,
                 schema,
@@ -239,15 +275,39 @@ impl Declarations {
                 child_count,
                 writable_fields,
             });
-            stack.pop();
-            Ok(index)
+            layout.nodes.len() as u64 - 1
+        }
+        /// The records that a value of this type can be, each with its own schema.
+        fn one_of(
+            d: &Declarations,
+            ty: Ty,
+            stack: &mut Vec<Ty>,
+            layout: &mut ActorValueLayout,
+        ) -> Result<Vec<u64>, String> {
+            let mut children = Vec::new();
+            if let Ty::Interface(interface) = ty {
+                for class in 0..d.classes.len() {
+                    if d.implements.contains(&(class, interface)) {
+                        children.push(visit(d, Goes::Stays, Ty::Class(class), stack, layout)?);
+                    }
+                }
+                return Ok(children);
+            }
+            for record in d.records.borrow().iter().filter(|record| record.of == ty) {
+                let fields = record.fields.iter();
+                let fields = fields
+                    .map(|field| visit(d, Goes::Stays, *field, stack, layout))
+                    .collect::<Result<Vec<_>, _>>()?;
+                children.push(node(layout, (4, record.class as i64 + 1, fields, 0)));
+            }
+            Ok(children)
         }
         let mut layout = ActorValueLayout {
             nodes: vec![],
             edges: vec![],
             root: 0,
         };
-        layout.root = visit(self, stays, ty, &mut vec![], &mut layout)?;
+        layout.root = visit(self, goes, ty, &mut vec![], &mut layout)?;
         Ok(layout)
     }
     pub(super) fn actor_index(&self, unit: usize, ty: &TypeSyntax) -> Result<usize, String> {

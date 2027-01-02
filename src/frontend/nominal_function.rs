@@ -41,8 +41,6 @@ pub(super) struct FunctionType {
     params: Vec<Ty>,
     pub(super) result: Ty,
     targets: Targets,
-    /// For a `Sendable` function: the records of its values.
-    records: Vec<(usize, Vec<Ty>)>,
 }
 /// The class or environment, and the function, behind each possible receiver.
 /// A function type learns its targets while the program is checked.
@@ -74,9 +72,9 @@ struct Capture {
 /// The compiled body of one function value. Its first parameter is the record.
 pub(super) struct Lambda {
     ty: usize,
+    /// The types of the captured values, in the order of the record.
+    captures: Vec<Ty>,
     function: Function,
-    /// The types of the fields of the record.
-    fields: Vec<Ty>,
 }
 
 impl Parser {
@@ -514,10 +512,6 @@ impl Declarations {
     pub(super) fn has_workers(&self) -> bool {
         self.function_types.borrow().iter().any(|ty| ty.worker)
     }
-    /// The records that a value of this type can be, with the types of their fields.
-    pub(super) fn function_records(&self, ty: usize) -> Vec<(usize, Vec<Ty>)> {
-        self.function_types.borrow()[ty].records.clone()
-    }
     fn function_type(&self, suspends: bool, params: Vec<Ty>, result: Ty) -> Ty {
         self.function_type_of(false, suspends, params, result)
     }
@@ -533,7 +527,6 @@ impl Declarations {
             types.push(FunctionType {
                 suspends,
                 worker,
-                records: Vec::new(),
                 params,
                 result,
                 targets: Targets::default(),
@@ -558,17 +551,20 @@ impl Declarations {
     /// Adds the bodies of function values behind the declared functions and makes
     /// them the targets of their types. True when a call has to choose.
     pub(super) fn link_lambdas(&self, lambdas: Vec<Lambda>, functions: &mut Vec<Function>) -> bool {
-        let mut types = self.function_types.borrow_mut();
+        let types = self.function_types.borrow();
         for (index, lambda) in lambdas.into_iter().enumerate() {
-            let ty = &mut types[lambda.ty];
-            if ty.worker {
-                ty.records.push((ENVIRONMENT + index, lambda.fields));
-            }
+            let ty = &types[lambda.ty];
+            let own = if ty.worker { Ty::Worker } else { Ty::Function };
             let targets = &ty.targets;
             targets
                 .0
                 .borrow_mut()
                 .push((ENVIRONMENT + index, functions.len()));
+            self.records.borrow_mut().push(Record {
+                of: own(lambda.ty),
+                class: ENVIRONMENT + index,
+                fields: lambda.captures,
+            });
             functions.push(lambda.function);
         }
         let mut choose = false;
@@ -1185,8 +1181,8 @@ impl Checker<'_> {
         self.lambdas.extend(inner.lambdas);
         self.lambdas.push(Lambda {
             ty,
+            captures: captures.iter().map(|capture| capture.ty).collect(),
             function,
-            fields: captures.iter().map(|capture| capture.ty).collect(),
         });
         if self.lambda_base + self.lambdas.len() > MAX_LAMBDAS {
             return Err(error("function value limit"));

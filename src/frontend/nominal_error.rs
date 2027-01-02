@@ -375,7 +375,8 @@ impl Declarations {
     }
     /// The fields of every error class, as in `Program::error_layouts`.
     pub(super) fn error_layouts(&self) -> Vec<Option<Vec<ActorValueLayout>>> {
-        let layout = |field: &ErrorField| self.value_layout(field.ty, true).ok();
+        let layout =
+            |field: &ErrorField| self.value_layout(field.ty, generic_actor::Goes::Stays).ok();
         let fields = |class: &ErrorClass| class.fields.iter().map(layout).collect();
         self.errors.iter().map(fields).collect()
     }
