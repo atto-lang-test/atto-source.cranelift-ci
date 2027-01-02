@@ -8102,7 +8102,7 @@ pub fn durable_counter_descriptor(source: &str) -> Result<Vec<u8>, String> {
         compound(&mut p, b'+', b'=')?;
     } else {
         if explicit_set {
-            compound(&mut p, b'<', b'-')?;
+            expect(&mut p, &[Word("<-")])?;
         } else {
             expect(&mut p, &[Punct(b'=')])?;
         }
@@ -8207,29 +8207,37 @@ pub fn durable_scalar_schema(source: &str) -> Result<(Vec<u8>, Vec<u8>), String>
     let mut names = std::collections::BTreeSet::new();
     let mut tags = Vec::new();
     let mut payload = Vec::new();
-    while p.current == Word("state") {
+    let state = p.take(Word("state"))?;
+    let block = state && p.take(Punct(b'{'))?;
+    let mut another = if block { p.current != Punct(b'}') } else { state };
+    while another {
         if tags.len() >= 256 {
             return Err(deny());
         }
-        take(&mut p, Word("state"))?;
-        let field = name(&mut p)?;
+        let (field, ty) = if block {
+            take(&mut p, Word("let"))?;
+            let ty = p.current;
+            p.next()?;
+            let field = name(&mut p)?;
+            take(&mut p, Punct(b':'))?;
+            (field, ty)
+        } else {
+            let field = name(&mut p)?;
+            take(&mut p, Punct(b':'))?;
+            let ty = p.current;
+            p.next()?;
+            take(&mut p, Punct(b'='))?;
+            (field, ty)
+        };
         if !names.insert(field) {
             return Err(deny());
         }
         sized(&mut sig, field);
-        take(&mut p, Punct(b':'))?;
-        let tag = match p.current {
-            Word("int") => {
-                take(&mut p, Word("int"))?;
-                1u8
-            }
-            Word("bool") => {
-                take(&mut p, Word("bool"))?;
-                2u8
-            }
+        let tag = match ty {
+            Word("int") => 1u8,
+            Word("bool") => 2u8,
             _ => return Err(deny()),
         };
-        take(&mut p, Punct(b'='))?;
         tags.push(tag);
         sig.push(tag);
         payload.push(tag);
@@ -8265,6 +8273,10 @@ pub fn durable_scalar_schema(source: &str) -> Result<(Vec<u8>, Vec<u8>), String>
             payload.push(value);
         }
         take(&mut p, Punct(b';'))?;
+        another = if block { p.current != Punct(b'}') } else { p.take(Word("state"))? };
+    }
+    if block {
+        take(&mut p, Punct(b'}'))?;
     }
     take(&mut p, Word("end"))?;
     if p.current != End {

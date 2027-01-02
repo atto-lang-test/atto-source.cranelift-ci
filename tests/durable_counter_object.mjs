@@ -19,6 +19,19 @@ function emit(text,ok=true){
 }
 try{
   const object=emit(source);assert.deepEqual(object,emit(source));
+  const schema='define durable actor Counter as state { let int count: 0; let int limit: 1000; } end';
+  const previous='define durable actor Counter as state count: int = 0; state limit: int = 1000; end';
+  function codec(text,ok=true){
+    const input=join(dir,'schema.atto');
+    writeFileSync(input,text);
+    const r=run(cli,['emit-durable-scalar-object',input]);
+    assert.equal(r.status,ok?0:1,r.stderr);
+    if(!ok){assert.equal(r.stdout.length,0);assert.ok(r.stderr.toString().trim());}
+    return r.stdout;
+  }
+  assert.deepEqual(codec(schema),codec(previous));
+  for(const bad of [schema.replace('limit','count'),schema.replace('1000','9223372036854775808'),
+    schema.replace('}',''),schema.replace('1000','load()')])codec(bad,false);
   const canonical=`define durable actor Counter as
   state {
     let int count: 0;
