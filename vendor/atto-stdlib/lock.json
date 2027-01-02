@@ -816,6 +816,12 @@
       "output_sha256": "10e22bc6fb2b8a764df3fd3c964c23f1f20c0f0ea7af169474ba7d8caee4963c"
     },
     {
+      "source": "stdlib/core/tensor.atto",
+      "output": "stdlib/core/tensor.atto",
+      "source_sha256": "fc766004bc943c0f7abab7c696a132c23109eea58a441cd5adf7fc2919d3c79c",
+      "output_sha256": "fc766004bc943c0f7abab7c696a132c23109eea58a441cd5adf7fc2919d3c79c"
+    },
+    {
       "source": "stdlib/core/time_index_aligned_layout.atto",
       "output": "stdlib/core/time_index_aligned_layout.atto",
       "source_sha256": "971ffc158c5c3b8fcfd2ac57f4d6bfb447a72b1a82248d1d9d19c05418f8c719",

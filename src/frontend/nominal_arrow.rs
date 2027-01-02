@@ -143,6 +143,7 @@ impl Binding {
     }
     pub(super) fn end_loans(&mut self) {
         self.loan_root = None;
+        self.loan_field = None;
         self.lenders.clear();
     }
     /// This local holds what it holds on either of two paths. A loan that is
@@ -157,6 +158,7 @@ impl Binding {
             || self.loan_root != other.loan_root
             || self.lenders != other.lenders
         {
+            self.loan_field = None;
             self.lenders = self.lent_by().chain(other.lent_by()).collect();
             self.loan_root = (!self.lenders.is_empty()).then_some(self.index);
             self.access = Access::Read;
@@ -164,6 +166,7 @@ impl Binding {
     }
     /// Before a loop: this may also borrow from `lenders` at the start of a round.
     pub(super) fn widen(&mut self, lenders: impl Iterator<Item = usize>) {
+        self.loan_field = None;
         self.lenders = self.lent_by().chain(lenders).collect();
         self.loan_root = (!self.lenders.is_empty()).then_some(self.index);
         self.access = Access::Read;
@@ -271,6 +274,17 @@ impl Checker<'_> {
         if let Some(borrower) = Self::lent_to(scope, index) {
             return Err(error(format!(
                 "E_BORROW: {name} cannot be set while {borrower} borrows it"
+            )));
+        }
+        // `f(b, try set b <- c; 1 catch (e) 2 end)`: the call already holds the old
+        // value, and setting an array frees it.
+        let (reads, fields, writes) = &self.enclosing_loans;
+        if reads.contains(&index)
+            || writes.contains(&index)
+            || fields.iter().any(|(root, _)| *root == index)
+        {
+            return Err(error(format!(
+                "E_BORROW: {name} cannot be set here, because the expression around this try still uses it; bind the value of the try to a local first"
             )));
         }
         let root = match value.access {
