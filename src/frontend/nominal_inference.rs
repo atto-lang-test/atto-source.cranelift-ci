@@ -485,8 +485,11 @@ impl Checker<'_> {
             (ty, shared)
         };
         if let Some((of, unit)) = shared {
-            let function = &declarations.templates.functions
-                [&(unit, members::function_name(name).to_owned(), args.len() + 1)];
+            let function = &declarations.templates.functions[&(
+                unit,
+                members::function_name(name).to_owned(),
+                args.len() + 1,
+            )];
             let how = self.receiver_use(scope, receiver, ty);
             let mut all = vec![receiver.as_ref().clone()];
             all.extend_from_slice(args);
