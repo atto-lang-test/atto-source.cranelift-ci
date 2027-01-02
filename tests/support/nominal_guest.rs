@@ -171,6 +171,16 @@ int32_t ores_string_split_literal(void *region, int64_t handle, int64_t text, in
     return oreslang_int_array_try_add(region, handle,
         ores_string_literal(texts[text - 1].data + from, texts[text - 1].size - from));
 }
+int32_t ores_string_region_decode_codepoints(int64_t text, void *region, int64_t handle) {
+    const unsigned char *at = (const unsigned char *)texts[text - 1].data, *end = at + texts[text - 1].size;
+    while (at < end) {
+        int more = *at < 0x80 ? 0 : *at < 0xe0 ? 1 : *at < 0xf0 ? 2 : 3;
+        int64_t point = more ? *at & (0x3f >> more) : *at;
+        for (++at; more-- > 0; ++at) point = point << 6 | (*at & 0x3f);
+        oreslang_int_array_try_add(region, handle, point);
+    }
+    return 1;
+}
 int32_t oreslang_nominal_entry_v1(int64_t *);
 #ifdef COVERAGE_SITES
 /* Exits normally after a checked failure, to show the counts before it. */
