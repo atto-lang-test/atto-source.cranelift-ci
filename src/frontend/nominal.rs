@@ -6956,7 +6956,7 @@ impl<'d> Checker<'d> {
             },
         );
         if let Some(audit) = &mut self.audit {
-            audit.bind(index, ty, access, loan_root);
+            audit.bind(index, ty, access, loan_root, flavor.rebinds());
         }
         Ok(index)
     }
@@ -10645,14 +10645,6 @@ impl<'d> Checker<'d> {
             self.end_unused_loans(scope, &body[statement_index..]);
             self.enter_statement(scope, &body[statement_index..]);
             self.widen_for_rounds(scope, statement);
-            if let Some(audit) = &mut self.audit
-                && scope.values().any(|binding| binding.widened)
-            {
-                // It may borrow before the graph gets to what makes it borrow.
-                audit.unsupported(
-                    "local that borrows after a round outside ownership graph profile",
-                );
-            }
             self.end_call_loans();
             if returned {
                 return Err(error("unreachable statement"));
