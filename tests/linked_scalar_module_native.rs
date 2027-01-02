@@ -1418,7 +1418,15 @@ router = "router"
         "provider/.atto.pkg.toml",
         &provider("../provider").replace(itself, ""),
     );
-    // The library imports a file of the app, and that file imports nothing.
+    // The library imports a file of the app, and that file imports nothing. The
+    // library has a file with the same path, which must not take its place.
+    project.write(
+        "provider/src/base.atto",
+        "namespace base;\n\
+        define pub module base as\n\
+          pub fnc one(int n): int { return n + 900; }\n\
+        end\n",
+    );
     project.write(
         "provider/src/router.atto",
         "namespace router;\n\
@@ -1447,15 +1455,18 @@ router = "router"
     );
     // The same name in two folders stays an error inside a cycle, and a package
     // that depends on itself is one too.
-    project.write(
-        "provider/.atto.pkg.toml",
-        &provider("../provider").replace("\"../app\"", "\"../other\""),
-    );
+    let manifest = project.base.join("provider/.atto.pkg.toml");
+    fs::write(
+        &manifest,
+        provider("../provider").replace("\"../app\"", "\"../other\""),
+    )
+    .expect("replace the manifest");
     reject_all(&path, "E_PACKAGE_DUPLICATE");
-    project.write(
-        "provider/.atto.pkg.toml",
-        &provider("../provider").replace("\"@acme.demo.app\" = { path = \"../app\" }\n", ""),
-    );
+    fs::write(
+        &manifest,
+        provider("../provider").replace("\"@acme.demo.app\" = { path = \"../app\" }\n", ""),
+    )
+    .expect("replace the manifest");
     reject_all(
         &path,
         "E_PACKAGE_CYCLE: '@acme.demo.provider' depends on itself",
