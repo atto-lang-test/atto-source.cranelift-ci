@@ -3363,6 +3363,7 @@ impl Parser {
                 };
                 let mut function = self.function(name, public, false, routine)?;
                 function.suspends = suspends;
+                generics::waits_with_sendable(&mut function)?;
                 self.cover_suspends(suspends);
                 functions.push(function);
             }
@@ -10415,6 +10416,11 @@ impl<'d> Checker<'d> {
         if signature.suspends && self.state_guard.is_some() {
             return Err(error("suspending helper in state guard"));
         }
+        if signature.suspends
+            && let Some(class) = signature.owner
+        {
+            self.declarations.class_goes_to_tasks(class, &signature.name)?;
+        }
         // The receiver, then the arguments. A named argument is looked up again
         // later, and only a synchronous call admits one.
         let lends = |loan: Loan| {
@@ -13503,6 +13509,26 @@ pub fnc main(): int { return 0; }";
             [0, 1].map(|case| program.widths.part(schema, case)),
             [(2, 1), (1, 1)]
         );
+    }
+
+    #[test]
+    fn the_words_of_an_array_and_of_its_elements() {
+        let source = "define class Row as pub val int at; pub val String name; end
+fnc rows(): Array<Row> { let Array<Row> rows = []; return rows; }
+fnc found(): Result<Array<int>, String> { return Err(\"\"); }
+pub fnc main(): int { return 0; }";
+        let program = parse(source, &[]).unwrap();
+        let widths = &program.widths;
+        let (rows, found) = (program.functions[0].result, program.functions[1].result);
+        assert_eq!(widths.element(rows), Some([Ty::Int, Ty::Text].as_slice()));
+        // An array and a string have no word in common.
+        let [Ty::Int, numbers @ Ty::Array(_), Ty::Text] = widths.words(found)[..] else {
+            panic!("{:?}", widths.words(found));
+        };
+        assert_eq!(widths.element(numbers), Some([Ty::Int].as_slice()));
+        assert_eq!(widths.element(Ty::Int), None);
+        let schema = Declarations::sum_schema(found).unwrap();
+        assert_eq!(widths.word_of_schema(schema, 1), Some(numbers));
     }
 
     #[test]
