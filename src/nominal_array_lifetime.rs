@@ -838,7 +838,10 @@ impl ArrayLifetimes {
             return RoundFrees::default();
         }
         let mut tables = round.makes();
-        if tables != 0 && !objects.is_empty() {
+        if tables == 0 {
+            return RoundFrees::default();
+        }
+        if !objects.is_empty() {
             // Only the mark of this table tells which of them the round made.
             tables |= RECORDS;
         }

@@ -263,7 +263,7 @@ end
 ";
 /// Each loop runs more rounds than a table has places. The parts are what comes
 /// before it, one round, what the program prints afterwards, and the result.
-const KEPT: [(&str, &str, &str, &str, &str); 9] = [
+const KEPT: [(&str, &str, &str, &str, &str); 10] = [
     (
         "numbers",
         "let Num a = new Num(0);",
@@ -320,6 +320,14 @@ const KEPT: [(&str, &str, &str, &str, &str); 9] = [
         "if i < 10 do for (let int j = 0; j < 7000; set j <- j + 1) { set a <- a.more(); } fi",
         "a.shown()",
         "w70000 70000 w69999!",
+    ),
+    // Nothing to free: the round only chooses an object that was there.
+    (
+        "chooses",
+        "let Num a = new Num(1); let Num b = new Num(2);",
+        "if i > 5 do set a <- b; fi",
+        "to_string(a.n + b.n)",
+        "4",
     ),
     (
         "leaves-early",
