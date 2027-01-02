@@ -1503,6 +1503,14 @@ impl Parser {
             if let Some(arguments) = self.call_type_arguments(&value) {
                 value = Expr::Generic(Box::new(value), arguments);
             }
+            if self.braced_case(&value) {
+                self.at += 1;
+                value = self
+                    .variant_fields(value, depth)?
+                    .map_err(|_| error("enum fields"))?;
+                self.need(")")?;
+                continue;
+            }
             if self.peek() == "(" {
                 let mut args = self.arguments(depth + 1)?;
                 let called = match &value {
