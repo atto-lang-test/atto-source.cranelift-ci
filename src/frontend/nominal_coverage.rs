@@ -124,10 +124,6 @@ pub(crate) struct Inventory {
 
 /// Words with no facts and no counters yet. A source that uses one is refused.
 const REFUSED: &[&str] = &[
-    "select",
-    "readch",
-    "writech",
-    "Channel",
     "Stream",
     "HttpServer",
     "recover",

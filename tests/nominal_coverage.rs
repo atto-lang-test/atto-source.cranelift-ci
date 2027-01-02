@@ -256,7 +256,6 @@ pub fnc main(): int { return f(1); }
 fn programs_without_a_counter_lowering_are_refused() {
     let main = "pub fnc main(): int { return 0; }";
     for (name, source) in [
-        ("channel", "fnc f(Channel<int> c): int { return 0; }"),
         (
             "value-match",
             "fnc f(Option<int> o): int { val int x = match o over on Some(v) -> v, on None -> 1, end; return x; }",

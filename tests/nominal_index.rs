@@ -431,9 +431,11 @@ pub fnc main(): int {
 fn unsupported_and_wrong_programs_give_no_facts() {
     for (name, source, expected) in [
         (
-            "channel",
-            "fnc f(Channel<int> c): int { return 0; }
-pub fnc main(): int { return 0; }",
+            "module",
+            "define module m as
+  pub fnc one(): int { return 1; }
+end
+pub fnc main(): int { return m.one(); }",
             "E_INDEX_UNSUPPORTED",
         ),
         (
@@ -1281,5 +1283,47 @@ pub fnc main(): int { return make(1, 2); }
     assert_eq!(
         gaps_of(&facts, "make/2"),
         "[\"parameters-and-results-of-lambdas-not-exported\"]"
+    );
+}
+
+/// A channel holds what was written to it.
+#[test]
+fn values_go_into_a_channel_and_out_of_it() {
+    let facts = facts(
+        "channels",
+        "susp fnc pass(int a, int b): int {
+  val line = Channel<int>.bounded(2);
+  writech line, a + b;
+  val n = readch line;
+  writech line, n;
+  return await select<int> over
+    when readch line: int m -> m
+  end;
+}
+pub susp fnc main(): int { return await pass(1, 2); }
+",
+    );
+    let flows: Vec<_> = named(&facts, "pass/2")
+        .into_iter()
+        .filter(|row| row.contains(" <- ") || row.starts_with("write line"))
+        .collect();
+    assert_eq!(
+        flows,
+        [
+            "write line@0 2:3 null",
+            "write line@0 3:11 null",
+            "write line@0 5:11 null",
+            "line@0 <- a@0 DERIVED_FROM 3:11 null",
+            "line@0 <- b@0 DERIVED_FROM 3:11 null",
+            "n@0 <- line@0 DERIVED_FROM 4:3 null",
+            "line@0 <- n@0 DERIVED_FROM 5:11 null",
+            "m@0 <- line@0 DERIVED_FROM 7:27 null",
+            "return <- line@0 DERIVED_FROM 6:3 null",
+            "return <- m@0 DERIVED_FROM 6:3 null",
+        ]
+    );
+    assert_eq!(
+        gaps_of(&facts, "pass/2"),
+        "[\"select arms are not guard-indexed\"]"
     );
 }

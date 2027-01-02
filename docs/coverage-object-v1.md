@@ -55,6 +55,7 @@ are as above. The map target ends in `-nominal-object`.
 - So do the statements in a lambda: they count each time the lambda is called. In
   `|x| -> x + 1` the value after the arrow is a statement. atto-source.rs gives a
   lambda a name of its own that changes when other code does.
+- The arms of a `select` have no site of their own.
 - A generic function or class is one declaration, with the key that it has without
   its type parameters: `pick/3` for `fnc pick<T>(...)`. The hits of all its copies
   are added up, and one that is never used has none. atto-source.rs names each copy
@@ -63,8 +64,8 @@ are as above. The map target ends in `-nominal-object`.
   bytes of the ordinary object.
 
 These fail with `E_COVERAGE_UNSUPPORTED`: imports, modules and namespaces;
-channels; `recover`; `match` inside a larger expression; and `mtd` methods outside a class, which have
-no agreed site key yet.
+`recover`; `match` inside a larger expression; and `mtd` methods outside a class,
+which have no agreed site key yet.
 
 ## Objects for debugging
 

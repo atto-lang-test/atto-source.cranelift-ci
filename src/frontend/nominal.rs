@@ -1244,7 +1244,9 @@ impl Parser {
                     if !future {
                         self.need("readch")?;
                     }
+                    let source = self.at;
                     let endpoint = self.expr(0, depth + 1)?;
+                    let until = self.at;
                     self.need(":")?;
                     self.eat("val");
                     let saved = self.at;
@@ -1255,8 +1257,11 @@ impl Parser {
                     } else {
                         (Some(candidate), self.name()?)
                     };
+                    let names = self.names_begin();
+                    self.names_selected(&binding, (source, until));
                     self.need("->")?;
                     let arm = self.expr(0, depth + 1)?;
+                    self.names_end(names);
                     arms.push(SelectArmSyntax {
                         future,
                         endpoint,
@@ -1360,9 +1365,12 @@ impl Parser {
             Expr::Task(result, body)
         } else if self.eat("try") {
             if self.eat("writech") {
+                let start = self.at;
                 let channel = self.expr(0, depth + 1)?;
                 self.need(",")?;
+                let middle = self.at;
                 let value = self.expr(0, depth + 1)?;
+                self.names_written(start, middle);
                 Expr::TryChannelWrite(Box::new(channel), Box::new(value))
             } else {
                 self.need("readch")?;
@@ -2107,9 +2115,12 @@ impl Parser {
                 body.push(Stmt::Protect(rest, cleanup));
                 break;
             } else if self.eat("writech") {
+                let start = self.at;
                 let channel = self.expr(0, 0)?;
                 self.need(",")?;
+                let middle = self.at;
                 let value = self.expr(0, 0)?;
+                self.names_written(start, middle);
                 self.need(";")?;
                 Stmt::WriteChannel(channel, value)
             } else if self.eat("do") {

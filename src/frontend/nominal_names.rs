@@ -433,6 +433,7 @@ const FIELDS: &str = "fields-of-other-objects-not-exported";
 pub(crate) const WRITES: &str = "writes-into-objects-not-exported";
 pub(crate) const CONSTANTS: &str = "constants-and-function-names-not-exported";
 const ARMS: &str = "ternary arms are not guard-indexed";
+const SELECTED: &str = "select arms are not guard-indexed";
 const CAUGHT: &str = "sources-of-caught-errors-not-exported";
 const LAMBDAS: &str = "parameters-and-results-of-lambdas-not-exported";
 
@@ -770,6 +771,40 @@ impl Parser {
                 plan.flows(Place::Local(local), at, subject, How::Part);
             }
         }
+    }
+    /// `name`, which was just read, is what an arm of a `select` got from `source`.
+    pub(super) fn names_selected(&mut self, name: &str, source: Range) {
+        let at = self.at - 1;
+        if let Some(plan) = self.naming() {
+            let local = plan.declare(name, at, false);
+            plan.flows(Place::Local(local), at, source, How::Part);
+            plan.noted(SELECTED);
+        }
+    }
+    /// `writech channel, value`: the channel begins at `start`, the value at
+    /// `middle`, and ends here. The value becomes a part of the channel.
+    pub(super) fn names_written(&mut self, start: usize, middle: usize) {
+        let (channel, _) = self.handed((start, middle - 1), How::Lend);
+        let end = self.at;
+        let Some(plan) = self.naming() else {
+            return;
+        };
+        let length = channel.1 - channel.0;
+        let uses = plan.names.uses.iter().rev();
+        let mut uses = uses.filter(|one| channel.0 <= one.token && one.token < channel.1);
+        let place = uses.find_map(|one| {
+            let whole = match one.place {
+                Place::Local(_) => length == 1,
+                Place::Own(_) | Place::Through(..) => length == 3,
+                Place::Result => false,
+            };
+            (whole && !one.write).then(|| one.place.clone())
+        });
+        let Some(place) = place else {
+            return plan.noted(WRITES);
+        };
+        plan.used(place.clone(), true, channel.0, channel.0);
+        plan.flows(place, channel.0, (middle, end), How::Part);
     }
     /// `catch (e)`: what was thrown, by this function or by one that it calls.
     pub(super) fn names_caught(&mut self, at: usize, name: &str) {
