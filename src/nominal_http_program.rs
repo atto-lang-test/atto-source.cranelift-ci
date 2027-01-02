@@ -107,6 +107,8 @@ struct RootLayout {
     initialized: i32,
     array_offset: Option<i32>,
     select_cursors: i32,
+    /// Only with call counts: whether the frame was cancelled and is cleaning up.
+    cancelled: Option<i32>,
 }
 /// The functions that run inside this frame: where their slots are, and how many.
 type InlineSlots = BTreeMap<usize, (i32, usize)>;
@@ -161,7 +163,8 @@ impl RootLayout {
                 .and_then(|bytes| locals.checked_add(bytes))
                 .ok_or("E_HTTP_ROOT_INLINE_STORAGE")?;
         }
-        let select_cursors = locals + 24;
+        let counted = program.uses_cleanup && matches!(graph.counters, Counters::Calls(..));
+        let select_cursors = locals + if counted { 32 } else { 24 };
         let array_offset = select_cursors + if program.uses_cli { MAX_SELECTS * 8 } else { 0 };
         Ok((
             Self {
@@ -171,6 +174,7 @@ impl RootLayout {
                 initialized: locals + 16,
                 array_offset: arrays.then_some(array_offset),
                 select_cursors,
+                cancelled: counted.then_some(locals + 24),
             },
             inline_offsets,
             rounds,
@@ -286,6 +290,47 @@ struct RootLower<'a, 'b, 'p> {
     inline_scratch_bases: Vec<usize>,
 }
 impl RootLower<'_, '_, '_> {
+    /// Counts the calls of the function that is this whole frame. The hooks of
+    /// an actor are counted where they start.
+    fn enter_frame(&mut self, body: &[Instruction]) -> Option<OpenCall> {
+        let counters = &self.lower.counters;
+        let first = body.iter().find_map(|first| counters.starts(first))?;
+        if let CallSite::Hook(_) = first {
+            return None;
+        }
+        let call = self.lower.enter_call(body);
+        self.lower.row = call.as_ref().map(|call| call.row);
+        call
+    }
+    fn leave_frame(&mut self, call: Option<OpenCall>) {
+        if let Some(call) = call {
+            self.lower.leave_call(call, self.cancelled());
+        }
+    }
+    /// The body of one hook, up to the end of these statements or to the next hook.
+    fn hook(&mut self, code: &[Instruction]) -> Result<bool, String> {
+        let call = self.lower.enter_call(code).ok_or("E_PROFILE_INVENTORY")?;
+        let outer = self.lower.row.replace(call.row);
+        let ended = self.statement_list(code)?;
+        self.lower.row = outer;
+        if ended {
+            self.lower.leave_call(call, self.cancelled());
+        } else {
+            let none = constant(self.lower.builder, 0);
+            self.lower.return_call(Some(call), self.cancelled(), none);
+        }
+        Ok(ended)
+    }
+    /// Where the frame keeps whether it was cancelled.
+    fn cancelled(&self) -> Option<(Value, i32)> {
+        self.layout.cancelled.map(|offset| (self.storage, offset))
+    }
+    fn completed(&mut self) {
+        self.lower
+            .counters
+            .call(self.lower.builder, self.lower.row, CallEvent::Normal);
+        self.return_status(ROOT_COMPLETED);
+    }
     /// Whether the rounds of this loop free what they made.
     fn mark_round(&mut self, at: &Instruction) -> bool {
         let Some((frees, slot)) = self.rounds.get(&std::ptr::from_ref(at)) else {
@@ -1427,6 +1472,7 @@ impl RootLower<'_, '_, '_> {
         let scope_offset = offset + (function.locals * 8) as i32;
         let result_offset = scope_offset + 8;
         let scoped = function.spawns_tasks && self.lower.imports.v2.is_some();
+        let counted = self.lower.enter_call(&function.body);
         let outer_exception = self.lower.exception;
         let outer_raised = self.lower.raised;
         let edges = if scoped {
@@ -1516,14 +1562,15 @@ impl RootLower<'_, '_, '_> {
             }
             self.lower.builder.switch_to_block(done);
             self.lower.builder.seal_block(done);
-            return Ok(self.lower.builder.ins().load(
+            let value = self.lower.builder.ins().load(
                 I64,
                 MemFlagsData::new(),
                 self.storage,
                 result_offset,
-            ));
+            );
+            return Ok(self.lower.return_call(counted, self.cancelled(), value));
         }
-        Ok(value)
+        Ok(self.lower.return_call(counted, self.cancelled(), value))
     }
     fn finish_task_scope(&mut self, offset: i32) -> Result<(), String> {
         let scope = self
@@ -2114,6 +2161,12 @@ impl RootLower<'_, '_, '_> {
     }
     fn statement_list(&mut self, code: &[Instruction]) -> Result<bool, String> {
         for (position, instruction) in code.iter().enumerate() {
+            if self.lower.entered.is_none()
+                && let Some(length) = self.lower.counters.hook(&code[position..])
+            {
+                let (hook, rest) = code[position..].split_at(length);
+                return Ok(self.hook(hook)? || self.statement_list(rest)?);
+            }
             match instruction {
                 Instruction::Cover(site) => self.lower.cover(*site)?,
                 Instruction::Let(index, value) | Instruction::Set(index, value)
@@ -2430,6 +2483,12 @@ impl<'a, 'b: 'a> Control<'a, 'b> for RootLower<'a, 'b, '_> {
         builder.ins().brif(ended, done, &[], failed, &[]);
         builder.switch_to_block(failed);
         builder.seal_block(failed);
+        // The scope was stopped, and not the frame: what follows is a failure.
+        if let Some((storage, offset)) = self.cancelled() {
+            let none = constant(self.lower.builder, 0);
+            let flags = MemFlagsData::new();
+            self.lower.builder.ins().store(flags, none, storage, offset);
+        }
         // Status 2 is what a task threw, 3 what it raised.
         for (kind, raises) in [(2, false), (3, true)] {
             let builder = &mut *self.lower.builder;
@@ -2478,7 +2537,7 @@ impl<'a, 'b: 'a> Control<'a, 'b> for RootLower<'a, 'b, '_> {
                 .builder
                 .ins()
                 .store(MemFlagsData::new(), value, out, 0);
-            self.return_status(ROOT_COMPLETED);
+            self.completed();
             return Ok(());
         }
         let Some(value) = value else {
@@ -2486,7 +2545,7 @@ impl<'a, 'b: 'a> Control<'a, 'b> for RootLower<'a, 'b, '_> {
                 self.retire_lane_arrays();
                 self.end_scratch()?;
             }
-            self.return_status(ROOT_COMPLETED);
+            self.completed();
             return Ok(());
         };
         if self.lane_callback || self.pipe_stage {
@@ -2505,7 +2564,7 @@ impl<'a, 'b: 'a> Control<'a, 'b> for RootLower<'a, 'b, '_> {
         let status = call(self.lower.builder, set_exit, &[value]);
         self.lower.http_status(status);
         self.end_scratch()?;
-        self.return_status(ROOT_COMPLETED);
+        self.completed();
         Ok(())
     }
 }
@@ -2573,6 +2632,20 @@ fn cleanup_state(
         .ishl_imm_s(in_actor, control::IN_ACTOR.trailing_zeros() as i64);
     (in_actor, Some(b.ins().band_imm_s(state, 2)))
 }
+/// Keeps for the rest of the frame that this entry delivers a cancellation.
+fn keep_cancelled(
+    b: &mut FunctionBuilder<'_>,
+    layout: RootLayout,
+    storage: Value,
+    cancelled: Option<Value>,
+) {
+    if let (Some(offset), Some(cancelled)) = (layout.cancelled, cancelled) {
+        let flags = MemFlagsData::new();
+        let before = b.ins().load(I64, flags, storage, offset);
+        let cancelled = b.ins().bor(before, cancelled);
+        b.ins().store(flags, cancelled, storage, offset);
+    }
+}
 
 fn emit_root(
     module: &mut ObjectModule,
@@ -2632,6 +2705,7 @@ fn emit_root(
         .array_offset
         .map(|offset| builder.ins().iadd_imm_s(storage, i64::from(offset)));
     let (in_actor, cancelled) = cleanup_state(&mut builder, &refs, program, context);
+    keep_cancelled(&mut builder, layout, storage, cancelled);
     let depth = control::entry_depth(&mut builder, &refs, 0);
     let depth = builder.ins().bor(depth, in_actor);
     builder.ins().jump(dispatch, &[]);
@@ -2672,6 +2746,8 @@ fn emit_root(
         array_frame: None,
         actor_heap: None,
         counters,
+        row: None,
+        entered: None,
         statement: Default::default(),
         depth,
         breaks: Vec::new(),
@@ -2700,12 +2776,14 @@ fn emit_root(
         channel_scratch_depth: 0,
         inline_scratch_bases: vec![],
     };
+    let counted = root.enter_frame(&function.body);
     if !root
         .statements(&function.body)
         .map_err(|error| format!("{error} in root main"))?
     {
         return Err("E_HTTP_ROOT_MISSING_TERMINATOR".into());
     }
+    root.leave_frame(counted);
     if program.uses_cli {
         // The root has no parent: record what ended it for the report.
         let lower = &mut root.lower;
@@ -2897,6 +2975,8 @@ fn emit_serve_lane(
         array_frame: None,
         actor_heap: None,
         counters,
+        row: None,
+        entered: None,
         statement: Default::default(),
         depth,
         breaks: Vec::new(),
@@ -4280,6 +4360,8 @@ fn emit_actor<'a>(
         array_frame: None,
         actor_heap: Some([heap, domain, epoch]),
         counters,
+        row: None,
+        entered: None,
         statement: Default::default(),
         depth,
         breaks: Vec::new(),
@@ -4420,6 +4502,8 @@ fn emit_actor<'a>(
             array_frame: None,
             actor_heap: Some(heap),
             counters,
+            row: None,
+            entered: None,
             statement: Default::default(),
             depth,
             breaks: Vec::new(),
@@ -4914,6 +4998,7 @@ fn emit_task(
         .array_offset
         .map(|offset| b.ins().iadd_imm_s(storage, i64::from(offset)));
     let (in_actor, cancelled) = cleanup_state(&mut b, &refs, program, context);
+    keep_cancelled(&mut b, layout, storage, cancelled);
     let depth = control::entry_depth(&mut b, &refs, 0);
     let depth = b.ins().bor(depth, in_actor);
     b.ins().jump(dispatch, &[]);
@@ -4946,6 +5031,8 @@ fn emit_task(
         array_frame: None,
         actor_heap: None,
         counters,
+        row: None,
+        entered: None,
         statement: Default::default(),
         depth,
         breaks: Vec::new(),
@@ -4980,9 +5067,11 @@ fn emit_task(
         channel_scratch_depth: 0,
         inline_scratch_bases: vec![],
     };
+    let counted = root.enter_frame(&function.body);
     if !root.statements(&function.body)? {
         return Err("E_TASK_MISSING_TERMINATOR".into());
     }
+    root.leave_frame(counted);
     for (block, status) in [(thrown, ROOT_THROWN), (raised, ROOT_RAISED)] {
         let lower = &mut root.lower;
         lower.builder.switch_to_block(block);
@@ -5212,6 +5301,8 @@ pub(super) fn emit_pipe_receive(
         array_frame: None,
         actor_heap: None,
         counters,
+        row: None,
+        entered: None,
         statement: Default::default(),
         depth,
         breaks: vec![],
@@ -5247,9 +5338,11 @@ pub(super) fn emit_pipe_receive(
         channel_scratch_depth: 0,
         inline_scratch_bases: vec![],
     };
+    let counted = root.enter_frame(&function.body);
     if !root.statements(&function.body)? {
         return Err("E_PIPE_RECEIVE_MISSING_RETURN".into());
     }
+    root.leave_frame(counted);
     root.resumes
         .dispatch(&mut b, dispatch, start, pc, None, fail);
     b.switch_to_block(fail);
