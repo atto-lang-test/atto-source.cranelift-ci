@@ -170,6 +170,10 @@ fn earlier_operands_keep_their_value_and_their_loans() {
 #[test]
 fn wrong_forms_are_refused() {
     refused(
+        "E_CATCH_UNREACHABLE",
+        "let int v = try risky(n) catch (e) 1 catch (Error e) 2 end; return v;",
+    );
+    refused(
         "type",
         "let int v = try risky(n) catch (e) \"x\" end; return v;",
     );
