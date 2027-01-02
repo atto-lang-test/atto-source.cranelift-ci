@@ -179,7 +179,7 @@ fn std_task_has_its_own_name() {
         "import path_posix from std.path_posix;\n\
          pub fnc main(): int { return path_posix.separator_code() == 47 ? 42 : 1; }\n",
     );
-    accepts(include_str!("fixtures/std-task-v1/main.atto"));
+    accepts(include_str!("fixtures/tasks-v1/pass/library-policy.atto"));
 }
 
 /// Both names are the same file, so its class stays one type.
