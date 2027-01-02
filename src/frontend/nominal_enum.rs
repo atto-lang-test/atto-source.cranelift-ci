@@ -133,6 +133,9 @@ impl Pattern {
 /// One checked arm: its test, its bindings, its guard and its body.
 type Lowered<'p, T> = (Value, Vec<(Ty, &'p str, Value)>, Option<&'p Expr>, &'p T);
 
+/// Variants of an enum without fields, which is only a number.
+const MAX_PLAIN_VARIANTS: usize = 256;
+
 impl Parser {
     /// `define enum Name { A, B { x: int } }`, or `define enum Name as A = 1
     /// B: int = 2 end`.
@@ -180,7 +183,13 @@ impl Parser {
                 return Err(error("E_DUPLICATE: duplicate enum variant"));
             }
             variants.push((variant, fields));
-            if variants.len() > MAX_FIELDS {
+            let plain = variants.iter().all(|(_, fields)| fields.is_empty());
+            let limit = if plain {
+                MAX_PLAIN_VARIANTS
+            } else {
+                MAX_FIELDS
+            };
+            if variants.len() > limit {
                 return Err(error("enum variant limit"));
             }
             if !self.eat(",") && braces && self.peek() != close {
@@ -1374,6 +1383,7 @@ impl Checker<'_> {
         arms: &[Arm<Expr>],
         expected: Option<Ty>,
     ) -> Result<TypedValue, String> {
+        let after = self.value_needs.take();
         let subject = self.match_subject(scope, target)?;
         let lender = self.match_lender(&subject);
         let takes = self.match_takes(&subject)?;
@@ -1382,10 +1392,29 @@ impl Checker<'_> {
         let mut lowered = Vec::new();
         let mut moved = scope.clone();
         let taken = self.state_taken.clone();
-        for (test, bindings, guard, body) in self.enum_patterns(subject.ty, local, arms, lender)? {
+        let patterns = self.enum_patterns(subject.ty, local, arms, lender)?;
+        let moves = self.audit.as_ref().map_or(0, borrow_audit::Audit::pending);
+        let (mut left, mut audit_ends) = (patterns.len(), Vec::new());
+        let mut loans = ArmLoans::before(self);
+        for (test, bindings, guard, body) in patterns {
             let condition = self.guarded(scope, test, &bindings, guard, lender)?;
+            left -= 1;
+            // One of the arms runs, so the last one needs no branch of its own.
+            let other = self.audit.as_mut().filter(|_| left > 0).map(|audit| {
+                let (arm, other) = audit.split();
+                audit.enter(arm);
+                other
+            });
             let mut arm = scope.clone();
+            let first = self.locals;
             let mut code = self.bind_pattern(&mut arm, &bindings, lender, takes)?;
+            if let Some(audit) = &mut self.audit
+                && arm
+                    .values()
+                    .any(|part| part.index >= first && part.ty.owner())
+            {
+                audit.unsupported("match on an owned part outside bounded ownership observation");
+            }
             let enclosing = self.site;
             let body = if let Expr::Cover(site, body) = body {
                 code.insert(0, Instruction::Cover(*site));
@@ -1394,8 +1423,15 @@ impl Checker<'_> {
             } else {
                 body
             };
-            let value = self.expression_expected(&mut arm, body, result)?;
+            let value = self.value_arm(&mut arm, body, result, &after)?;
             self.site = enclosing;
+            loans.next_arm(self);
+            if let Some(audit) = &mut self.audit {
+                audit_ends.push(audit.leave_value(moves));
+                if let Some(other) = other {
+                    audit.enter(other);
+                }
+            }
             if self.state_taken != taken {
                 return Err(error("critical state take inside a match expression"));
             }
@@ -1415,8 +1451,12 @@ impl Checker<'_> {
             Self::merge_moves(&mut moved, &arm);
             lowered.push((condition, value));
         }
+        if let Some(audit) = &mut self.audit {
+            audit.join_all(&audit_ends);
+        }
         Self::merge_moves(scope, &moved);
         let ty = value_type(result);
+        loans.after(self, ty);
         // Only the selected arm runs, so an arm may read state or send.
         let chosen = self.bind(
             &mut Scope::new(),
@@ -1430,6 +1470,9 @@ impl Checker<'_> {
             BindingFlavor::Read,
             None,
         )?;
+        if let Some(audit) = self.audit.as_mut().filter(|_| ty.owner()) {
+            audit.hand_over(chosen);
+        }
         // Every variant is covered, so the last arm needs no test.
         let (_, last) = lowered
             .pop()
