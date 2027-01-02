@@ -163,13 +163,13 @@ fn what_the_recorder_does_not_know_has_no_graph() {
         "let mut a = new Box(); let int n = a.add(2); return n;",
         "let a = new Box(); let int n = 0; try { set n <- show(a); } finally { set n <- n + 1; } return n;",
     ]);
-    // The write is refused for what the last statement does in another round.
+    // `b` is set while `w` borrows it, in a loop.
     let round = "let mut a = new Box(); let mut b = new Box(); val w = borrow! mut b; let int n = 0; \
                  while n < 2 do n = n + 1; if n > 4 do n = n + w.grow(); break; fi \
                  set b <- a; done return n;";
     for record in records_of("main", &[round]) {
         assert!(record.contains("\"code\":\"E_BORROW\""), "{record}");
-        assert!(!record.contains("\"mir\":"), "{record}");
+        assert!(record.contains("\"mir\":"), "{record}");
     }
     for record in &records {
         assert!(record.contains("\"verdict\":\"accept\""), "{record}");
@@ -190,6 +190,8 @@ fn a_local_that_borrows_may_borrow_something_else() {
         body("if n > 4 do set c <- new Box(); fi return show(c);"),
         body("while n < 3 do set n <- n + show(c); set c <- b; done return show(c);"),
         body("try { set c <- b; } catch (e) { set n <- 1; } return show(c);"),
+        // No round needs the loan any more when `b` changes.
+        body("while n < 3 do set n <- n + show(c); b.grow(); set c <- b; done return n;"),
         // The second loan keeps the lender, not the local.
         body("let d <- c; set c <- b; b.grow(); return show(d);"),
     ];
@@ -198,7 +200,6 @@ fn a_local_that_borrows_may_borrow_something_else() {
         body("if n > 4 do set c <- b; fi a.grow(); return show(c);"),
         body("if n > 4 do set c <- b; fi b.grow(); return show(c);"),
         body("if n > 4 do set c <- b; fi let d <- c; set c <- a; return show(d);"),
-        body("while n < 3 do set n <- n + show(c); b.grow(); set c <- b; done return n;"),
     ];
     let bodies = accepted.iter().chain(&refused).map(String::as_str);
     let records = records(&bodies.collect::<Vec<_>>());
@@ -210,7 +211,10 @@ fn a_local_that_borrows_may_borrow_something_else() {
     }
     let loans = |record: &str| {
         let operations = operations(record).concat();
-        operations.iter().filter(|op| **op == "Borrow").count()
+        operations
+            .iter()
+            .filter(|op| matches!(**op, "Shared" | "Mutable"))
+            .count()
     };
     // `c` borrows a, then b. `show` borrows once more.
     assert_eq!(loans(&records[0]), 4, "{}", records[0]);
@@ -223,6 +227,12 @@ fn a_local_that_borrows_may_borrow_something_else() {
     let moved = body("if n > 4 do set c <- b; eat(take! a); fi return show(c);");
     for record in records_of("main", &[&moved]) {
         assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+        assert!(!record.contains("\"mir\":"), "{record}");
+    }
+    // Refused for a later statement of the loop, which the graph does not reach.
+    let round = body("while n < 3 do b.grow(); set n <- n + show(c); set c <- b; done return n;");
+    for record in records_of("main", &[&round]) {
+        assert!(record.contains("\"code\":\"E_BORROW\""), "{record}");
         assert!(!record.contains("\"mir\":"), "{record}");
     }
 }

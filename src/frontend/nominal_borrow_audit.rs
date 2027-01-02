@@ -290,6 +290,12 @@ impl Audit {
     /// not show, needs the loans that are open.
     pub(super) fn stopped(&mut self, scope: &Scope) {
         if !std::mem::replace(&mut self.stopped, true) {
+            if scope.values().any(|binding| binding.widened) {
+                // The reason may be a later statement of the loop.
+                self.unsupported(
+                    "local that borrows after a round outside ownership graph profile",
+                );
+            }
             let open = self.open_loans(scope);
             self.push(Op::Hold(open));
             // The call that they belong to does not get done.
