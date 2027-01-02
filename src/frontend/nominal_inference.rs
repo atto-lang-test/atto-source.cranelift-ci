@@ -136,7 +136,7 @@ impl Declarations {
                 let (element, count) = self.product_types.borrow()[at];
                 ("$product", vec![element; count])
             }
-            Ty::Function(at) => ("$fnc", self.function_parts(at)),
+            Ty::Function(at) => self.function_parts(at),
             _ => return None,
         })
     }

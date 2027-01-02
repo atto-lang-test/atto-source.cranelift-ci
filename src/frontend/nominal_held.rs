@@ -240,6 +240,13 @@ impl Origins {
             }
             Value::Await(_, call) => match &**call {
                 Value::SuspCall(function, _) => self.results[*function].clone(),
+                Value::HeldAwait(_, _, calls) => {
+                    let mut all = Origin::default();
+                    for (_, function, _) in calls {
+                        all.add(&self.results[*function]);
+                    }
+                    all
+                }
                 _ => unknown,
             },
             Value::InterfaceCall(targets, _, _) => {
@@ -303,6 +310,12 @@ impl Origins {
                 let all = slots.iter().copied().zip(all).collect::<Vec<_>>();
                 changed |= self.pass(body, *function, &all);
             }
+            Value::HeldAwait(_, _, calls) => {
+                for (_, function, all) in calls {
+                    let all = all.iter().enumerate().collect::<Vec<_>>();
+                    changed |= self.pass(body, *function, &all);
+                }
+            }
             Value::InterfaceCall(targets, receiver, all) => {
                 let all = std::iter::once(&**receiver)
                     .chain(all)
@@ -337,6 +350,15 @@ pub(super) fn resolve(
     functions: &mut [Function],
     tasks: &mut [TaskSignature],
 ) -> Result<Needs, String> {
+    for body in functions
+        .iter_mut()
+        .chain(tasks.iter_mut().map(|task| &mut task.function))
+    {
+        walk(&mut body.body, &mut |_, value| {
+            call_suspending(value);
+            Ok(())
+        })?;
+    }
     let parameters = functions
         .iter()
         .map(|function| function.local_types[..function.parameters].to_vec())
@@ -468,6 +490,16 @@ pub(super) fn resolve(
         }
     }
     Ok(needs)
+}
+/// A call of a `susp fnc` value becomes a call of the function behind its type.
+fn call_suspending(value: &mut Value) {
+    if let Value::InterfaceCall(targets, receiver, all) = value
+        && let Some(function) = targets.suspending()
+    {
+        let receiver = std::mem::replace(&mut **receiver, Value::Int(0));
+        let all = std::iter::once(receiver).chain(all.drain(..)).collect();
+        *value = Value::SuspCall(function, all);
+    }
 }
 /// A call that has not started belongs to the code that will await it.
 fn started(mut origins: impl Iterator<Item = Origin>) -> Result<(), String> {
