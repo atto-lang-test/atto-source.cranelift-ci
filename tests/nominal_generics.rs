@@ -316,3 +316,24 @@ fn unwritten_receivers_of_generic_methods_are_inferred() {
     let error = compile(&source("h.refill(1);")).unwrap_err();
     assert!(error.contains("E_BORROW"), "{error}");
 }
+
+#[test]
+fn unwrap_or_works_on_a_result_as_on_an_option() {
+    let half = "fnc half(int value): Result<int, String> {
+          if (value & 1) == 1 do return Err(\"odd number\"); fi
+          return Ok(value >>> 1);
+        }";
+    let source = format!(
+        "{half}
+        pub fnc main(): int {{
+          if half(6).unwrap_or(0) != 3 || half(7).unwrap_or(-1) != -1 do return 1; fi
+          val Result<bool, int> flag = Err(5);
+          if flag.unwrap_or(false) || flag.is_ok() do return 2; fi
+          return 42;
+        }}"
+    );
+    assert_eq!(run(&source), Some(42));
+    let source = format!("{half} pub fnc main(): int {{ return half(6).unwrap_or(); }}");
+    let error = compile(&source).expect_err("no fallback");
+    assert!(error.contains("needs one fallback value"), "{error}");
+}

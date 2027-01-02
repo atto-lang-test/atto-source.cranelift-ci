@@ -9600,15 +9600,13 @@ impl<'d> Checker<'d> {
                         return self.cli_channel_close(receiver, args);
                     }
                     if let Some(schema) = Declarations::sum_schema(receiver.ty) {
-                        if name == "unwrap_or" && matches!(receiver.ty, Ty::Option(_)) {
+                        if name == "unwrap_or" {
                             let [fallback] = args else {
-                                return Err(error("Option.unwrap_or arity"));
+                                return Err(error("unwrap_or needs one fallback value"));
                             };
                             let payload = self.declarations.sum_payload(receiver.ty, true)?;
                             if payload.owner() {
-                                return Err(error(
-                                    "Option.unwrap_or currently requires Copy payload",
-                                ));
+                                return Err(error("unwrap_or currently requires Copy payload"));
                             }
                             let fallback = self
                                 .expression_expected(scope, fallback, Some(payload))?
