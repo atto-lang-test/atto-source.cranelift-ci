@@ -566,6 +566,7 @@ impl Lower<'_, '_> {
                 | CliOp::MailTargets
                 | CliOp::MailBroadcast(..)
                 | CliOp::MailReport
+                | CliOp::MailOutput(_)
                 | CliOp::MailStateGet(_)
                 | CliOp::MailStateSet(_)
                 | CliOp::MailStateArray(..)
@@ -698,6 +699,7 @@ impl Lower<'_, '_> {
             | CliOp::MailTargets
             | CliOp::MailBroadcast(..)
             | CliOp::MailReport
+            | CliOp::MailOutput(_)
             | CliOp::MailStateGet(_)
             | CliOp::MailStateSet(_)
             | CliOp::MailStateArray(..)

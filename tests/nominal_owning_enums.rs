@@ -169,6 +169,25 @@ fn a_match_that_takes_gives_the_fields_to_the_arm() {
     );
 }
 
+/// A scalar is copied out of the value, so such an arm holds nothing of it.
+#[test]
+fn an_arm_that_only_copies_fields_lends_nothing() {
+    accept(
+        "define enum Tagged { Bare, With { n: int, box: Box } }
+         fnc eat(mut Tagged t): int { return 3; }",
+        "let Tagged t = Tagged.With { n: 4, box: new Box(1) }; let int r = 0;
+         match t over on With { n } -> { set r <- n + eat(take! t); } on Bare -> { } end return r;",
+        7,
+    );
+    accept(
+        "define enum Tagged { Bare, With { n: int, box: Box } }",
+        "let Tagged t = Tagged.With { n: 4, box: new Box(1) }; let int r = 0;
+         match t over on With { n } -> { set t <- Tagged.With { n: 5, box: new Box(2) }; set r <- n; } on Bare -> { } end
+         match t over on With { n } -> { set r <- r + n; } on Bare -> { } end return r;",
+        9,
+    );
+}
+
 #[test]
 fn fields_arrays_and_generic_copies_hold_owning_enums() {
     accept(
