@@ -2396,7 +2396,7 @@ impl Parser {
         self.at += 2;
         let block = self.expr(0, 0).is_ok()
             && self.eat("over")
-            && self.peek() == "on"
+            && matches!(self.peek(), "on" | "default")
             && self.pattern().is_ok()
             && self.peek() == "{";
         self.at = start;
@@ -2441,7 +2441,9 @@ impl Parser {
         self.need("over")?;
         // Channel receipts and typed mail both have an `on` introducer.
         // Only the type pattern narrows a borrowed message payload.
-        if self.peek() == "on" && !self.tokens.get(self.at + 1).is_some_and(|v| v == "is") {
+        if self.peek() == "default"
+            || self.peek() == "on" && !self.tokens.get(self.at + 1).is_some_and(|v| v == "is")
+        {
             let start = self.at;
             let mark = self.cover_mark();
             return match self.outcome_arms(depth) {
@@ -3344,6 +3346,7 @@ impl Parser {
                 };
                 let mut function = self.function(name, public, false, routine)?;
                 function.suspends = suspends;
+                generics::waits_with_sendable(&mut function)?;
                 self.cover_suspends(suspends);
                 functions.push(function);
             }
@@ -7044,13 +7047,6 @@ impl<'d> Checker<'d> {
                 return Err(error("cannot consume a borrowed value"));
             }
         }
-        if let Some(audit) = &mut self.audit
-            && loan == Loan::Take
-            && formal.ty.owner()
-            && !matches!(value.value, Value::Local(_))
-        {
-            audit.unsupported("fresh transferred call operand outside observed local-move profile");
-        }
         // A checked nominal owned construction or ordinary owned-return
         // callable allocates in the active record region, rather than the
         // callee's stack. A synchronous nonescaping loan of that fresh
@@ -7480,7 +7476,14 @@ impl<'d> Checker<'d> {
         self.loan_control_depth += 1;
         let mut normal = scope.clone();
         self.exceptional_ownership.push(scope.clone());
+        if let Some(audit) = &mut self.audit {
+            audit.protect_enter(scope);
+        }
         let (body, body_returns) = self.arm(&mut normal, body)?;
+        let audited = self
+            .audit
+            .as_mut()
+            .map(|audit| audit.cleanup_enter(&normal));
         let mut on_exit = self.exceptional_ownership.pop().expect("checked cleanup");
         Self::merge_moves(&mut on_exit, &normal);
         on_exit.extend(captured);
@@ -7490,6 +7493,13 @@ impl<'d> Checker<'d> {
         let nested = std::mem::replace(&mut self.in_cleanup, true);
         let before = on_exit.clone();
         let (mut code, cleanup_ends) = self.handler(&mut on_exit, &cleanup.body)?;
+        if let (Some(audit), Some(audited)) = (&mut self.audit, &audited) {
+            if ends.is_some() {
+                // It waits for the tasks of the scope.
+                audit.park(&on_exit, false);
+            }
+            audit.cleanup_leave(&on_exit, audited);
+        }
         if let Some(handle) = ends {
             code.push(Instruction::Eval(Value::Cli(
                 CliOp::TaskScopeClose,
@@ -7648,9 +7658,7 @@ impl<'d> Checker<'d> {
     }
     fn consume(&mut self, scope: &mut Scope, name: &str) -> Result<TypedValue, String> {
         // Recorded first, so that the graph shows a second move as well.
-        if let (Some(audit), Some(binding)) = (&mut self.audit, scope.get(name))
-            && binding.ty.owner()
-        {
+        if let (Some(audit), Some(binding)) = (&mut self.audit, scope.get(name)) {
             audit.take(binding);
         }
         if let Some(list) = self.take_targets(scope, name)? {
@@ -7719,6 +7727,11 @@ impl<'d> Checker<'d> {
         Ok(TypedValue::owned(binding.ty, value))
     }
     /// Record that `place` is about to be written or lent for writing.
+    fn audit_method_write(&mut self, scope: &Scope, callee: &Expr) {
+        if let Expr::Member(receiver, _) = callee {
+            self.audit_write(scope, receiver);
+        }
+    }
     fn audit_write(&mut self, scope: &Scope, place: &Expr) {
         if let Some(audit) = &mut self.audit
             && let Expr::Name(name) = place
@@ -7872,6 +7885,22 @@ impl<'d> Checker<'d> {
         }
         Ok(value)
     }
+    /// The graph lends an array while the other values of its call are computed.
+    fn lend_array(&mut self, array: &TypedValue) -> Option<usize> {
+        let (audit, root) = (self.audit.as_mut()?, array.root?);
+        let local = match array.value {
+            Value::Local(local) => Some(local),
+            _ => None,
+        };
+        let mark = audit.call_begin();
+        audit.call_borrow(local, root, false);
+        Some(mark)
+    }
+    fn array_lent(&mut self, lent: Option<usize>) {
+        if let (Some(audit), Some(mark)) = (&mut self.audit, lent) {
+            audit.call_end(mark, None, true);
+        }
+    }
     fn array_get(
         &mut self,
         scope: &mut Scope,
@@ -7883,7 +7912,9 @@ impl<'d> Checker<'d> {
             return Err(error("indexed receiver must be Array"));
         };
         let element = self.declarations.array_element(kind);
+        let lent = self.lend_array(&array);
         let index = self.expression(scope, index)?.expect(Ty::Int, false)?;
+        self.array_lent(lent);
         if array.access == Access::Own && element.owner() {
             return Err(error("element loan from temporary Array"));
         }
@@ -8503,22 +8534,66 @@ impl<'d> Checker<'d> {
         self.expression_context(scope, expr, false)
     }
 
-    /// Does the ownership graph show this method call in full? `name.method()`
-    /// on a local object lends only the receiver. `name.send(value)` lends
-    /// nothing, and the value is a move, a new object or plain data.
-    fn records_method(scope: &Scope, callee: &Expr, args: &[Expr]) -> bool {
+    /// Does the ownership graph show this call of a member in full? A method of a
+    /// local object lends the receiver, and `call_arguments` shows the rest.
+    /// `name.send(value)` lends nothing, and the value is a move, a new object or
+    /// plain data. Anything else must have plain data only.
+    fn records_method(&self, scope: &Scope, callee: &Expr, args: &[Expr]) -> bool {
         let Expr::Member(receiver, method) = callee else {
             return false;
         };
+        let plain = args.iter().all(|arg| Self::plain_argument(scope, arg));
         let Expr::Name(name) = receiver.as_ref() else {
-            return false;
+            return plain && Self::plain_argument(scope, receiver);
         };
-        match (scope.get(name).map(|local| local.ty), args) {
-            (Some(Ty::Class(_)), []) => true,
-            (Some(Ty::ActorRef(_)), [Expr::Name(value)]) => {
-                method == "send" && scope.get(value).is_some_and(|value| !value.ty.owner())
+        match scope.get(name).map(|local| local.ty) {
+            Some(Ty::Class(class)) => {
+                args.is_empty()
+                    || self.declarations.method_names.contains_key(&(
+                        class,
+                        method.clone(),
+                        args.len(),
+                    ))
             }
-            (Some(Ty::ActorRef(_)), [_]) => method == "send",
+            Some(Ty::ActorRef(_)) if method == "send" => match args {
+                [Expr::Name(value)] => scope.get(value).is_some_and(|value| !value.ty.owner()),
+                args => args.len() == 1,
+            },
+            Some(Ty::Text) => args.iter().all(|arg| Self::gives_plain_data(scope, arg)),
+            Some(Ty::Array(_)) => matches!(
+                method.as_str(),
+                "get" | "get_copy" | "set" | "add" | "pop" | "size" | "length"
+            ),
+            Some(ty) => plain && !ty.owner(),
+            None if matches!(name.as_str(), "stdio" | "Integer" | "Double") => {
+                args.iter().all(|arg| Self::gives_plain_data(scope, arg))
+            }
+            None => plain,
+        }
+    }
+    /// An argument of a function that takes plain data only. What it contains
+    /// shows its own uses, so this must not be an owner that the call itself uses.
+    fn gives_plain_data(scope: &Scope, value: &Expr) -> bool {
+        match value {
+            Expr::Name(_) => Self::plain_argument(scope, value),
+            Expr::Prefix(op, _) => {
+                !op.starts_with("borrow!") && !matches!(op.as_str(), "mut" | "take!")
+            }
+            _ => true,
+        }
+    }
+    /// Is this clearly a value that owns and borrows nothing?
+    fn plain_argument(scope: &Scope, value: &Expr) -> bool {
+        match value {
+            Expr::Int(_) | Expr::Double(_) | Expr::Bool(_) | Expr::Text(_) => true,
+            Expr::Binary(_, left, right) => {
+                Self::plain_argument(scope, left) && Self::plain_argument(scope, right)
+            }
+            Expr::Prefix(op, value) => {
+                matches!(op.as_str(), "!" | "not" | "-") && Self::plain_argument(scope, value)
+            }
+            Expr::Name(name) => scope.get(name).is_some_and(|local| !local.ty.owner()),
+            Expr::Cover(_, value) => Self::plain_argument(scope, value),
             _ => false,
         }
     }
@@ -8531,16 +8606,23 @@ impl<'d> Checker<'d> {
         expr: &Expr,
         immediately_awaited: bool,
     ) -> Result<TypedValue, String> {
+        let shown = self.audit.is_none()
+            || !matches!(expr, Expr::Call(callee, args) if !self.records_method(scope, callee, args));
         if let Some(audit) = &mut self.audit {
             audit.source_node();
             if !matches!(
                 expr,
                 Expr::Int(_)
+                    | Expr::Double(_)
                     | Expr::Bool(_)
                     | Expr::Text(_)
                     | Expr::Name(_)
                     | Expr::Member(..)
+                    | Expr::Index(..)
                     | Expr::Call(..)
+                    | Expr::Variant(..)
+                    | Expr::Cover(..)
+                    | Expr::Sleep(..)
                     | Expr::New(..)
                     | Expr::Prefix(..)
                     | Expr::Binary(..)
@@ -8558,15 +8640,27 @@ impl<'d> Checker<'d> {
             if let Expr::Prefix(op, _) = expr
                 && !matches!(
                     op.as_str(),
-                    "borrow!" | "borrow! mut" | "take!" | "await" | "copy!" | "!" | "not" | "-"
+                    "borrow!"
+                        | "borrow! mut"
+                        | "mut"
+                        | "take!"
+                        | "await"
+                        | "copy!"
+                        | "stop!"
+                        | "trap!"
+                        | "trap"
+                        | "trap!?"
+                        | "!"
+                        | "not"
+                        | "-"
                 )
             {
                 audit.unsupported("prefix outside bounded ownership observation");
             }
-            if let Expr::Call(callee, args) = expr
+            if let Expr::Call(callee, _) = expr
                 && !matches!(callee.as_ref(), Expr::Name(_))
                 && !matches!(callee.as_ref(), Expr::Member(receiver, method) if matches!(receiver.as_ref(), Expr::Name(name) if name == "process") && method == "sleep_async")
-                && !Self::records_method(scope, callee, args)
+                && !shown
             {
                 audit.unsupported("call outside bounded ownership observation");
             }
@@ -8899,6 +8993,11 @@ impl<'d> Checker<'d> {
             }
             Expr::Index(array, index) => {
                 let array = self.expression(scope, array)?;
+                if let Some(audit) = &mut self.audit
+                    && !matches!(array.ty, Ty::Array(_))
+                {
+                    audit.unsupported("row or tuple part outside bounded ownership observation");
+                }
                 if let Ty::Product(product) = array.ty {
                     let (element, count) = self.declarations.product_types.borrow()[product];
                     let index = self.expression(scope, index)?.expect(Ty::Int, false)?;
@@ -9155,6 +9254,9 @@ impl<'d> Checker<'d> {
                         }
                         let ty = field.ty;
                         let owner = Value::Local(binding.index);
+                        if let Some(audit) = &mut self.audit {
+                            audit.unsupported("move of a part outside ownership graph profile");
+                        }
                         scope.get_mut(name).unwrap().moved_fields.insert(index);
                         self.record_exceptional_ownership(scope);
                         return Ok(TypedValue::owned(
@@ -10078,6 +10180,7 @@ impl<'d> Checker<'d> {
                                     return Err(error("Array.pop arity"));
                                 }
                                 let element = self.declarations.array_element(kind);
+                                self.audit_method_write(scope, callee);
                                 receiver = self.acquire_write(scope, receiver, &previous_reads)?;
                                 let ty = self.declarations.option_type(element);
                                 self.uses_arrays = true;
@@ -10096,8 +10199,10 @@ impl<'d> Checker<'d> {
                                 if element.owner() {
                                     return Err(error("Array.get_copy requires Copy element"));
                                 }
+                                let lent = self.lend_array(&receiver);
                                 let index =
                                     self.expression(scope, index)?.expect(Ty::Int, false)?;
+                                self.array_lent(lent);
                                 let option = self.declarations.option_type(element);
                                 let schema =
                                     Declarations::sum_schema(option).expect("Option schema");
@@ -10122,12 +10227,15 @@ impl<'d> Checker<'d> {
                                     return Err(error("Array.set arity"));
                                 };
                                 let element_type = self.declarations.array_element(kind);
+                                let lent = self.lend_array(&receiver);
                                 let index =
                                     self.expression(scope, index)?.expect(Ty::Int, false)?;
                                 let element =
                                     self.expression_expected(scope, element, Some(element_type))?;
                                 let element =
                                     self.expect_value(element, element_type, element_type.owner())?;
+                                self.array_lent(lent);
+                                self.audit_method_write(scope, callee);
                                 receiver = self.acquire_write(scope, receiver, &previous_reads)?;
                                 self.uses_arrays = true;
                                 self.uses_array_set = true;
@@ -10156,10 +10264,13 @@ impl<'d> Checker<'d> {
                                     return Err(error("Array.add arity"));
                                 };
                                 let element_type = self.declarations.array_element(kind);
+                                let lent = self.lend_array(&receiver);
                                 let element =
                                     self.expression_expected(scope, element, Some(element_type))?;
                                 let element =
                                     self.expect_value(element, element_type, element_type.owner())?;
+                                self.array_lent(lent);
+                                self.audit_method_write(scope, callee);
                                 receiver = self.acquire_write(scope, receiver, &previous_reads)?;
                                 self.uses_arrays = true;
                                 Ok(TypedValue::plain(
@@ -10331,6 +10442,17 @@ impl<'d> Checker<'d> {
                     {
                         effects.calls.insert(index);
                     }
+                    if let Some(audit) = &mut self.audit
+                        && !args.is_empty()
+                        && let Some(root) = receiver.root
+                    {
+                        let local = match receiver.value {
+                            Value::Local(local) => Some(local),
+                            _ => None,
+                        };
+                        let exclusive = signature.params[0].loan == Loan::BorrowMut;
+                        audit.lend_receiver(local, root, exclusive);
+                    }
                     actuals.push(receiver.value);
                     index
                 }
@@ -10356,13 +10478,24 @@ impl<'d> Checker<'d> {
         (enclosing_reads, enclosing_fields, enclosing_writes): EnclosingLoans,
         immediately_awaited: bool,
     ) -> Result<TypedValue, String> {
+        let receiver = self.audit.as_mut().and_then(Audit::receiver_lent);
         let signature = &self.declarations.functions[index];
         self.builtin_function(signature);
         if let Some(contract) = &signature.named_lifetime {
+            if let (Some(audit), Some(mark)) = (&mut self.audit, receiver) {
+                audit.call_end(mark, None, true);
+                audit.unsupported("method that returns a loan outside ownership graph profile");
+            }
             return self.returned_loan_call(scope, index, args, signature, contract);
         }
         if signature.suspends && self.state_guard.is_some() {
             return Err(error("suspending helper in state guard"));
+        }
+        if signature.suspends
+            && let Some(class) = signature.owner
+        {
+            self.declarations
+                .class_goes_to_tasks(class, &signature.name)?;
         }
         // The receiver, then the arguments. A named argument is looked up again
         // later, and only a synchronous call admits one.
@@ -10414,6 +10547,9 @@ impl<'d> Checker<'d> {
                 .chain(plan.iter().map(|(slot, _)| slot + offset))
                 .collect::<Vec<_>>();
             actuals.extend(self.call_argument_plan(scope, &plan, formals, prior_loan, None, true)?);
+            if let (Some(audit), Some(mark)) = (&mut self.audit, receiver) {
+                audit.call_end(mark, None, true);
+            }
             self.temporary_loans = enclosing_reads;
             self.temporary_field_loans = enclosing_fields;
             self.temporary_exclusive = enclosing_writes;
@@ -10433,6 +10569,9 @@ impl<'d> Checker<'d> {
             None,
             !signature.suspends && !signature.routine,
         )?);
+        if let (Some(audit), Some(mark)) = (&mut self.audit, receiver) {
+            audit.call_end(mark, None, !signature.suspends && !signature.routine);
+        }
         let ty = signature.result;
         if signature.suspends {
             if !immediately_awaited {
@@ -10578,6 +10717,13 @@ impl<'d> Checker<'d> {
                 && matches!(original.ty, Ty::Class(_))
             {
                 continue;
+            }
+            if !original.ty.owner()
+                && next.moved
+                && !original.moved
+                && let Some(audit) = &mut self.audit
+            {
+                audit.needed_later(next);
             }
             arrow::check_round(name, original, next, before)?;
             // A taken target list is no owner, but its name ended as well, and so
@@ -11059,10 +11205,16 @@ impl<'d> Checker<'d> {
                         | Stmt::If(..)
                         | Stmt::Return(..)
                         | Stmt::Loop(..)
+                        | Stmt::For(..)
+                        | Stmt::ForEach(..)
                         | Stmt::Break
                         | Stmt::Continue
                         | Stmt::Try(..)
+                        | Stmt::Protect(..)
                         | Stmt::Throw(..)
+                        | Stmt::Raise(..)
+                        | Stmt::Panic(..)
+                        | Stmt::TaskScope(..)
                         | Stmt::Eval(..)
                         | Stmt::Set(..)
                         | Stmt::EnumMatch(..)
@@ -11274,6 +11426,9 @@ impl<'d> Checker<'d> {
                         let value = self.expression(scope, value)?.expect(binding.ty, false)?;
                         let value = self.hoist_numeric_continuations(value, &mut result)?;
                         result.push(Instruction::Set(binding.index, value));
+                        if let Some(audit) = &mut self.audit {
+                            audit.set_plain(&binding);
+                        }
                         scope.get_mut(name).expect("checked binding").moved = false;
                     }
                     Expr::Member(receiver, name) => {
@@ -11398,16 +11553,25 @@ impl<'d> Checker<'d> {
                     Self::merge_moves(scope, &loop_scope);
                     self.end_call_loans();
                     let before = loop_scope.clone();
+                    if let Some(audit) = &mut self.audit {
+                        audit.loop_enter(&before);
+                    }
                     let condition = self
                         .expression(&mut loop_scope, condition)?
                         .expect(Ty::Bool, false)?;
                     self.check_loop_backedge(&before, &loop_scope)?;
+                    if let Some(audit) = &mut self.audit {
+                        audit.loop_test();
+                    }
                     let mut body_scope = loop_scope.clone();
                     let reads_before = self.tail_initial_reads;
                     let channel_reads_before = self.channel_reads;
                     let body_local_start = self.locals;
                     self.enter_loop_edges();
                     let (body, body_terminates) = self.arm(&mut body_scope, body)?;
+                    if let Some(audit) = &mut self.audit {
+                        audit.loop_step(&body_scope);
+                    }
                     let edges = self.leave_loop_edges(body_terminates)?;
                     if !body_terminates {
                         self.check_loop_backedge(&before, &body_scope)?;
@@ -11440,11 +11604,20 @@ impl<'d> Checker<'d> {
                             "tail snapshot iteration cannot retain transient text in outer local",
                         ));
                     }
-                    let (step, _) = self.statements(&mut loop_scope, step)?;
+                    // The step starts with what the end of the body or a
+                    // `continue` left.
+                    let body_end = (!body_terminates).then_some(body_scope);
+                    let mut step_scope = loop_scope;
+                    Self::join_arms(&mut step_scope, body_end.into_iter().chain(edges.continues));
+                    let (step, _) = self.statements(&mut step_scope, step)?;
                     self.loan_control_depth -= 1;
                     // A backedge must preserve live outer owners. A break
                     // may consume one, so its state is joined at loop exit.
-                    self.check_loop_backedge(&before, &loop_scope)?;
+                    self.check_loop_backedge(&before, &step_scope)?;
+                    if let Some(audit) = &mut self.audit {
+                        audit.loop_exit(&step_scope);
+                        audit.leave_scope(&before, scope);
+                    }
                     if let Some(breaking) = &edges.breaks {
                         self.check_request_join(scope, scope, breaking)?;
                         Self::merge_moves(scope, breaking);
@@ -11465,6 +11638,9 @@ impl<'d> Checker<'d> {
                         array = self.acquire_write(scope, array, &before)?;
                     }
                     if let Some(class) = self.declarations.stored_rows(array.ty) {
+                        if let Some(audit) = &mut self.audit {
+                            audit.unsupported("row loop outside bounded ownership observation");
+                        }
                         let code =
                             self.row_statement(scope, name, *exclusive, array, class, body)?;
                         self.loan_control_depth -= 1;
@@ -11481,6 +11657,12 @@ impl<'d> Checker<'d> {
                         ));
                     }
                     let mut loop_scope = scope.clone();
+                    if let (Some(audit), Value::Local(source)) = (&mut self.audit, &array.value)
+                        && !*exclusive
+                        && array.root.is_some()
+                    {
+                        audit.next_bind_from = Some(*source);
+                    }
                     let array_index = self.bind(
                         &mut loop_scope,
                         format!("$array{}", self.locals),
@@ -11499,6 +11681,17 @@ impl<'d> Checker<'d> {
                         BindingFlavor::Rebind,
                         None,
                     )?;
+                    let around = loop_scope.clone();
+                    if let Some(audit) = &mut self.audit {
+                        audit.loop_enter(&around);
+                        audit.read_through(array_index);
+                        audit.loop_element();
+                        audit.next_bind_from = match (*exclusive, &array.value) {
+                            (false, _) => Some(array_index),
+                            (true, Value::Local(source)) => Some(*source),
+                            (true, _) => None,
+                        };
+                    }
                     let element_index = self.bind(
                         &mut loop_scope,
                         name.clone(),
@@ -11519,6 +11712,10 @@ impl<'d> Checker<'d> {
                     )?;
                     self.enter_loop_edges();
                     let (body, body_terminates) = self.arm(&mut loop_scope, body)?;
+                    if let Some(audit) = &mut self.audit {
+                        audit.loop_exit(&loop_scope);
+                        audit.leave_array_loop(&around, scope, array_index);
+                    }
                     let edges = self.leave_loop_edges(body_terminates)?;
                     self.loan_control_depth -= 1;
                     if !body_terminates {
@@ -11698,9 +11895,7 @@ impl<'d> Checker<'d> {
                     };
                     let failure = self.failure_value(scope, expression, capability)?;
                     self.require_finished(scope, statement)?;
-                    if matches!(statement, Stmt::Throw(_))
-                        && let Some(audit) = &mut self.audit
-                    {
+                    if let Some(audit) = &mut self.audit {
                         audit.throw_edge(scope);
                     }
                     result.push(match statement {
@@ -12331,26 +12526,9 @@ fn checked_units(
         checker.lambda_base = lambdas.len();
         checker.audit = report.as_ref().map(|_| Audit::new());
         if let Some(audit) = &mut checker.audit
-            && (signature.routine
-                || signature.name.contains('<')
-                || signature.result.owner()
-                    && signature.named_lifetime.is_none()
-                    && !matches!(signature.result, Ty::Class(_))
-                || declarations
-                    .classes
-                    .iter()
-                    .any(|class| class.fields.iter().any(|field| field.ty.owner()))
-                || !declarations.interfaces.is_empty()
-                || signature
-                    .actor
-                    .is_some_and(|actor| !declarations.records_actor(actor))
-                || signature.suspends
-                    && signature
-                        .params
-                        .iter()
-                        .any(|formal| formal.ty.owner() && formal.loan != Loan::Take))
+            && let Some(reason) = declarations.without_graph(signature)
         {
-            audit.unsupported("callable ownership outside bounded source observation; pinned formal suspend proof unavailable");
+            audit.unsupported(reason);
         }
         let mut mail_task = None;
         let method_effects = match variant {
@@ -13442,6 +13620,26 @@ pub fnc main(): int { return 0; }";
             [0, 1].map(|case| program.widths.part(schema, case)),
             [(2, 1), (1, 1)]
         );
+    }
+
+    #[test]
+    fn the_words_of_an_array_and_of_its_elements() {
+        let source = "define class Row as pub val int at; pub val String name; end
+fnc rows(): Array<Row> { let Array<Row> rows = []; return rows; }
+fnc found(): Result<Array<int>, String> { return Err(\"\"); }
+pub fnc main(): int { return 0; }";
+        let program = parse(source, &[]).unwrap();
+        let widths = &program.widths;
+        let (rows, found) = (program.functions[0].result, program.functions[1].result);
+        assert_eq!(widths.element(rows), Some([Ty::Int, Ty::Text].as_slice()));
+        // An array and a string have no word in common.
+        let [Ty::Int, numbers @ Ty::Array(_), Ty::Text] = widths.words(found)[..] else {
+            panic!("{:?}", widths.words(found));
+        };
+        assert_eq!(widths.element(numbers), Some([Ty::Int].as_slice()));
+        assert_eq!(widths.element(Ty::Int), None);
+        let schema = Declarations::sum_schema(found).unwrap();
+        assert_eq!(widths.word_of_schema(schema, 1), Some(numbers));
     }
 
     #[test]
