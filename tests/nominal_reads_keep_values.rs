@@ -12,6 +12,7 @@ define class Box as
   let Array<int> items;
   constructor(rebind Array<int> items) { self.items = take! items; }
   pub size(): int { return self.items.size; }
+  pub note(int item): void { self.items.add(item); }
   // One longer, up to ten.
   pub more(): Box {
     let mut Array<int> out = new Array<int>();
@@ -148,6 +149,27 @@ fn values_outlive_the_next_read() {
             "last + to_string(count)",
             "line 69999!70000",
         ),
+        (
+            "makes-arrays",
+            "",
+            "val parts = line.unwrap().split_literal(\" \"); set count <- count + parts.size - 2;",
+            "to_string(count)",
+            "70000",
+        ),
+        (
+            "fills-an-array",
+            "let mut Array<int> sizes = new Array<int>();",
+            "val parts = line.unwrap().split_literal(\" \"); sizes.add(parts.get(1).length);",
+            "to_string(sizes.size + sizes.get(69999))",
+            "70005",
+        ),
+        (
+            "fills-an-object",
+            "let Box kept = start();",
+            "val String more = line.unwrap() + \"!\"; kept.note(more.length);",
+            "to_string(kept.size())",
+            "70001",
+        ),
     ] {
         let source = LOOP
             .replace("BEFORE", before)
@@ -167,6 +189,30 @@ fn values_outlive_the_next_read() {
         run(&dir, &builder, "keeps-object", &source, "1\n2\n3\n"),
         "7"
     );
+    // The same with a select, and in a loop inside another one.
+    for (name, wait) in [
+        (
+            "selects",
+            "await select<bool> over when readch stdio.in: next -> next.unwrap().is_some() end",
+        ),
+        ("inner-loop", "(readch stdio.in).unwrap().is_some()"),
+    ] {
+        let source = format!(
+            "pub susp fnc main(): int {{
+  let int count = 0;
+  for (let int part = 0; part < 1; set part <- part + 1) {{
+    loop {{
+      val bool more = {wait};
+      if !more do break; fi
+      set count <- count + 1;
+    }}
+  }}
+  stdio.println(to_string(count));
+  return 42;
+}}\n"
+        );
+        assert_eq!(run(&dir, &builder, name, &source, &long), "70000", "{name}");
+    }
     // A loop over a channel frees its rounds, but not what came before it.
     let source = "pub susp fnc main(): int {
   val first = readch stdio.in;
