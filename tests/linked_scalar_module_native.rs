@@ -1376,7 +1376,7 @@ default = "src/lib.atto"
 }
 
 #[test]
-fn package_graph_rejects_unused_cycles_before_import_execution() {
+fn packages_that_depend_on_each_other_run_with_one_warning() {
     let project = Project::new();
     project.write(
         "app/.atto.pkg.toml",
@@ -1385,19 +1385,81 @@ name = "@acme.demo.app"
 version = "1.0.0"
 [dependencies]
 "@acme.demo.provider" = { path = "../provider" }
+[namespaces]
+base = "src/base.atto"
+[exports]
+base = "base"
 "#,
     );
     project.write(
-        "provider/.atto.pkg.toml",
-        r#"[package]
+        "app/src/base.atto",
+        "namespace base;\n\
+        define pub module base as\n\
+          pub fnc one(int n): int { return n + 1; }\n\
+        end\n",
+    );
+    let provider = |path: &str| {
+        format!(
+            r#"[package]
 name = "@acme.demo.provider"
 version = "1.0.0"
 [dependencies]
-"@acme.demo.app" = { path = "../app" }
-"#,
+"@acme.demo.app" = {{ path = "../app" }}
+"@acme.demo.provider" = {{ path = "{path}" }}
+[namespaces]
+router = "src/router.atto"
+[exports]
+router = "router"
+"#
+        )
+    };
+    let itself = "\"@acme.demo.provider\" = { path = \"../provider\" }\n";
+    project.write(
+        "provider/.atto.pkg.toml",
+        &provider("../provider").replace(itself, ""),
     );
-    let path = project.write("app/main.atto", "import module router from pkg \"@acme.demo.provider/public/router\";\npub fnc main(): int { return 42; }\n");
-    reject_all(&path, "E_PACKAGE_CYCLE");
+    // The library imports a file of the app, and that file imports nothing.
+    project.write(
+        "provider/src/router.atto",
+        "namespace router;\n\
+        import module base as app from pkg \"@acme.demo.app/base\";\n\
+        define pub module router as\n\
+          pub fnc answer(int n): int { return app.one(n) * 2; }\n\
+        end\n",
+    );
+    let path = project.write(
+        "app/main.atto",
+        "import module router from pkg \"@acme.demo.provider/router\";\n\
+        pub fnc main(): int { return router.answer(20); }\n",
+    );
+    let outcome = invoke("run", &path);
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert!(outcome.status.success(), "{stderr}");
+    assert_eq!(outcome.stdout, b"42\n");
+    assert_eq!(
+        stderr.matches("W_PACKAGE_CYCLE").count(),
+        1,
+        "one line for one cycle: {stderr}"
+    );
+    assert!(
+        stderr.contains("@acme.demo.app -> @acme.demo.provider -> @acme.demo.app;"),
+        "{stderr}"
+    );
+    // The same name in two folders stays an error inside a cycle, and a package
+    // that depends on itself is one too.
+    project.write(
+        "provider/.atto.pkg.toml",
+        &provider("../provider").replace("\"../app\"", "\"../other\""),
+    );
+    reject_all(&path, "E_PACKAGE_DUPLICATE");
+    project.write(
+        "provider/.atto.pkg.toml",
+        &provider("../provider").replace("\"@acme.demo.app\" = { path = \"../app\" }\n", ""),
+    );
+    reject_all(
+        &path,
+        "E_PACKAGE_CYCLE: '@acme.demo.provider' depends on itself",
+    );
 }
 
 #[test]
