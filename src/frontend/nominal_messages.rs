@@ -7,6 +7,9 @@
 //!   takes   ACTOR  TYPE          one for each message type
 //!   sends   FROM   ACTOR  TYPE   a send in code that FROM can reach
 //!   starts  FROM   ACTOR         a spawn or reservation in that code
+//!   outside ACTOR  OPERATION     the first thing in its `receive` that reaches
+//!                                outside the actor, or `-`. Sends and output do
+//!                                not count
 //!
 //! Types are written as in the mail contract that the runtime compares. A line
 //! too many only makes the order stricter. One too few could let a message
@@ -69,6 +72,18 @@ pub(crate) fn actor_messages(program: &Program) -> String {
     roots.functions.extend(&program.serve_callbacks);
     let outside = reach(roots);
 
+    // A receive without any of these can run on a copy of the actor and leave no
+    // trace: the copy drops what it sends and prints.
+    let first_outside = |receive: usize| {
+        let reached = reach(Reached {
+            tasks: [receive].into(),
+            ..Reached::default()
+        });
+        let own = reached.tasks.iter().map(|t| &tasks[*t]);
+        let called = reached.functions.iter().map(|f| &functions[*f]);
+        own.chain(called).find_map(|does| does.outside)
+    };
+
     let mut lines = BTreeSet::new();
     let mut add = |from: &str, reached: &Reached, lists: &[&str]| {
         let bodies = reached.functions.iter().map(|f| &functions[*f]);
@@ -103,6 +118,10 @@ pub(crate) fn actor_messages(program: &Program) -> String {
     lines.iter().for_each(|line| {
         let _ = writeln!(text, "{line}");
     });
+    for actor in actors {
+        let operation = first_outside(actor.receive).unwrap_or("-");
+        let _ = writeln!(text, "outside\t{}\t{operation}", actor.name);
+    }
     text
 }
 
