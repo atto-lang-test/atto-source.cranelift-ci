@@ -96,6 +96,8 @@ mod stream;
 mod targets;
 #[path = "nominal_waiting.rs"]
 mod waiting;
+#[path = "nominal_waits.rs"]
+mod waits;
 pub(crate) use errors::ERROR_HAS_FIELDS;
 pub(crate) use generic_actor::{
     ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA,
@@ -1290,7 +1292,9 @@ impl Parser {
                     if !future {
                         self.need("readch")?;
                     }
+                    let source = self.at;
                     let endpoint = self.expr(0, depth + 1)?;
+                    let until = self.at;
                     self.need(":")?;
                     self.eat("val");
                     let saved = self.at;
@@ -1301,8 +1305,11 @@ impl Parser {
                     } else {
                         (Some(candidate), self.name()?)
                     };
+                    let names = self.names_begin();
+                    self.names_selected(&binding, (source, until));
                     self.need("->")?;
                     let arm = self.expr(0, depth + 1)?;
+                    self.names_end(names);
                     arms.push(SelectArmSyntax {
                         future,
                         endpoint,
@@ -1412,9 +1419,12 @@ impl Parser {
             if !matches!(self.peek(), "readch" | "writech" | "select") {
                 self.try_value(depth)?
             } else if self.eat("writech") {
+                let start = self.at;
                 let channel = self.expr(0, depth + 1)?;
                 self.need(",")?;
+                let middle = self.at;
                 let value = self.expr(0, depth + 1)?;
+                self.names_written(start, middle);
                 Expr::TryChannelWrite(Box::new(channel), Box::new(value))
             } else {
                 self.need("readch")?;
@@ -2084,9 +2094,16 @@ impl Parser {
                 continue;
             }
             let statement = if matches!(self.peek(), "val" | "const" | "let") {
+                self.cover_binds(head);
                 let stmt = self.binding_decl()?;
                 self.need(";")?;
-                stmt
+                match self.cover_bound(head) {
+                    Some((before, after)) => {
+                        body.extend([before, stmt]);
+                        after
+                    }
+                    None => stmt,
+                }
             } else if let Some(assignment) = self.guard_assignment()? {
                 assignment
             } else if self.peek() == "self"
@@ -2248,7 +2265,6 @@ impl Parser {
             } else if let Some(statement) = self.return_match_blocks(depth)? {
                 statement
             } else if self.eat("return") || self.eat("^") {
-                self.cover_return();
                 let void = self.eat("void");
                 let value = if void || self.peek() == ";" {
                     None
@@ -2292,9 +2308,12 @@ impl Parser {
     }
     /// After the word `writech`.
     fn write_channel(&mut self) -> Result<Stmt, String> {
+        let start = self.at;
         let channel = self.expr(0, 0)?;
         self.need(",")?;
+        let middle = self.at;
         let value = self.expr(0, 0)?;
+        self.names_written(start, middle);
         self.need(";")?;
         Ok(Stmt::WriteChannel(channel, value))
     }
@@ -2483,8 +2502,9 @@ impl Parser {
             self.need(">")?;
         }
         let subject = self.at;
+        let reported = self.cover_binding(head);
         let target = self.expr(0, 0)?;
-        self.cover_match(head, subject);
+        self.cover_match(reported, subject);
         let statement = self.match_arms(target, depth)?;
         self.cover_close();
         Ok(statement)
@@ -4183,7 +4203,8 @@ pub(crate) enum Value {
     Await(Ty, Box<Value>),
     StateGuard(Vec<Instruction>, Box<Value>),
     ActorInline(Vec<Instruction>, Box<Value>),
-    /// Straight-line bindings, then a value. Never suspends.
+    /// Straight-line bindings, then a value. Suspends only as the operand of a
+    /// `trap!` that the scheduler runs.
     Block(Vec<Instruction>, Box<Value>),
     ArrayPop(i64, Box<Value>),
     /// A store and a row index. Only the checker holds one.
@@ -4347,6 +4368,9 @@ pub(crate) struct Program {
     pub(crate) actor_interfaces: Vec<ActorInterface>,
     #[allow(dead_code)]
     pub(crate) widths: Widths,
+    /// The same for code that looks into errors.
+    #[allow(dead_code)]
+    pub(crate) widths_with_errors: Widths,
     /// For each function and then each task that suspends, how each local is laid
     /// out. `None` if another host cannot put its values away and read them back.
     #[allow(dead_code)]
@@ -4582,6 +4606,10 @@ pub(crate) struct ActorSignature {
     pub(crate) function: usize,
     pub(crate) fields: Vec<ActorStateField>,
     pub(crate) init: Option<usize>,
+    /// Whether `init` runs each time the actor starts, as a lone `on_start`
+    /// does. In a general actor it always does and knows what to skip.
+    #[allow(dead_code)]
+    pub(crate) starts_again: bool,
     pub(crate) retire: Option<usize>,
     retire_effects: (bool, bool),
     receive_effects: (bool, bool),
@@ -6378,6 +6406,7 @@ impl Declarations {
                     unary: actor.unary,
                     function: index,
                     fields,
+                    starts_again: init.is_some() && !actor.init_written,
                     init,
                     retire,
                     retire_effects,
@@ -12859,6 +12888,9 @@ fn checked_units(
     }
     // Errors that pass an `await` have a text, also when `main` is ordinary.
     uses_text |= uses_cli;
+    if uses_cli && !uses_http {
+        waits::bind(&declarations, &mut functions, &mut tasks)?;
+    }
     // A function joins the tasks it started before it returns. That scope is
     // part of the typed task runtime, which also carries array access.
     if functions
@@ -12901,7 +12933,7 @@ fn checked_units(
     let actor_interfaces = declarations.actor_interfaces()?;
     let local_layouts = declarations.local_layouts(&functions, &tasks);
     let error_layouts = declarations.error_layouts();
-    let widths = declarations.widths();
+    let (widths, widths_with_errors) = (declarations.widths(false), declarations.widths(true));
     let array_free = declarations.array_free_types();
     let threads = declarations.thread_entries.take();
     Ok(entry.map(|entry| Program {
@@ -12912,6 +12944,7 @@ fn checked_units(
         mail_actors,
         actor_interfaces,
         widths,
+        widths_with_errors,
         local_layouts,
         error_layouts,
         errors: declarations.error_identities(),
@@ -13875,6 +13908,34 @@ pub fnc main(): int { return 0; }";
         assert_eq!(
             [0, 1].map(|case| program.widths.part(schema, case)),
             [(2, 1), (1, 1)]
+        );
+    }
+
+    #[test]
+    fn an_error_has_words_for_whoever_looks_into_it() {
+        let source = "define class Far extends Error as pub val int at; pub val String name; end
+define class Away extends Far as pub val bool very; end
+define class Other extends Error as pub val String text; end
+fnc far(): Result<String, Far> { return Ok(\"\"); }
+pub fnc main(): int { return 0; }";
+        let program = parse(source, &[]).unwrap();
+        let (silent, widths) = (&program.widths, &program.widths_with_errors);
+        let (int, text) = (Ty::Int, Ty::Text);
+        // The code and the message, then `at`, `name`, `very` and `text`. The last one is at the place of `at`, but a string.
+        let error = [int, text, int, text, int, text];
+        assert_eq!(widths.words(Ty::Error), error);
+        assert_eq!(widths.words(Ty::ErrorClass(0)), error);
+        assert_eq!(silent.words(Ty::Error), [Ty::Error]);
+        let fields = |class: usize| (0..3).filter_map(move |at| widths.error_field(class, at));
+        assert_eq!(fields(0).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(fields(1).collect::<Vec<_>>(), [2, 3, 4]);
+        assert_eq!(fields(2).collect::<Vec<_>>(), [5]);
+        assert_eq!(silent.error_field(0, 0), None);
+        let result = program.functions[0].result;
+        let all = [[int, text].as_slice(), &error].concat();
+        assert_eq!(
+            (widths.words(result), silent.words(result)),
+            (all, vec![int, text])
         );
     }
 

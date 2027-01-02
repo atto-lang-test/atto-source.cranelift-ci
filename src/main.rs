@@ -835,11 +835,12 @@ fn run() -> Result<(), String> {
                 })
             });
         }
-        let program = nominal_frontend::parse(&body, &imports).or_else(|error| {
-            with_namespaces(&path, source, error, |body, units| {
-                nominal_frontend::parse(body, units)
-            })
-        })?;
+        let parsed = |body: &str, units: &[functional_pipelines::LinkedUnit]| {
+            let program = nominal_frontend::parse(body, units)?;
+            Ok::<_, String>((program, event_sourced_native::sources(units)?))
+        };
+        let (program, actors) = parsed(&body, &imports)
+            .or_else(|error| with_namespaces(&path, source, error, parsed))?;
         if mode == "check-source-http-graph-v1" {
             if !program.root_suspends || program.actors.is_empty() {
                 return Err(
@@ -861,17 +862,18 @@ fn run() -> Result<(), String> {
             print!("{}", nominal_frontend::actor_messages(&program));
             return Ok(());
         }
-        if program.uses_durable_calls {
-            return Err("E_EVENT_SOURCED_CALL: only atto-source.llvm can run a program that sends commands to event-sourced actors so far".into());
-        }
-        let object = match mode.as_str() {
-            "emit-fuzz-nominal-object-v1" => nominal_native::emit_hooked(&program, true, false)?,
-            "emit-race-nominal-object-v1" => nominal_native::emit_hooked(&program, false, true)?,
-            "emit-fuzz-race-nominal-object-v1" => {
-                nominal_native::emit_hooked(&program, true, true)?
-            }
-            _ => nominal_native::emit(&program)?,
+        let (coverage, arrays) = match mode.as_str() {
+            "emit-fuzz-nominal-object-v1" => (true, false),
+            "emit-race-nominal-object-v1" => (false, true),
+            "emit-fuzz-race-nominal-object-v1" => (true, true),
+            _ => (false, false),
         };
+        let object = nominal_native::emit_hooked(&program, coverage, arrays, |module| {
+            if program.uses_durable_calls || !actors.is_empty() {
+                event_sourced_native::add_to_program(module, &actors)?;
+            }
+            Ok(())
+        })?;
         return std::io::stdout()
             .lock()
             .write_all(&object)
