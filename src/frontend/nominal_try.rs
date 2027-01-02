@@ -119,7 +119,7 @@ impl Parser {
         self.peek() == "try" && self.tokens.get(self.at + 1).is_none_or(|next| next != "{")
     }
     /// After the `do` of `do try … end`.
-    pub(super) fn do_try(&mut self, depth: usize) -> Result<Stmt, String> {
+    pub(super) fn do_try(&mut self, head: usize, depth: usize) -> Result<Stmt, String> {
         if self.at_attempt() {
             return Err(refuse(
                 "'try' before a channel word is one attempt that does not wait; start the body with 'do readch ch;' or 'do writech ch, v;'",
@@ -130,7 +130,7 @@ impl Parser {
         if self.peek() == "{" {
             return Err(refuse("'do try' takes no braces; write 'do try … end'"));
         }
-        let attempt = self.attempt(Form::Keywords, depth)?;
+        let attempt = self.attempt(Form::Keywords, head, depth)?;
         self.eat(";");
         Ok(attempt)
     }
@@ -141,7 +141,8 @@ impl Parser {
                 "'try { … }' is a statement and gives no value; write 'try … end'",
             ));
         }
-        let attempt = vec![self.attempt(Form::Value, depth)?];
+        let head = self.at - 1;
+        let attempt = vec![self.attempt(Form::Value, head, depth)?];
         if mail::contains_return(&attempt) {
             return Err(refuse(LEAVES));
         }
@@ -152,12 +153,17 @@ impl Parser {
         }
         Ok(Expr::Try(attempt))
     }
-    /// After the word `try`.
-    pub(super) fn attempt(&mut self, form: Form, depth: usize) -> Result<Stmt, String> {
+    /// After the word `try`. Coverage reports it at `head`.
+    pub(super) fn attempt(
+        &mut self,
+        form: Form,
+        head: usize,
+        depth: usize,
+    ) -> Result<Stmt, String> {
         let guarded = self.try_body(form, &["catch", "finally", "end"], depth)?;
         let mut protected = None;
         if self.peek() != "finally" {
-            protected = Some(self.catches(guarded.clone(), form, depth)?);
+            protected = Some(self.catches(guarded.clone(), form, head, depth)?);
         }
         let attempt = if self.eat("finally") {
             // A cleanup gives no value, whatever form the `try` has.
@@ -166,7 +172,8 @@ impl Parser {
             } else {
                 form
             };
-            let body = self.try_body(form, &["catch", "finally", "end"], depth)?;
+            let mut body = self.try_body(form, &["catch", "finally", "end"], depth)?;
+            self.cover_block("cleanup", head, &mut body);
             Stmt::Protect(
                 protected.map_or(guarded, |statement| vec![statement]),
                 Cleanup {
