@@ -53,6 +53,21 @@ fn an_interface_without_a_class_compiles() {
     compile(source).unwrap();
 }
 
+/// An ordinary function sleeps as an actor does. Plain milliseconds work there too,
+/// and a function named `sleep` in the file comes first.
+#[test]
+fn an_ordinary_function_sleeps() {
+    for source in [
+        "pub susp fnc main(): int { await sleep(1ms); await sleep(500us); return 42; }",
+        "pub susp fnc main(): int { val int pause = 2; await sleep(pause); await sleep(1); return 42; }",
+        "fnc sleep(int n): int { return n; } pub fnc main(): int { return sleep(42); }",
+    ] {
+        compile(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+    }
+    let error = compile("pub fnc main(): int { sleep(1); return 42; }").unwrap_err();
+    assert!(error.contains("a function that can suspend"), "{error}");
+}
+
 /// The scheduler is in the LLVM repository. Set the variables that
 /// `scripts/replay-cranelift-native.py` reads.
 #[test]
