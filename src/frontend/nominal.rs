@@ -48,6 +48,8 @@ mod enums;
 mod errors;
 #[path = "nominal_function.rs"]
 mod function;
+#[path = "nominal_sort.rs"]
+mod sort;
 #[path = "nominal_started.rs"]
 mod started;
 pub(crate) use function::Targets;
@@ -676,6 +678,8 @@ struct RawUnit {
     targets: Vec<TypeSyntax>,
     /// `T` of every written `InvertedArray<T>`.
     stores: Vec<TypeSyntax>,
+    /// Whether the file may sort rows.
+    sorts: bool,
     /// Type aliases and whether each is public, until `alias::expand`.
     aliases: Vec<(String, TypeSyntax, Visibility)>,
     /// Top-level constants, until `constant::expand`.
@@ -766,6 +770,11 @@ fn signature_operator(token: &str, next: Option<&str>) -> Option<(&'static str, 
         _ => return None,
     })
 }
+/// `on Ok(Some(v))` is read as an arm of an ordinary match.
+fn nested_arm() -> String {
+    error("an immediate write outcome holds no pattern")
+}
+
 impl Parser {
     fn new(source: &str, imports: &[LinkedUnit]) -> Result<Self, String> {
         Self::with_modules(source, imports, std::iter::empty())
@@ -2432,6 +2441,9 @@ impl Parser {
             self.at += 1;
             let binding = if tag != 1 {
                 self.need("(")?;
+                if self.at_nested_pattern() {
+                    return Err(nested_arm());
+                }
                 let name = self.name()?;
                 self.need(")")?;
                 Some(name)
@@ -2532,7 +2544,7 @@ impl Parser {
                     self.cover_rewind(mark);
                     match self.enum_arms(depth) {
                         Ok(arms) => Ok(Stmt::EnumMatch(target, arms)),
-                        Err(_) if outcome => Err(failure),
+                        Err(_) if outcome && failure != nested_arm() => Err(failure),
                         Err(other) => Err(other),
                     }
                 }
@@ -3518,6 +3530,7 @@ impl Parser {
             errors,
             targets: std::mem::take(&mut self.targets),
             stores: std::mem::take(&mut self.stores),
+            sorts: sort::sorts(&self.tokens),
             aliases,
             consts,
             imports: HashMap::new(),
@@ -3585,6 +3598,7 @@ impl ModuleGraph {
             }
             let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(true, false)?;
             parsed.provider = match unit.exported_name.as_str() {
+                // Only tests of the proxy client alone give it without the library file.
                 "http" => Some(cli::Provider::HttpClient),
                 "sqlite" => Some(cli::Provider::Sqlite),
                 "stream" => Some(cli::Provider::Stream),
@@ -3640,9 +3654,11 @@ impl ModuleGraph {
         parsed.reach.package.clone_from(&unit.package);
         // A file of a package always has an absolute path.
         parsed.library = (!path.is_absolute()).then(|| path.display().to_string());
-        if parsed.library.as_deref() == Some("atto.std/fs") {
-            parsed.provider = Some(cli::Provider::Fs);
-        }
+        parsed.provider = match parsed.library.as_deref() {
+            Some("atto.std/fs") => Some(cli::Provider::Fs),
+            Some("atto.std/http") => Some(cli::Provider::HttpClient),
+            _ => parsed.provider,
+        };
         for mut inner in std::mem::take(&mut parsed.file_modules) {
             inner.namespace.clone_from(&parsed.namespace);
             let Some((name, _)) = inner.module.clone() else {
@@ -4348,6 +4364,9 @@ pub(crate) struct Program {
     pub(crate) starts_channels: bool,
     pub(crate) uses_nio: bool,
     pub(crate) uses_files: bool,
+    /// Something in it gets web pages. Only a host of tenants needs to know.
+    #[allow(dead_code)]
+    pub(crate) uses_http_get: bool,
     pub(crate) uses_durable_calls: bool,
     pub(crate) uses_env: bool,
     pub(crate) uses_cleanup: bool,
@@ -4643,6 +4662,12 @@ struct GenericBorrowDispatch {
     first_type_argument: usize,
     instances: HashMap<usize, usize>,
 }
+/// A record behind a value whose type does not name its class: a function value or a kept call.
+struct Record {
+    of: Ty,
+    class: usize,
+    fields: Vec<Ty>,
+}
 struct Declarations {
     units: Vec<RawUnit>,
     classes: Vec<Class>,
@@ -4667,6 +4692,8 @@ struct Declarations {
     product_types: RefCell<Vec<(Ty, usize)>>,
     option_types: RefCell<Vec<Ty>>,
     function_types: RefCell<Vec<function::FunctionType>>,
+    /// Known once all code is checked.
+    records: RefCell<Vec<Record>>,
     /// Empty unless the index asks.
     local_types: RefCell<names::LocalTypes>,
     builtin_calls: RefCell<names::BuiltinCalls>,
@@ -5023,6 +5050,8 @@ impl Declarations {
                             Ty::SendError
                         })
                     }
+                    // The library's own class, or one that the program declares.
+                    "HttpResponse" if self.class_names.contains_key(&(unit, name.clone())) => None,
                     name => primitive_type(name),
                 };
                 if let Some(ty) = primitive {
@@ -5785,7 +5814,7 @@ impl Declarations {
         let constants = constant::expand(&mut units)?;
         let templates = generics::expand(&mut units, answers)?;
         targets::add_builder_classes(&mut units);
-        inverted::add_store_classes(&mut units);
+        inverted::add_store_classes(&mut units)?;
         let mut result = Self {
             units,
             classes: Vec::new(),
@@ -5807,6 +5836,7 @@ impl Declarations {
             product_types: RefCell::new(Vec::new()),
             option_types: RefCell::new(Vec::new()),
             function_types: RefCell::new(Vec::new()),
+            records: RefCell::default(),
             local_types: RefCell::default(),
             builtin_calls: RefCell::default(),
             function_values: RefCell::default(),
@@ -6730,6 +6760,7 @@ struct Checker<'a> {
     starts_channels: bool,
     uses_nio: bool,
     uses_files: bool,
+    uses_http_get: bool,
     uses_durable_calls: bool,
     uses_env: bool,
     tail_initial_reads: usize,
@@ -6758,9 +6789,9 @@ struct Checker<'a> {
     state_taken: HashSet<usize>,
     /// Inside the `init` of a general actor.
     in_init: bool,
-    /// Array fields the current state loan reads: their local, and whether
-    /// the loan may write them.
-    state_arrays: BTreeMap<usize, (usize, bool)>,
+    /// Array and object fields the current state loan reads: their local, and
+    /// whether the loan may write them.
+    state_owners: BTreeMap<usize, (usize, bool)>,
     state_guard: Option<(String, bool)>,
     /// Old state that a migration block has read into locals.
     migration_source: Option<migration::OldState>,
@@ -6873,6 +6904,7 @@ impl<'d> Checker<'d> {
             starts_channels: false,
             uses_nio: false,
             uses_files: false,
+            uses_http_get: false,
             uses_durable_calls: false,
             uses_env: false,
             tail_initial_reads: 0,
@@ -6898,7 +6930,7 @@ impl<'d> Checker<'d> {
             reply_protocol: None,
             state_taken: HashSet::new(),
             in_init: false,
-            state_arrays: BTreeMap::new(),
+            state_owners: BTreeMap::new(),
             state_guard: None,
             migration_source: None,
             actor_member_stack: Vec::new(),
@@ -8703,9 +8735,10 @@ impl<'d> Checker<'d> {
             }
             Self::merge_moves(scope, &guard_scope);
             let ty = output.ty;
-            let mut instructions = self.bind_state_arrays();
+            let (mut instructions, after) = self.bind_state_owners()?;
+            let (body, output) = self.close_state_loan(body, after, ty, output.value)?;
             instructions.extend(body);
-            let value = Value::StateGuard(instructions, Box::new(output.value));
+            let value = Value::StateGuard(instructions, Box::new(output));
             Ok(if ty.owner() {
                 TypedValue::owned(ty, value)
             } else {
@@ -9531,6 +9564,12 @@ impl<'d> Checker<'d> {
             }
             Expr::Prefix(op, operand) => match op.as_str() {
                 "copy!!" => {
+                    if self.mail_actor().is_some() && self.state_guard.is_some() {
+                        let inner = self.expression(scope, operand)?;
+                        return self
+                            .copied_state(inner, true)?
+                            .ok_or_else(|| error("copy!! copies an object of the actor's state"));
+                    }
                     let Expr::Member(receiver, name) = operand.as_ref() else {
                         return Err(error("copy!! in native state requires a String field loan"));
                     };
@@ -9703,6 +9742,9 @@ impl<'d> Checker<'d> {
                     if self.declarations.copy_sum(inner.ty) {
                         self.share_copy_sum(inner)
                     } else if inner.ty.owner() {
+                        if let Some(copy) = self.copied_state(inner, false)? {
+                            return Ok(copy);
+                        }
                         return Err(error("object copy requires typed copy lowering"));
                     } else {
                         inner
@@ -10250,7 +10292,8 @@ impl<'d> Checker<'d> {
                     self.uses_text |= ty == Ty::Text;
                     return Ok(TypedValue::plain(ty, Value::Process(op)));
                 }
-                if matches!(receiver.as_ref(), Expr::Name(alias) if self.declarations.units[unit].imports.get(alias).is_some_and(|id|self.declarations.units[*id].provider == Some(cli::Provider::HttpClient)))
+                if matches!(name.as_str(), "configure_pool" | "request" | "forward")
+                    && matches!(receiver.as_ref(), Expr::Name(alias) if self.declarations.units[unit].imports.get(alias).is_some_and(|id|self.declarations.units[*id].provider == Some(cli::Provider::HttpClient)))
                 {
                     return self.http_client_global(scope, name, args);
                 }
@@ -10272,7 +10315,10 @@ impl<'d> Checker<'d> {
                         Value::Binary(op, Box::new(left), Box::new(right)),
                     ));
                 }
-                if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "http") {
+                if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "http")
+                    && (http::SERVER_OPERATIONS.contains(&name.as_str())
+                        || !self.declarations.units[unit].imports.contains_key("http"))
+                {
                     return self.http_global(scope, name, args);
                 }
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "self")
@@ -10921,7 +10967,9 @@ impl<'d> Checker<'d> {
             // This bounded frontend does not prove exclusive loans remain
             // pinned and nonescaping throughout a suspending call frame
             // or a blocking routine's implicit park.
-            if signature.suspends {
+            if signature.suspends
+                && !(immediately_awaited && waiting::never_waits(self.declarations, signature))
+            {
                 return Err(error(waiting::CHANGING_LOAN));
             }
             if signature.routine {
@@ -12985,6 +13033,7 @@ fn checked_units(
     let mut starts_channels = false;
     let mut uses_nio = false;
     let mut uses_files = false;
+    let mut uses_http_get = false;
     let mut uses_durable_calls = false;
     let mut uses_env = false;
     let mut uses_cleanup = false;
@@ -13062,6 +13111,7 @@ fn checked_units(
         starts_channels |= checker.starts_channels;
         uses_nio |= checker.uses_nio;
         uses_files |= checker.uses_files;
+        uses_http_get |= checker.uses_http_get;
         uses_durable_calls |= checker.uses_durable_calls;
         uses_env |= checker.uses_env;
         uses_cleanup |= checker.uses_cleanup;
@@ -13144,6 +13194,12 @@ fn checked_units(
     }
     let mail_actors = declarations.mail_programs(&mail_tasks);
     let actor_interfaces = declarations.actor_interfaces()?;
+    for index in &kept.held {
+        let callee = &functions[*index];
+        let of = declarations.future_type(callee.result);
+        let record = held::record(*index, callee, of);
+        declarations.records.borrow_mut().push(record);
+    }
     let local_layouts = declarations.local_layouts(&functions, &tasks);
     let error_layouts = declarations.error_layouts();
     let (widths, widths_with_errors) = (declarations.widths(false), declarations.widths(true));
@@ -13175,6 +13231,7 @@ fn checked_units(
         starts_channels,
         uses_nio,
         uses_files,
+        uses_http_get,
         uses_durable_calls,
         uses_env,
         uses_cleanup,
@@ -13309,6 +13366,59 @@ mod library_checks {
         assert_eq!(kinds, [1, 3]);
         // A future stays on its host.
         assert!(of(program.entry).iter().any(Option::is_none));
+    }
+
+    #[test]
+    fn a_waiting_function_knows_which_records_its_values_can_be() {
+        let source = r#"
+            define interface Source as susp next(): int; end
+            define class One implements Source as pub val int n; pub susp fnc next(): int { await process.sleep_async(1); return self.n; } end
+            define class Two implements Source as pub val String s; pub susp fnc next(): int { return self.s.length; } end
+            susp fnc later(String s, int n): int { await process.sleep_async(1); return n; }
+            susp fnc uses(Source source, (susp fnc(int) => int) call, rebind Future<int> kept): int {
+              return await source.next() + await call(1) + await take! kept;
+            }
+            pub susp fnc main(): int {
+              val bool yes = true;
+              val text = "a";
+              val Source other = new Two("b");
+              return await uses(new One(1), susp |int n| : int -> yes ? n : text.length, later("c", 2)) + await other.next();
+            }"#;
+        let program = match parse(source, &[]) {
+            Ok(program) => program,
+            Err(error) => panic!("{error}"),
+        };
+        let uses = (program.functions.iter())
+            .position(|function| function.suspends && function.parameters == 3)
+            .unwrap();
+        // For each parameter, the kinds of the fields of each record that it can be.
+        let records: Vec<Vec<Vec<u32>>> = (program.local_layouts[uses][..3].iter())
+            .map(|layout| {
+                let layout = layout.as_ref().expect("a layout");
+                let below = |at: u64| {
+                    let node = &layout.nodes[at as usize];
+                    layout.edges[node.child_begin as usize..][..node.child_count as usize].to_vec()
+                };
+                assert_eq!(layout.nodes[layout.root as usize].kind, 12);
+                let fields = |record: &u64| {
+                    let fields = below(*record);
+                    fields
+                        .iter()
+                        .map(|at| layout.nodes[*at as usize].kind)
+                        .collect()
+                };
+                below(layout.root).iter().map(fields).collect()
+            })
+            .collect();
+        let (int, bool, text) = (1, 2, 3);
+        assert_eq!(
+            records,
+            [
+                vec![vec![int], vec![text]],
+                vec![vec![text, bool]],
+                vec![vec![text, int]]
+            ]
+        );
     }
 
     #[test]
