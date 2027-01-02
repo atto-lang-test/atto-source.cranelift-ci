@@ -504,6 +504,7 @@ fn walk_statement(statement: &mut Stmt, visit: &mut Visit<'_>) -> Result<(), Str
         | Stmt::Panic(value)
         | Stmt::Throw(value)
         | Stmt::Raise(value)
+        | Stmt::Give(value)
         | Stmt::Eval(value) => walk_expr(value, visit),
         Stmt::Set(place, value) => {
             visit(Node::Store(place, value))?;
@@ -651,6 +652,7 @@ pub(super) fn walk_expr(expr: &mut Expr, visit: &mut Visit<'_>) -> Result<(), St
             walk_expr(yes, visit)?;
             walk_expr(no, visit)
         }
+        Expr::Try(attempt) => walk_statements(attempt, visit),
         Expr::Arm(before, value) => {
             // The value sees what the arm binds.
             visit(Node::Open)?;
