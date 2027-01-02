@@ -4445,6 +4445,9 @@ struct TypedValue {
     root: Option<usize>,
     place: Option<usize>,
     writable: bool,
+    /// A part of an object that nothing owns by name, such as `f().due`. It may be
+    /// read on, but not lent.
+    temporary: bool,
 }
 impl TypedValue {
     fn plain(ty: Ty, value: Value) -> Self {
@@ -4455,6 +4458,7 @@ impl TypedValue {
             root: None,
             place: None,
             writable: false,
+            temporary: false,
         }
     }
     fn owned(ty: Ty, value: Value) -> Self {
@@ -4465,6 +4469,7 @@ impl TypedValue {
             root: None,
             place: None,
             writable: !matches!(ty, Ty::Shared(_)),
+            temporary: false,
         }
     }
     fn borrowed(ty: Ty, value: Value) -> Self {
@@ -4479,6 +4484,7 @@ impl TypedValue {
             root: None,
             place: None,
             writable: false,
+            temporary: false,
         }
     }
     fn expect(self, expected: Ty, own: bool) -> Result<Value, String> {
@@ -8334,7 +8340,7 @@ impl<'d> Checker<'d> {
             return Err(error("private field"));
         }
         // The temporary object lives until the whole value has been read.
-        let temporary = receiver.access == Access::Own || receiver.root.is_none();
+        let temporary = receiver.access == Access::Own || receiver.temporary;
         if temporary && field.ty.owner() && !part {
             return Err(error(
                 "E_BORROW_AMBIGUOUS: loan from temporary record projection",
@@ -8348,6 +8354,7 @@ impl<'d> Checker<'d> {
                 Value::Field(class, index, Box::new(receiver.value))
             },
         );
+        value.temporary = temporary;
         if field.ty.owner() {
             value.root = receiver.root;
             value.place = receiver.place;
@@ -8663,6 +8670,7 @@ impl<'d> Checker<'d> {
                 None
             },
             writable: yes.writable && no.writable,
+            temporary: yes.temporary || no.temporary,
             value: Value::Choose(Box::new(condition), Box::new(yes.value), Box::new(no.value)),
         })
     }

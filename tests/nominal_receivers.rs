@@ -520,3 +520,44 @@ fn a_finished_read_does_not_hold_the_object() {
         rejected(&program(body), "E_BORROW");
     }
 }
+
+/// An object that a call returns has no name, so a loan of a part of it would have
+/// no owner. Its numbers, text and sizes can still be read.
+#[test]
+fn a_part_of_an_unnamed_object_is_read_and_not_lent() {
+    let program = |body: &str| {
+        format!(
+            "define class Due as pub val int ticks; pub val String name; pub val Array<int> list; end
+             define class Box as pub val Due due; end
+             define class Crate as pub val Box b; end
+             fnc f(): Box {{ return new Box(new Due(7, \"abc\", [1, 2])); }}
+             fnc g(): Crate {{ return new Crate(f()); }}
+             fnc sum(Array<int> all): int {{ let int s = 0; for (const x of all) {{ set s <- s + x; }} return s; }}
+             fnc ticks(Due due): int {{ return due.ticks; }}
+             pub fnc main(): int {{ {body} }}"
+        )
+    };
+    for (body, expected) in [
+        ("return f().due.ticks;", 7),
+        ("return f().due.name.length;", 3),
+        ("return f().due.list.size;", 2),
+        ("return g().b.due.ticks;", 7),
+        (
+            "val Box b = f(); return sum(b.due.list) + ticks(b.due);",
+            10,
+        ),
+    ] {
+        returns(&program(body), expected);
+    }
+    for body in [
+        "return sum(f().due.list);",
+        "return ticks(f().due);",
+        "return sum(g().b.due.list);",
+        "return sum(new Box(new Due(7, \"abc\", [1, 2])).due.list);",
+        "return f().due.list.get(0);",
+        "return f().due.list[0];",
+        "let int s = 0; for (const x of f().due.list) { set s <- s + x; } return s;",
+    ] {
+        rejected(&program(body), "E_BORROW_AMBIGUOUS");
+    }
+}
