@@ -264,7 +264,7 @@ fn a_named_result_is_lent_and_take_gives_it_to_the_arm() {
           if count == 0 do return Err(\"empty\"); fi
           return Ok(new Packet(filled(count)));
         }}
-        fnc risky(int n): int {{ if n == 0 then throw! new Error(\"zero\"); fi return n; }}
+        fnc risky(int n): int {{ if n == 0 do throw! new Error(\"zero\"); fi return n; }}
         fnc passed_on(int n): int {{
           val attempt = trap! risky(n);
           match take! attempt over on Ok(v) -> {{ return v; }} on Err(e) -> {{ throw! e; }} end
