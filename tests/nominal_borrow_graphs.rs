@@ -486,6 +486,53 @@ fn an_arm_is_not_in_the_way_of_another() {
 }
 
 #[test]
+fn an_arm_with_bindings_respects_the_loans_of_the_call() {
+    let helpers = "fnc two(Box b, int n): int { return b.value + n; } \
+                   fnc mixed(mut Box b, int n): int { return b.grow() + n; }";
+    let body = |call: &str| {
+        format!(
+            "let mut c = new Box(); let int n = 2; return {call}; }} {helpers} \
+             fnc unused(): int {{ return 0;"
+        )
+    };
+    let refused = [
+        body("two(c, if n > 1 then eat(take! c) else 3 fi)"),
+        body("two(c, if n > 1 then val k = 1; eat(take! c) + k else 3 fi)"),
+        body("two(c, if n > 1 then val k = eat(take! c); k else 3 fi)"),
+        body("mixed(borrow! mut c, if n > 1 then val k = 1; c.value + k else 3 fi)"),
+        body(
+            "two(c, if n > 1 then val k = 1; if k > 0 then val j = 2; eat(take! c) + j else 1 fi else 3 fi)",
+        ),
+    ];
+    let accepted = [
+        body("two(c, if n > 1 then val k = 1; show(c) + k else 3 fi)"),
+        body("show(c) + if n > 1 then val k = 1; eat(take! c) + k else 3 fi"),
+    ];
+    // `v` is over where `c` is given away, unless the call needs it as well.
+    let named = |call: &str| {
+        let end = body("0");
+        let end = end.split_once("return 0;").unwrap().1.to_owned();
+        format!(
+            "let c = new Box(); let d = new Box(); let int n = 2; val v = borrow! c; \
+             return {call}; {end}"
+        )
+    };
+    let over = named("two(d, if n > 1 then show(v) else eat(take! c) fi)");
+    let used = named("two(v, if n > 1 then show(v) else eat(take! c) fi)");
+    let ends = records_of("main", &[&over, &used]);
+    assert!(ends[0].contains("\"verdict\":\"accept\""), "{}", ends[0]);
+    assert!(ends[1].contains("\"code\":\"E_BORROW\""), "{}", ends[1]);
+    let bodies = refused.iter().chain(&accepted).map(String::as_str);
+    let records = records(&bodies.collect::<Vec<_>>());
+    for record in &records[..refused.len()] {
+        assert!(record.contains("\"code\":\"E_BORROW\""), "{record}");
+    }
+    for record in &records[refused.len()..] {
+        assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+    }
+}
+
+#[test]
 fn a_refused_arm_shows_the_loans_of_that_arm() {
     let records = records(&[
         // The loan ended before this arm, so the graph may not hold it.

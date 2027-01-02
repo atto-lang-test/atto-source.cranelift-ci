@@ -795,6 +795,7 @@ impl Audit {
                 break;
             }
         }
+        let calls = self.open_call_loans(&reachable);
         let (mut result, mut edges) = (Vec::new(), Vec::new());
         for (id, block) in self.blocks.iter().enumerate() {
             if !reachable.contains(&id) {
@@ -834,10 +835,12 @@ impl Audit {
                     .last()
                     .is_some_and(|node| matches!(node.op, Op::Return))
             {
-                nodes.push(Node {
+                // The call that an argument was for does not get done here.
+                let ended = calls[id].iter().rev().map(|loan| Op::EndBorrow(*loan));
+                nodes.extend(ended.chain([Op::Return]).map(|op| Node {
                     source: self.node,
-                    op: Op::Return,
-                });
+                    op,
+                }));
             }
             let mut successors = Vec::new();
             for &next in block.successors.iter().filter(|id| reachable.contains(id)) {
@@ -859,6 +862,33 @@ impl Audit {
         }
         result.extend(edges);
         result
+    }
+    /// The loans of unfinished calls at the end of each block.
+    fn open_call_loans(&self, reachable: &HashSet<usize>) -> Vec<BTreeSet<u32>> {
+        let mut ends = vec![BTreeSet::new(); self.blocks.len()];
+        let mut work = vec![(0, BTreeSet::new())];
+        let mut seen = HashSet::new();
+        while let Some((id, mut open)) = work.pop() {
+            // Every path to a block has the same calls around it.
+            if !reachable.contains(&id) || !seen.insert(id) {
+                continue;
+            }
+            for node in &self.blocks[id].nodes {
+                match node.op {
+                    Op::Borrow(_, loan, _) if !self.named_loans.contains(&loan) => {
+                        open.insert(loan);
+                    }
+                    Op::EndBorrow(loan) => {
+                        open.remove(&loan);
+                    }
+                    _ => {}
+                }
+            }
+            let next = self.blocks[id].successors.iter();
+            work.extend(next.map(|next| (*next, open.clone())));
+            ends[id] = open;
+        }
+        ends
     }
     fn needed_after(block: &Block, needed: &[BTreeSet<u32>]) -> BTreeSet<u32> {
         block
