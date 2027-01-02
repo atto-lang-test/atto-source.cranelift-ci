@@ -488,6 +488,24 @@ fn a_struct_has_type_parameters() {
 }
 
 #[test]
+fn rows_as_a_default_field_in_a_program_of_several_files() {
+    let world = "use namespace world;
+define pub inverted class Ball as pub let int x; end
+define pub class Table<T> as
+  pub let mut InvertedArray<T> rows = new InvertedArray<T>();
+  let int kind;
+  pub constructor(int kind) { self.kind = kind; }
+  pub kind_of(): int { return self.kind; }
+end";
+    let main = "import class Ball, Table from \"./world.atto\";
+pub fnc main(): int {
+  const mut t = new Table<Ball>(7); t.rows.push(3); t.rows.push(4);
+  return t.kind_of() * 100 + t.rows[0].x * 10 + t.rows[1].x;
+}";
+    assert_eq!(run_package(main, &[("world.atto", world)]), Some(734));
+}
+
+#[test]
 fn a_struct_with_type_parameters_is_imported() {
     let shapes = "use namespace shapes;
         define pub inverted struct Duo<A, B> as pub let A a; pub let B b; end";

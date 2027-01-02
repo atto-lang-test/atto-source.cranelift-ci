@@ -140,7 +140,7 @@ impl Declarations {
                 let (element, count) = self.product_types.borrow()[at];
                 ("$product", vec![element; count])
             }
-            Ty::Function(at) => self.function_parts(at),
+            Ty::Function(at) | Ty::Worker(at) => self.function_parts(at),
             Ty::Class(at) => {
                 let rows = self.classes[at].rows?;
                 ("InvertedArray", vec![Ty::Class(rows)])
@@ -248,6 +248,11 @@ impl Declarations {
         }
         let parts = match self.parts(ty) {
             Some((head, parts)) if pattern.name == [head] => Some(parts),
+            // A lambda, or the name of a function, where a `Sendable` one is expected.
+            Some((_, mut parts)) if function::takes_literal(pattern, ty) => {
+                parts[0] = self.awaited(parts[0]);
+                Some(parts)
+            }
             _ => self
                 .generic_named(known.owner, &pattern.name)
                 .and_then(|generic| self.arguments_of(ty, &generic)),
@@ -325,7 +330,7 @@ impl Declarations {
     }
     fn goes_to_tasks(&self, name: &str, ty: &TypeSyntax) -> Result<(), String> {
         let argument = self.resolve_type(0, ty)?;
-        if self.must_use(argument).is_some() || self.actor_value_layout(argument).is_err() {
+        if self.must_use(argument).is_some() || self.task_value_layout(argument).is_err() {
             return Err(error(format!(
                 "E_GENERIC_BOUND: {name} needs a Sendable type, and {} cannot go to a task",
                 generics::shown(ty)
@@ -590,7 +595,8 @@ impl Checker<'_> {
                 .map(|ty| declarations.close(&known, ty))
                 .collect::<Option<Vec<_>>>();
             let result = declarations.close(&known, &pattern.args[0]);
-            match self.literal_type(scope, arg, pattern.args.len() - 1, params, result) {
+            let worker = function::is_sendable(pattern);
+            match self.literal_type(scope, arg, pattern.args.len() - 1, params, result, worker) {
                 Ok(Some(ty)) => declarations.learn(&mut known, pattern, ty),
                 Ok(None) => {}
                 Err(message) => problem = problem.or(Some(message)),

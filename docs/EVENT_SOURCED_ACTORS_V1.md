@@ -37,7 +37,8 @@ path/to/atto-source.llvm/scripts/build-native-source-cli.sh program.o out
 out/native-cli --journal bank.db
 ```
 
-The guide describes the results, several files, and journals on several computers. An object
+The guide describes the results, several files, and journals on several computers. If a program
+dies during a transfer between two files, another program that uses them finishes it. An object
 with counters for test coverage cannot have these actors so far.
 
 ## Moving between compilers
@@ -65,7 +66,8 @@ CI fails if a copy was edited here. The same commit provides the runtime and the
 `tests/event_sourced_actor_v1.test.mjs` compiles more than 100 actors with both compilers,
 gives them the same random values, and compares every result. It also lets owners from both
 take turns on one file. The workflow `event-sourced-actors.yml` runs the tests of
-atto-source.llvm on objects from this compiler too, with killed processes and power cuts.
+atto-source.llvm on objects from this compiler too, with killed processes and power cuts, and
+its tests of whole Atto programs.
 
 ## Limits
 
