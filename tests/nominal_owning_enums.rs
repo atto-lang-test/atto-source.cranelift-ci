@@ -458,3 +458,27 @@ fn parentheses_around_the_fields_change_nothing() {
     );
     refuse("", "return show({ value: 1 });", "expected");
 }
+
+#[test]
+fn a_list_can_end_with_a_comma() {
+    accept(
+        "",
+        "val Array<int> few = [1, 2, 3,]; return few.size * 10 + few.get(2);",
+        33,
+    );
+    accept(
+        "",
+        "return area(Shape.Many({ tag: \"\", items: [1,] }));",
+        1,
+    );
+    refuse(
+        "",
+        "val Array<int> none = [,]; return none.size;",
+        "expected",
+    );
+    refuse(
+        "",
+        "val Array<int> two = [1,,]; return two.size;",
+        "expected",
+    );
+}
