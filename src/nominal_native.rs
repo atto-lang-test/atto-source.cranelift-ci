@@ -34,7 +34,7 @@ mod cli;
 use cli::CliImports;
 #[path = "nominal_nio_native.rs"]
 mod nio;
-use nio::{EnvImports, FileImports, NioImports};
+use nio::{DurableCallImports, EnvImports, FileImports, NioImports};
 #[path = "nominal_actor_native.rs"]
 mod generic_actor;
 #[path = "nominal_thread_native.rs"]
@@ -57,7 +57,9 @@ mod mail;
 mod mail_schema;
 #[path = "nominal_module.rs"]
 mod object;
-use actor_v2::{AccessIds, ChannelProbeImports, LayoutData, PipeImports, V2Imports};
+use actor_v2::{
+    AccessIds, ChannelProbeImports, ChannelStartImports, LayoutData, PipeImports, V2Imports,
+};
 use mail::MailImports;
 use object::ObjectModule;
 
@@ -240,8 +242,10 @@ struct Imports<T> {
     hand_over: Option<T>,
     pipe: Option<PipeImports<T>>,
     channel_probe: Option<ChannelProbeImports<T>>,
+    channel_start: Option<ChannelStartImports<T>>,
     nio: Option<NioImports<T>>,
     files: Option<FileImports<T>>,
+    durable_calls: Option<DurableCallImports<T>>,
     env: Option<EnvImports<T>>,
     mail: Option<MailImports<T>>,
 }
@@ -350,6 +354,10 @@ impl Imports<FuncId> {
             .uses_channel_probe
             .then(|| ChannelProbeImports::declare(module))
             .transpose()?;
+        let channel_start = program
+            .starts_channels
+            .then(|| ChannelStartImports::declare(module))
+            .transpose()?;
         let nio = program
             .uses_nio
             .then(|| NioImports::declare(module))
@@ -358,6 +366,10 @@ impl Imports<FuncId> {
             .uses_files
             .then(|| FileImports::declare(module))
             .transpose()?;
+        let durable_calls = program
+            .uses_durable_calls
+            .then(|| DurableCallImports::declare(module))
+            .transpose()?;
         let env = program
             .uses_env
             .then(|| EnvImports::declare(module))
@@ -365,7 +377,7 @@ impl Imports<FuncId> {
         let mail = (!program.mail_actors.is_empty())
             .then(|| MailImports::declare(module, program))
             .transpose()?;
-        let task = (!program.tasks.is_empty())
+        let task = (!program.tasks.is_empty() || program.starts_channels)
             .then(|| TaskImports::declare(module))
             .transpose()?;
         let mut import = |name, count, ty| declare(module, name, Linkage::Import, count, &[ty]);
@@ -496,8 +508,10 @@ impl Imports<FuncId> {
             hand_over,
             pipe,
             channel_probe,
+            channel_start,
             nio,
             files,
+            durable_calls,
             env,
             mail,
         })
@@ -527,6 +541,13 @@ impl Imports<FuncId> {
             .files
             .as_ref()
             .map(|files| files.references(module, ctx));
+        let durable_calls = self
+            .durable_calls
+            .as_ref()
+            .map(|calls| calls.references(module, ctx));
+        let channel_start = self
+            .channel_start
+            .map(|start| start.references(module, ctx));
         let env = self.env.as_ref().map(|env| env.references(module, ctx));
         let mail = self.mail.map(|mail| mail.references(module, ctx));
         let mut reference = |id| module.declare_func_in_func(id, &mut ctx.func);
@@ -539,8 +560,10 @@ impl Imports<FuncId> {
             hand_over,
             pipe,
             channel_probe,
+            channel_start,
             nio,
             files,
+            durable_calls,
             env,
             mail,
             begin: reference(self.begin),
