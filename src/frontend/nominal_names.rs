@@ -41,6 +41,37 @@ pub(crate) struct Found {
 /// The types of the locals, by statement and name.
 pub(super) type LocalTypes = BTreeMap<(u32, String), Option<Found>>;
 
+/// A call that reaches no function of the sources: one of the language or of the
+/// library that comes with the compiler.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Builtin {
+    pub(crate) name: String,
+    /// It changes the object that it is called on.
+    pub(crate) writes: bool,
+}
+/// The calls of each statement that are built-ins, by written name and number of
+/// arguments. `None` if one of them is not, or is another one.
+pub(super) type BuiltinCalls = BTreeMap<(u32, String), Option<Builtin>>;
+
+/// What the checker finds out about one call before the call ends.
+#[derive(Default)]
+pub(super) struct Calling {
+    found: Option<Builtin>,
+    /// The local that the receiver belongs to, and its place.
+    receiver: (Option<usize>, Option<usize>),
+}
+impl Calling {
+    /// The call gets the right to change `value`.
+    pub(super) fn writes(&mut self, value: &TypedValue) {
+        let receiver = self.receiver == (value.root, value.place);
+        // Only what happens to the receiver is listed, not to an argument.
+        self.found = self.found.take().filter(|_| receiver);
+        if let Some(found) = &mut self.found {
+            found.writes = true;
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) enum Place {
     /// An index of the locals.
@@ -58,6 +89,8 @@ pub(crate) struct Use {
     pub(crate) place: Place,
     pub(crate) write: bool,
     token: usize,
+    /// The statement that it is in, as an index of the sites.
+    site: Option<usize>,
     pub(crate) line: usize,
     pub(crate) column: usize,
     pub(crate) guard: Option<usize>,
@@ -97,6 +130,9 @@ pub(crate) struct Names {
     pub(crate) flows: Vec<Flow>,
     /// What a function has that is not listed.
     pub(crate) missing: Vec<(String, &'static str)>,
+    /// What is read from an object without a name: the function, the statement
+    /// and the member. Only the checker knows if it is a field.
+    members: Vec<(String, Option<usize>, String)>,
     /// The declared fields, as `Owner.field`.
     pub(crate) fields: HashSet<String>,
     scope: Vec<(String, Bound)>,
@@ -113,7 +149,7 @@ pub(crate) struct Names {
 }
 
 /// What to put back when the parser reads the same tokens again.
-pub(super) struct NamesMark([usize; 7]);
+pub(super) struct NamesMark([usize; 8]);
 
 impl Names {
     pub(super) fn mark(&self) -> NamesMark {
@@ -125,6 +161,7 @@ impl Names {
             self.scope.len(),
             self.inner,
             self.inside.len(),
+            self.members.len(),
         ])
     }
     pub(super) fn rewind(&mut self, NamesMark(mark): &NamesMark) {
@@ -135,6 +172,7 @@ impl Names {
         self.scope.truncate(mark[4]);
         self.inner = mark[5];
         self.inside.truncate(mark[6]);
+        self.members.truncate(mark[7]);
     }
     pub(super) fn leave(&mut self) {
         self.scope.clear();
@@ -199,6 +237,17 @@ impl Names {
             _ => None,
         }
     }
+    /// The local or field that these tokens name and do nothing else with.
+    pub(crate) fn object(&self, tokens: Range) -> Option<&Place> {
+        let last = self.read_in(tokens).last()?;
+        let length = tokens.1 - tokens.0;
+        let whole = match last {
+            Place::Local(_) => length == 1,
+            Place::Own(_) | Place::Through(..) => length == 3,
+            Place::Result => false,
+        };
+        whole.then_some(last)
+    }
     /// How the value of a flow that is not a call comes from a local.
     pub(crate) fn relation(&self, flow: &Flow) -> &'static str {
         let named = self.only(flow.from);
@@ -224,7 +273,8 @@ impl Names {
         }
     }
     /// Adds the types that the checker found. Those of parameters are known.
-    pub(super) fn resolve(&mut self, found: &LocalTypes) {
+    /// `builtins` has the members that no class of the sources has, too.
+    pub(super) fn resolve(&mut self, found: &LocalTypes, builtins: &BuiltinCalls) {
         for local in &mut self.locals {
             local.found = local.site.and_then(|site| {
                 let key = (u32::try_from(site).ok()?, local.name.clone());
@@ -240,16 +290,30 @@ impl Names {
         let untyped = self.locals.iter().filter(|local| local.ty.is_none());
         let untyped = untyped.map(|local| (local.function.clone(), UNTYPED));
         self.missing.extend(untyped);
-        let fields = self.uses.iter().filter(|one| {
-            matches!(one.place, Place::Through(..)) && self.field(&one.place).is_none()
+        // The length of a String is a part of the String, and no field.
+        let built_in = |site: Option<usize>, member: &str| {
+            let site = site.and_then(|site| u32::try_from(site).ok());
+            site.is_some_and(|site| {
+                let noted = builtins.get(&(site, format!(".{member}")));
+                noted.is_some_and(Option::is_some)
+            })
+        };
+        let fields = self.uses.iter().filter(|one| match &one.place {
+            Place::Through(_, member) => {
+                self.field(&one.place).is_none() && !built_in(one.site, member)
+            }
+            _ => false,
         });
-        let fields: Vec<_> = fields.map(|one| (one.function.clone(), FIELDS)).collect();
+        let members = (self.members.iter()).filter(|(_, site, member)| !built_in(*site, member));
+        let members = members.map(|(function, ..)| function);
+        let fields = fields.map(|one| &one.function).chain(members);
+        let fields: Vec<_> = fields.map(|one| (one.clone(), FIELDS)).collect();
         self.missing.extend(fields);
     }
 }
 const UNTYPED: &str = "locals-of-unnamed-types-not-exported";
 const FIELDS: &str = "fields-of-other-objects-not-exported";
-const WRITES: &str = "writes-into-objects-not-exported";
+pub(crate) const WRITES: &str = "writes-into-objects-not-exported";
 const CONSTANTS: &str = "constants-and-function-names-not-exported";
 const ARMS: &str = "ternary arms are not guard-indexed";
 
@@ -284,6 +348,7 @@ impl Plan {
             place,
             write,
             token,
+            site: self.current,
             line,
             column,
             guard,
@@ -438,7 +503,9 @@ impl Parser {
             return;
         };
         let Expr::Name(name) = object else {
-            return plan.noted(FIELDS);
+            let (function, site) = (plan.function.clone(), plan.current);
+            let member = (function, site, member.to_owned());
+            return plan.names.members.push(member);
         };
         let place = match plan.names.bound(name) {
             _ if name == "self" => plan.own_field(member).map(Place::Own),
@@ -638,6 +705,127 @@ impl Declarations {
         match ty {
             Ty::ActorRef(actor) => Some(format!("ActorRef<{}>", self.actors[actor].name)),
             _ => self.written(ty).map(|ty| coverage::type_name(&ty)),
+        }
+    }
+}
+
+impl Checker<'_> {
+    /// The call that is being checked is the built-in with this name.
+    fn builtin(&mut self, name: impl FnOnce() -> String) {
+        if self.site.is_some() {
+            self.calling.found = Some(Builtin {
+                name: name(),
+                writes: false,
+            });
+        }
+    }
+    /// A built-in that is named as it is written, such as `stdio.println`.
+    pub(super) fn builtin_as_written(&mut self, callee: &Expr) {
+        match callee {
+            Expr::Name(name) => self.builtin(|| name.clone()),
+            Expr::Member(owner, name) => {
+                if let Expr::Name(owner) = owner.as_ref() {
+                    self.builtin(|| format!("{owner}.{name}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    /// A function of the library that comes with the compiler. One that changes
+    /// an argument is not listed as a built-in, because the change is not known.
+    pub(super) fn builtin_function(&mut self, called: &Signature) {
+        let library = self.declarations.units[called.unit].library.is_some();
+        let changes = called.params.iter().any(|one| one.loan == Loan::BorrowMut);
+        if library && !changes {
+            let owner = called
+                .owner
+                .map(|class| &self.declarations.classes[class].name);
+            self.builtin(|| match owner {
+                Some(owner) => format!("{owner}.{}", called.name),
+                None => called.name.clone(),
+            });
+        }
+    }
+    /// A method of a built-in type is named after the type: `Array.get`.
+    pub(super) fn builtin_method(&mut self, receiver: &TypedValue, name: &str) {
+        let of_sources = matches!(
+            receiver.ty,
+            Ty::Class(_) | Ty::Shared(_) | Ty::Row(_) | Ty::Interface(_) | Ty::ActorRef(_)
+        );
+        if of_sources || self.site.is_none() {
+            return;
+        }
+        let Some(ty) = self.declarations.index_type(receiver.ty) else {
+            return;
+        };
+        let ty = match ty.split('<').next() {
+            Some("string") => "String",
+            Some(ty) if ty.starts_with(|first: char| first.is_ascii_uppercase()) => ty,
+            _ => return,
+        };
+        self.builtin(|| format!("{ty}.{name}"));
+        self.calling.receiver = (receiver.root, receiver.place);
+    }
+    /// The call of `callee` is checked, and this is known about it.
+    pub(super) fn note_call(&self, callee: &Expr, arity: usize, calling: Calling) {
+        let Some(site) = self.site else {
+            return;
+        };
+        let callee = match callee {
+            Expr::Generic(callee, _) => callee,
+            callee => callee,
+        };
+        let name = match callee {
+            Expr::Name(name) | Expr::Member(_, name) => name,
+            _ => return,
+        };
+        self.declarations
+            .note_called(site, format!("{name}/{arity}"), calling.found);
+    }
+    /// `.name` is read from a value of this type, or from the state of an actor.
+    pub(super) fn note_property(&self, ty: Option<Ty>, name: &str) {
+        let Some(site) = self.site else {
+            return;
+        };
+        let built_in = matches!(
+            ty,
+            Some(
+                Ty::Text
+                    | Ty::Array(_)
+                    | Ty::Channel(_)
+                    | Ty::Error
+                    | Ty::IoError
+                    | Ty::DbError
+                    | Ty::SendError
+            )
+        );
+        let found = built_in.then(|| Builtin {
+            name: name.to_owned(),
+            writes: false,
+        });
+        self.declarations
+            .note_called(site, format!(".{name}"), found);
+    }
+    /// As `note_call`, for a built-in that is not checked as a call.
+    pub(super) fn note_builtin(&self, written: &str, name: &str) {
+        if let Some(site) = self.site {
+            let found = Builtin {
+                name: name.to_owned(),
+                writes: false,
+            };
+            self.declarations
+                .note_called(site, written.to_owned(), Some(found));
+        }
+    }
+}
+
+impl Declarations {
+    fn note_called(&self, site: u32, written: String, found: Option<Builtin>) {
+        let mut known = self.builtin_calls.borrow_mut();
+        let entry = known.entry((site, written));
+        let kept = entry.or_insert_with(|| found.clone());
+        if *kept != found {
+            *kept = None;
         }
     }
 }

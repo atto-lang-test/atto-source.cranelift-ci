@@ -68,6 +68,8 @@ pub(crate) struct CoverCall {
     pub(crate) column: usize,
     pub(crate) guard: Option<usize>,
     pub(crate) tokens: names::Range,
+    /// The tokens before the dot of a method call.
+    pub(crate) receiver: names::Range,
     /// The tokens of each argument, and the name of a named one.
     pub(crate) args: Vec<(names::Range, Option<String>)>,
 }
@@ -419,6 +421,7 @@ impl Parser {
                 column,
                 guard: plan.open.last().map(|&open| plan.guards[open].number),
                 tokens: (start, end),
+                receiver: (start, token),
                 args: std::mem::take(&mut plan.arguments),
             });
         }
@@ -742,7 +745,7 @@ fn covered(
         .ok_or_else(|| error("main is missing"))?;
     let plan = numbered.or(kept).expect("the plan stays until here");
     require_all(&program, &plan.sites, own)?;
-    found_names.resolve(&program.local_types);
+    found_names.resolve(&program.local_types, &program.builtin_calls);
     let inventory = Inventory {
         declarations,
         own,
@@ -872,14 +875,22 @@ impl Inventory {
     }
 }
 
-/// What each written call reaches; `None` for a builtin and for a call that cannot be told apart. The
+/// What is known about one written call.
+#[derive(Default)]
+pub(crate) struct Called {
+    pub(crate) functions: Option<CallTarget>,
+    /// It is this built-in, unless `functions` has a file of the project.
+    pub(crate) builtin: Option<names::Builtin>,
+}
+
+/// What each written call reaches, or nothing for a call that cannot be told apart. The
 /// checked program has the targets but no positions, so a written call is known
 /// only when all calls of its name in the statement reach the same functions.
 pub(crate) fn resolved_calls(
     program: &Program,
     inventory: &Inventory,
     imports: &[LinkedUnit],
-) -> Vec<Option<CallTarget>> {
+) -> Vec<Called> {
     let single = |unit: &&LinkedUnit| {
         matches!(
             unit.kind,
@@ -956,11 +967,23 @@ pub(crate) fn resolved_calls(
         *written.entry(key).or_default() += 1;
     }
     let calls = inventory.calls.iter().map(|call| {
-        let key = key(call)?;
-        let targets = reached.get(&key)?;
-        let same = targets.iter().all(|other| *other == targets[0]);
-        let all = targets.len() == written[&key] * copies[key.0];
-        (same && all).then(|| targets[0].clone())
+        let Some(key) = key(call) else {
+            return Called::default();
+        };
+        let targets = reached.get(&key);
+        let functions = targets.and_then(|targets| {
+            let same = targets.iter().all(|other| *other == targets[0]);
+            let all = targets.len() == written[&key] * copies[key.0];
+            (same && all).then(|| targets[0].clone())
+        });
+        // All calls of this name in the statement are known to be the same.
+        let site = u32::try_from(key.0).ok();
+        let builtin = site.and_then(|site| {
+            let noted = program.builtin_calls.get(&(site, call.written.clone()))?;
+            noted.clone()
+        });
+        let builtin = builtin.filter(|_| targets.is_none() || functions.is_some());
+        Called { functions, builtin }
     });
     calls.collect()
 }

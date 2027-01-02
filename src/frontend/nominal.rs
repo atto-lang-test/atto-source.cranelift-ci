@@ -19,7 +19,7 @@ mod cli;
 #[path = "nominal_coverage.rs"]
 mod coverage;
 pub(crate) use coverage::{
-    CallTarget, CoverCall, CoverGuard, CoverSite, Inventory, actor_sites, entry_sites,
+    CallTarget, Called, CoverCall, CoverGuard, CoverSite, Inventory, actor_sites, entry_sites,
     parse_covered, parse_linked, resolved_calls,
 };
 pub(crate) use double::DoubleOp;
@@ -78,7 +78,7 @@ mod migration;
 mod names;
 #[path = "nominal_namespace.rs"]
 mod namespace;
-pub(crate) use names::{Flow, Place, Range, Use};
+pub(crate) use names::{Flow, Place, Range, Use, WRITES};
 pub(crate) use namespace::{published_names, shared_names};
 #[path = "nominal_pair.rs"]
 mod pair;
@@ -4045,6 +4045,7 @@ impl ArrayFreeTypes {
 pub(crate) struct Program {
     /// The types of the locals, by statement. Empty in an ordinary build.
     local_types: names::LocalTypes,
+    builtin_calls: names::BuiltinCalls,
     pub(crate) functions: Vec<Function>,
     pub(crate) array_free: ArrayFreeTypes,
     pub(crate) entry: usize,
@@ -4358,6 +4359,7 @@ struct Declarations {
     function_types: RefCell<Vec<function::FunctionType>>,
     /// Empty unless the index asks.
     local_types: RefCell<names::LocalTypes>,
+    builtin_calls: RefCell<names::BuiltinCalls>,
     result_types: RefCell<Vec<(Ty, Ty)>>,
     future_types: RefCell<Vec<Ty>>,
     union_types: RefCell<Vec<Vec<Ty>>>,
@@ -5475,6 +5477,7 @@ impl Declarations {
             option_types: RefCell::new(Vec::new()),
             function_types: RefCell::new(Vec::new()),
             local_types: RefCell::default(),
+            builtin_calls: RefCell::default(),
             result_types: RefCell::new(Vec::new()),
             future_types: RefCell::new(Vec::new()),
             union_types: RefCell::new(Vec::new()),
@@ -6420,6 +6423,8 @@ struct Checker<'a> {
     inferring: bool,
     /// The statement being checked, if the source has a plan.
     site: Option<u32>,
+    /// What is known about the call that is being checked.
+    calling: names::Calling,
 }
 /// The loans of the calls that are being written: reads, reads of fields and
 /// exclusive ones.
@@ -6527,6 +6532,7 @@ impl<'d> Checker<'d> {
             owned_parameters: HashSet::new(),
             inferring: false,
             site: None,
+            calling: names::Calling::default(),
         }
     }
     /// Check one callable from its formals to its last statement.
@@ -7120,6 +7126,7 @@ impl<'d> Checker<'d> {
                 let [message] = args.as_slice() else {
                     return Err(error("Error requires one message"));
                 };
+                self.note_builtin("Error/1", "Error.constructor");
                 self.uses_text = true;
                 let message = self.expression(scope, message)?.expect(Ty::Text, false)?;
                 return Ok(Value::Product(ERROR_SCHEMA, vec![Value::Int(0), message]));
@@ -7449,6 +7456,7 @@ impl<'d> Checker<'d> {
         if value.root.is_none() && value.access != Access::Own {
             return Err(error("exclusive loan has unresolved origin"));
         }
+        self.calling.writes(&value);
         if let Some(root) = value.root {
             if previous_reads.contains(&root)
                 || self
@@ -7634,6 +7642,7 @@ impl<'d> Checker<'d> {
             let [payload] = args.as_slice() else {
                 return Err(error("sum constructor arity"));
             };
+            self.note_builtin(&format!("{variant}/1"), variant);
             let (ty, tag, payload) = if variant == "Some" {
                 let (ty, payload) = match expected {
                     Some(ty @ Ty::Option(_)) => {
@@ -8372,6 +8381,7 @@ impl<'d> Checker<'d> {
             }
             Expr::Member(receiver, name) => {
                 if let Some(value) = self.named_lifetime_projection(scope, receiver, name)? {
+                    self.note_property(None, name);
                     return Ok(value);
                 }
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "stdio")
@@ -8406,15 +8416,19 @@ impl<'d> Checker<'d> {
                     return self.enum_case_member(id, ordinal, &binding, name);
                 }
                 if let Some(value) = self.pipe_mail_member(scope, receiver, name, false)? {
+                    self.note_property(None, name);
                     return Ok(value);
                 }
                 if let Some(value) = self.old_state(receiver, name) {
+                    self.note_property(None, name);
                     return Ok(value);
                 }
                 if let Some(value) = self.mail_member(scope, receiver, name, false)? {
+                    self.note_property(None, name);
                     return Ok(value);
                 }
                 if let Some((index, ty, mutable)) = self.state_member(receiver, name)? {
+                    self.note_property(None, name);
                     if self
                         .signature
                         .actor
@@ -8474,6 +8488,7 @@ impl<'d> Checker<'d> {
                 } else {
                     self.expression(scope, receiver)?
                 };
+                self.note_property(Some(receiver.ty), name);
                 if self.extension(receiver.ty, name).is_some() {
                     return Err(error(format!(
                         "E_UNSUPPORTED: an extension is not a value; call {name}(...) or write a lambda"
@@ -8596,6 +8611,7 @@ impl<'d> Checker<'d> {
                     if !arguments.is_empty() {
                         return Err(error("Array constructor requires no arguments"));
                     }
+                    self.note_builtin("Array.constructor/0", "Array.constructor");
                     self.uses_arrays = true;
                     return Ok(TypedValue::owned(ty, Value::ArrayNew(Vec::new())));
                 }
@@ -8603,6 +8619,7 @@ impl<'d> Checker<'d> {
                     let [message] = arguments.as_slice() else {
                         return Err(error("Error constructor requires one String"));
                     };
+                    self.note_builtin("Error.constructor/1", "Error.constructor");
                     let message = self.expression(scope, message)?.expect(Ty::Text, false)?;
                     return Ok(TypedValue::owned(
                         ty,
@@ -9231,6 +9248,21 @@ impl<'d> Checker<'d> {
         args: &[Expr],
         immediately_awaited: bool,
     ) -> Result<TypedValue, String> {
+        let outer = std::mem::take(&mut self.calling);
+        let value = self.checked_call(scope, callee, args, immediately_awaited);
+        let found = std::mem::replace(&mut self.calling, outer);
+        if value.is_ok() {
+            self.note_call(callee, args.len(), found);
+        }
+        value
+    }
+    fn checked_call(
+        &mut self,
+        scope: &mut Scope,
+        callee: &Expr,
+        args: &[Expr],
+        immediately_awaited: bool,
+    ) -> Result<TypedValue, String> {
         let unit = self.signature.unit;
         // A completed ordinary call cannot retain a caller-side argument loan.
         // Preserve any earlier enclosing-expression loans and only release
@@ -9284,12 +9316,15 @@ impl<'d> Checker<'d> {
             return self.actor_member_call(scope, name, args);
         }
         if let Some(value) = self.nio_global(scope, callee, args)? {
+            self.builtin_as_written(callee);
             return Ok(value);
         }
         if let Some(value) = self.thread_global(scope, callee, args)? {
+            self.builtin_as_written(callee);
             return Ok(value);
         }
         if let Some(value) = self.cli_global(scope, callee, args)? {
+            self.builtin_as_written(callee);
             return Ok(value);
         }
         if matches!(callee, Expr::Name(name) if name == "tuple")
@@ -9298,6 +9333,7 @@ impl<'d> Checker<'d> {
             if args.is_empty() || args.len() > MAX_FIELDS {
                 return Err(error("native Copy tuple arity"));
             }
+            self.builtin_as_written(callee);
             let mut values = Vec::new();
             let mut element = None;
             for arg in args {
@@ -9327,6 +9363,7 @@ impl<'d> Checker<'d> {
             if args.len() != 1 {
                 return Err(error("to_string arity"));
             }
+            self.builtin_as_written(callee);
             let value = self.expression(scope, &args[0])?;
             if value.ty == Ty::Text {
                 return Ok(value);
@@ -9359,6 +9396,7 @@ impl<'d> Checker<'d> {
                     if !args.is_empty() || self.state_guard.is_some() {
                         return Err(error("process prelude arity or critical state loan"));
                     }
+                    self.builtin_as_written(callee);
                     let (op, ty) = match name.as_str() {
                         "unique_id" => (ProcessOp::UniqueId, Ty::Text),
                         "monotonic_ns" => (ProcessOp::MonotonicNs, Ty::Int),
@@ -9374,6 +9412,7 @@ impl<'d> Checker<'d> {
                     return self.http_client_global(scope, name, args);
                 }
                 if self.builtin_integer(receiver) && !scope.contains_key("Integer") {
+                    self.builtin_as_written(callee);
                     let op = match name.as_str() {
                         "div_trunc" => Binary::Div,
                         "rem" => Binary::Rem,
@@ -9413,6 +9452,7 @@ impl<'d> Checker<'d> {
                     let [arg] = args else {
                         return Err(error("stdio output arity"));
                     };
+                    self.builtin_as_written(callee);
                     let value = self.expression(scope, arg)?;
                     if !matches!(value.ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Text) {
                         return Err(error("unsupported stdio output value"));
@@ -9431,6 +9471,7 @@ impl<'d> Checker<'d> {
                     let [points] = args else {
                         return Err(error("String.from_codepoints arity"));
                     };
+                    self.builtin_as_written(callee);
                     let points_ty = self.declarations.array_type(Ty::Int);
                     let points = self.expression(scope, points)?.expect(points_ty, false)?;
                     let result = self.declarations.result_type(Ty::Text, Ty::Error);
@@ -9448,6 +9489,7 @@ impl<'d> Checker<'d> {
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "Array")
                     && name == "of"
                 {
+                    self.builtin_as_written(callee);
                     let mut values = Vec::new();
                     let mut element = None;
                     for arg in args {
@@ -9529,6 +9571,7 @@ impl<'d> Checker<'d> {
                             immediately_awaited,
                         );
                     }
+                    self.builtin_method(&receiver, name);
                     if receiver.ty.thread_receiver() {
                         return self.thread_method(receiver, name, args);
                     }
@@ -9952,6 +9995,7 @@ impl<'d> Checker<'d> {
         immediately_awaited: bool,
     ) -> Result<TypedValue, String> {
         let signature = &self.declarations.functions[index];
+        self.builtin_function(signature);
         if let Some(contract) = &signature.named_lifetime {
             return self.returned_loan_call(scope, index, args, signature, contract);
         }
@@ -12027,6 +12071,7 @@ fn checked_units(
     let threads = declarations.thread_entries.take();
     Ok(entry.map(|entry| Program {
         local_types: declarations.local_types.take(),
+        builtin_calls: declarations.builtin_calls.take(),
         mail_actors,
         actor_interfaces,
         local_layouts,

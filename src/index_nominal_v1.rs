@@ -204,7 +204,7 @@ fn unit_record(header: &Header<'_>, outcome: &str, diagnostic: &str) -> String {
         false => format!(r#","dependencies":[{}]"#, files.join(",")),
     };
     format!(
-        r#"{{"kind":"unit","schema":"atto-index-facts-v1","unit":{},"source_sha256":"{}","compiler":"atto-source.cranelift","compiler_version":"cranelift-nominal-sites-v3","compiler_git_sha":{},"outcome":"{outcome}","diagnostic":{diagnostic},"precision":"start-pos","lines":{}{dependencies}}}"#,
+        r#"{{"kind":"unit","schema":"atto-index-facts-v1","unit":{},"source_sha256":"{}","compiler":"atto-source.cranelift","compiler_version":"cranelift-nominal-sites-v4","compiler_git_sha":{},"outcome":"{outcome}","diagnostic":{diagnostic},"precision":"start-pos","lines":{}{dependencies}}}"#,
         quoted(header.unit),
         hex_digest(header.source.as_bytes()),
         header.revision.map_or_else(|| "null".into(), quoted),
@@ -254,7 +254,7 @@ fn parameter(
 fn facts(
     header: &Header<'_>,
     inventory: &nominal::Inventory,
-    reached: &[Option<nominal::CallTarget>],
+    reached: &[nominal::Called],
 ) -> Result<String, String> {
     let mut sites: BTreeMap<&str, Vec<&nominal::CoverSite>> = BTreeMap::new();
     for site in &inventory.sites[..inventory.own] {
@@ -298,15 +298,29 @@ fn facts(
     };
     // What each call reaches, by the tokens it is written in.
     let mut whole: BTreeMap<nominal::Range, Vec<String>> = BTreeMap::new();
+    let builtins: Vec<_> = (reached.iter())
+        .map(|one| {
+            let name = one.builtin.as_ref()?.name.clone();
+            Some(nominal::CallTarget {
+                kind: "builtin",
+                reached: vec![(None, name)],
+            })
+        })
+        .collect();
     let mut calls: BTreeMap<&str, Vec<_>> = BTreeMap::new();
-    for (call, reached) in inventory.calls.iter().zip(reached) {
+    for (at, (call, called)) in inventory.calls.iter().zip(reached).enumerate() {
         // A file of the shared library comes with the compiler. It is no unit
-        // of the project, so a call into it stays a gap.
+        // of the project, so a call into it is one of a built-in.
         let named =
             |file: &Option<PathBuf>| file.as_ref().is_none_or(|f| header.files.contains_key(f));
-        let reached = reached
-            .as_ref()
+        let functions = (called.functions.as_ref())
             .filter(|targets| targets.reached.iter().all(|(file, _)| named(file)));
+        let reached = functions.or(builtins[at].as_ref());
+        let builtin = called.builtin.as_ref().filter(|_| functions.is_none());
+        let changed = builtin.filter(|builtin| builtin.writes).map(|_| {
+            let object = names.object(call.receiver);
+            object.and_then(|place| Some((place_key(place, &call.function)?, place)))
+        });
         if let Some(targets) = reached.filter(|targets| targets.kind == "call") {
             let keys = targets.reached.iter();
             whole.insert(call.tokens, keys.map(|key| callee(header, key)).collect());
@@ -314,7 +328,7 @@ fn facts(
         calls
             .entry(&call.function)
             .or_default()
-            .push((call, reached));
+            .push((call, reached, changed));
     }
     // The results that a larger value is computed from.
     let results = |value: nominal::Range| -> Vec<String> {
@@ -372,17 +386,22 @@ fn facts(
         };
         if calls
             .iter()
-            .any(|(call, reached)| reached.is_some_and(|targets| named(call, targets)))
+            .any(|(call, reached, _)| reached.is_some_and(|targets| named(call, targets)))
         {
             gaps.push("named-arguments-of-other-files-not-exported");
         }
-        if calls.iter().any(|(_, reached)| reached.is_none()) {
-            gaps.push("builtin-or-unresolved-calls-not-exported");
+        // The change of an object that has no name of its own.
+        let unnamed = (calls.iter()).any(|(.., changed)| matches!(changed, Some(None)));
+        if unnamed && !gaps.contains(&nominal::WRITES) {
+            gaps.push(nominal::WRITES);
+        }
+        if calls.iter().any(|(_, reached, _)| reached.is_none()) {
+            gaps.push("unresolved-calls-not-exported");
         }
         if inventory.declarations
             && calls
                 .iter()
-                .any(|(call, reached)| reached.is_some() && call.arity > 0)
+                .any(|(call, reached, _)| reached.is_some() && call.arity > 0)
         {
             gaps.push("call-argument-reads-not-exported");
         }
@@ -516,7 +535,7 @@ fn facts(
                 );
             }
         }
-        for (call, targets) in calls {
+        for (call, targets, changed) in calls {
             let Some(targets) = targets else {
                 continue;
             };
@@ -541,15 +560,41 @@ fn facts(
                 format!(r#"{{"reads":{reads},"direct":{direct}}}"#)
             });
             let args = args.collect::<Vec<_>>().join(",");
+            // A built-in puts its arguments into the object that it changes.
+            if let Some(Some((object, place))) = changed {
+                let kind = match place {
+                    nominal::Place::Local(_) => ["ref", "binding"],
+                    _ => ["field_ref", "field"],
+                };
+                let guard = guard_key(id, call.guard);
+                let (object, line, column) = (quoted(object), call.line, call.column);
+                record!(
+                    r#"{{"kind":"{}","{}":{object},"fn":{},"access":"write","line":{line},"col":{column},"guard":{guard}}}"#,
+                    kind[0],
+                    kind[1],
+                    quoted(id),
+                );
+                let mut sources: Vec<_> = arguments.iter().flat_map(|one| &one.0).collect();
+                sources.sort_unstable_by_key(|(from, _)| from);
+                sources.dedup_by_key(|(from, _)| from.clone());
+                for (from, _) in sources {
+                    record!(
+                        r#"{{"kind":"flow","fn":{},"dst":{object},"src":{},"rel":"DERIVED_FROM","line":{line},"col":{column},"guard":{guard}}}"#,
+                        quoted(id),
+                        quoted(from),
+                    );
+                }
+            }
             for reached in &targets.reached {
                 let target = callee(header, reached);
-                let actor = if targets.kind == "spawn" {
-                    "actor:"
-                } else {
-                    ""
+                let prefix = match targets.kind {
+                    "spawn" => "actor:",
+                    "builtin" => "builtin:",
+                    _ => "",
                 };
+                let port = if prefix == "actor:" { "" } else { prefix };
                 let passed = match targets.kind {
-                    "call" => ["PASSED_DERIVED", "PASSED_AS"],
+                    "call" | "builtin" => ["PASSED_DERIVED", "PASSED_AS"],
                     "send" => ["SENT_AS"; 2],
                     _ => [""; 2],
                 };
@@ -563,14 +608,14 @@ fn facts(
                     };
                     for (from, how) in sources {
                         let relation = match how {
-                            Passed::Result if targets.kind == "call" => "RETURNED_FROM",
+                            Passed::Result if targets.kind != "send" => "RETURNED_FROM",
                             Passed::Name => passed[1],
                             _ => passed[0],
                         };
                         record!(
                             r#"{{"kind":"flow","fn":{},"dst":{},"src":{},"rel":"{}","line":{},"col":{},"guard":{}}}"#,
                             quoted(id),
-                            quoted(&format!("{target}#param{position}")),
+                            quoted(&format!("{port}{target}#param{position}")),
                             quoted(from),
                             relation,
                             call.line,
@@ -583,8 +628,8 @@ fn facts(
                     r#"{{"kind":"call","fn":{},"callee":{},"call_kind":"{}","certainty":"{}","line":{},"col":{},"guard":{},"args":[{args}]}}"#,
                     quoted(id),
                     quoted(&match target.rsplit_once("::") {
-                        Some((file, target)) => format!("{file}::{actor}{target}"),
-                        None => format!("{actor}{target}"),
+                        Some((file, target)) => format!("{file}::{prefix}{target}"),
+                        None => format!("{prefix}{target}"),
                     }),
                     targets.kind,
                     if targets.reached.len() == 1 {

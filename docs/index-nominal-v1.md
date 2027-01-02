@@ -14,7 +14,7 @@ is generated.
 | `field_ref` | where a field is read or set: through `self`, the state of an actor, or a local whose class is declared in the same file |
 | `flow` | which values a local, a field or the result of the function comes from, and which go into the parameters of a call |
 | `guard` | each condition, its text, the guard around it and the earlier arms it rules out |
-| `call` | calls of functions, methods, actor members and constructors in the file, as the checker resolved them; `spawn` of an actor and `send` to its `receive` |
+| `call` | calls of functions, methods, actor members and constructors in the file, as the checker resolved them; `spawn` of an actor and `send` to its `receive`; calls of built-ins |
 | `site` | each statement, with the innermost guard around it |
 
 An actor's functions are `<Actor>.receive/1`, `<Actor>.<member>/<arity>` and the
@@ -26,10 +26,21 @@ The keys and positions are those of atto-source.rs, and the ones that
 coverage map can be looked up in the index.
 
 A call is `EXACT`, or `MAY` once for each implementation that an interface call can
-choose. A call of a builtin has no record. Neither has one that cannot be told
-apart, such as `a.get() + b.get()` on two classes. A call in the subject of a
+choose. One that cannot be told apart, such as `a.get() + b.get()` on two classes,
+has no record. A call in the subject of a
 `match` runs before the match, so it is not under that guard; atto-source.rs puts
 it there.
+
+A built-in is named as it is written (`builtin:stdio.println`, `builtin:to_string`,
+`builtin:Integer.rem`, `builtin:Ok`), and a method after the type that has it:
+`builtin:Array.add`, where atto-source.rs writes the name of the variable. A
+function of the library that comes with the compiler is a built-in too, unless it
+may change an argument: that call has no record, because the change is not known.
+What a built-in returns is `DERIVED_FROM` the names in the call.
+
+A built-in that changes the object it is called on, such as `xs.add(v)`, sets that
+local or field: there is a `ref` or `field_ref` with the access `write`, and a
+`flow` from every argument.
 
 The names of an argument and of a condition are in their `reads`. A local that
 shadows another has its own record: `f/1#x@1` is the second `x` of `f`.
@@ -48,11 +59,11 @@ A function is `full` when nothing is missing. Otherwise its `gaps` say what is:
 
 | Gap | Not in the facts |
 | --- | --- |
-| `builtin-or-unresolved-calls-not-exported` | calls without a record, and what goes into them |
+| `unresolved-calls-not-exported` | calls without a record, and what goes into them |
 | `named-arguments-of-other-files-not-exported` | flows of `name: value` into a function of another file |
 | `locals-of-unnamed-types-not-exported` | a local whose type cannot be written, and everything about it |
-| `fields-of-other-objects-not-exported` | fields of an object that is not `self`, if its class is not in this file or it is not in a local |
-| `writes-into-objects-not-exported` | the flow into a deeper field, as in `a.b.c = v`, or into a part of an element |
+| `fields-of-other-objects-not-exported` | fields of an object that is not `self`, if its class is not in this file or it is not in a local. The length of a `String`, the size of an array and the message of an `Error` are no fields |
+| `writes-into-objects-not-exported` | the flow into a deeper field, as in `a.b.c = v` and `a.b.c.add(v)`, or into a part of an element |
 | `constants-and-function-names-not-exported` | reads of a constant, or of a function that is used as a value |
 | `ternary arms are not guard-indexed` | that only one arm of a value `if` or `? :` runs |
 | `match arms are guarded by the subject only` | which arm a record is in |
@@ -83,9 +94,7 @@ The facts are those of `--index-nominal-facts-v1`, and also cover:
   that was loaded in `dependencies`, with its SHA-256, or `null` if it could not
   be read. Files that were only searched for a name in a package are not listed.
   Files of the shared library (`"atto.core/num"`) come with the compiler, so they
-  are not listed either, and a call into one is a
-  `builtin-or-unresolved-calls-not-exported` gap.
-  A call into the compiler's own library has no record.
+  are not listed either, and a call into one is one of a built-in.
 - **Files without `main`**, which others import.
 - **Modules.** `twice` in `module text` is `text.twice/1`.
 - **Statements that have no counter yet**: `try`, `trap!`, `defer`, tasks,

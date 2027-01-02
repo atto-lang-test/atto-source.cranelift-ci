@@ -203,14 +203,11 @@ fn an_uncertain_call_has_no_record() {
     let facts = tree.accepted("main.atto");
     assert!(calls(&facts).is_empty(), "{facts}");
     let main = rows(&facts, "function")[1];
-    assert!(
-        main.contains("builtin-or-unresolved-calls-not-exported"),
-        "{main}"
-    );
+    assert!(main.contains("unresolved-calls-not-exported"), "{main}");
 }
 
 #[test]
-fn a_call_into_the_shared_library_is_a_gap() {
+fn a_call_into_the_shared_library_is_one_of_a_built_in() {
     let tree = Tree::new(&[
         (
             "a.atto",
@@ -231,15 +228,28 @@ pub fnc twice(int x): int { stdio.println(severity_name(9)); return x + x; }
 ",
         ),
     ]);
-    let gap = "builtin-or-unresolved-calls-not-exported";
+    let gap = "unresolved-calls-not-exported";
     let facts = tree.accepted("a.atto");
-    assert_eq!(calls(&facts), ["main/0 call b.atto::twice/1 5:12"]);
+    assert_eq!(
+        calls(&facts),
+        [
+            "main/0 builtin builtin:valid_index 4:12",
+            "main/0 call b.atto::twice/1 5:12"
+        ]
+    );
     assert!(
-        facts.contains(gap) && !facts.contains("atto.core"),
+        !facts.contains(gap) && !facts.contains("atto.core"),
         "{facts}"
     );
     let facts = tree.accepted("b.atto");
-    assert!(calls(&facts).is_empty() && facts.contains(gap), "{facts}");
+    assert_eq!(
+        calls(&facts),
+        [
+            "twice/1 builtin builtin:stdio.println 2:34",
+            "twice/1 builtin builtin:severity_name 2:43"
+        ]
+    );
+    assert!(!facts.contains(gap), "{facts}");
     assert!(!facts.contains("dependencies"), "{facts}");
 }
 
@@ -299,6 +309,7 @@ pub fnc main(): int {
     assert_eq!(
         calls(&facts),
         [
+            "checked/1 builtin builtin:Error.constructor 6:21",
             "main/0 call Counter.add/1 12:4",
             "main/0 call same/1 12:9",
             "main/0 call checked/1 13:16",

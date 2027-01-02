@@ -108,12 +108,14 @@ fn compare(entries: fs::ReadDir) -> usize {
         assert!(
             facts[0].contains(r#""outcome":"accepted","diagnostic":null,"precision":"start-pos""#)
         );
-        // atto-source.rs does not resolve constructor calls.
+        // atto-source.rs does not resolve constructor calls, and names a method of a
+        // built-in type after the variable. The fixtures have no built-ins.
         let known = |row: &&String| {
+            let built_in = row.contains("\"builtin:");
             let call = row.contains("\"callee\":") && row.contains(".constructor/");
             let passed = row.contains(".constructor/") && row.contains("#param");
             let built = row.contains(".constructor/") && row.contains("\"RETURNED_FROM\"");
-            !(call || passed || built)
+            !(built_in || call || passed || built)
         };
         let rows = facts[1..].iter().filter(known);
         let mut rows: Vec<_> = rows.map(|row| shared(row)).collect();
@@ -176,8 +178,10 @@ pub fnc main(): int { val w = spawn Worker(); w.send(1); return 0; }
             "Worker.two/1 call Worker.one/1 EXACT",
             "Worker.two/1 call helper/1 EXACT",
             "Worker.receive/1 call Worker.two/1 EXACT",
+            "Worker.receive/1 builtin builtin:stdio.println EXACT",
             "Worker.receive/1 call Worker.two/1 EXACT",
             "Worker.receive/1 call Worker.two/1 EXACT",
+            "Worker.receive/1 builtin builtin:stdio.println EXACT",
             "main/0 spawn actor:Worker EXACT",
             "main/0 send Worker.receive/1 EXACT",
         ]
@@ -311,7 +315,7 @@ pub fnc main(): int { return plain() + pick(None); }
         .map(|row| row.split_once("\"coverage\":").unwrap().1)
         .collect();
     let expected = [
-        r#""partial","gaps":["builtin-or-unresolved-calls-not-exported"],"rejected":null}"#,
+        r#""full","gaps":[],"rejected":null}"#,
         r#""partial","gaps":["match arms are guarded by the subject only"],"rejected":null}"#,
         r#""full","gaps":[],"rejected":null}"#,
     ];
@@ -371,12 +375,14 @@ pub fnc main(): int {
         "main/0 inc/1 EXACT 20:20 null",
         "main/0 inc/1 EXACT 20:32 null",
         "main/0 inc/1 EXACT 20:72 main/0/g2",
+        "main/0 builtin:to_string EXACT 20:62 main/0/g2",
+        "main/0 builtin:stdio.println EXACT 20:53 main/0/g2",
         "main/0 Cup.get/0 EXACT 21:16 null",
     ];
     assert_eq!(calls(&facts), expected);
-    // `b.get() + c.get()` names two methods, and the output call is a builtin.
+    // `b.get() + c.get()` names two methods.
     let main = of_kind(&facts, "function").pop().unwrap();
-    assert!(main.contains("builtin-or-unresolved-calls-not-exported"));
+    assert!(main.contains("unresolved-calls-not-exported"));
 }
 
 #[test]
@@ -600,6 +606,7 @@ pub fnc main(): int { return f(1, [1, 2]); }
             "n@0 <- y@1 DERIVED_FROM 4:37 g1",
             "n@0 <- n@0 DERIVED_FROM 6:3 null",
             "return <- n@0 COPIED_FROM 7:3 null",
+            "builtin:stdio.println#param0 <- n@1 PASSED_AS 5:34 g2",
         ]
     );
 }
@@ -757,6 +764,9 @@ pub fnc main(): int {
             "return <- area/2#return RETURNED_FROM 24:3 null",
             "look/1#param0 <- c@0 PASSED_AS 17:11 null",
             "Tray.constructor/1#param0 <- Cup.constructor/1#return RETURNED_FROM 18:11 null",
+            "write xs@0 21:5 null",
+            "xs@0 <- n@0 DERIVED_FROM 21:5 null",
+            "builtin:Array.set#param1 <- n@0 PASSED_AS 21:5 null",
             "Cup.constructor/1#param0 <- s@0 PASSED_AS 23:16 null",
             "keep/1#param0 <- s@0 PASSED_DERIVED 23:11 null",
             "keep/1#param0 <- Cup.constructor/1#return RETURNED_FROM 23:11 null",
@@ -767,7 +777,7 @@ pub fnc main(): int {
     assert_eq!(gaps_of(&facts, "keep/1"), "[]");
     assert_eq!(
         gaps_of(&facts, "main/0"),
-        r#"["fields-of-other-objects-not-exported","ternary arms are not guard-indexed","builtin-or-unresolved-calls-not-exported"]"#
+        r#"["fields-of-other-objects-not-exported","ternary arms are not guard-indexed"]"#
     );
 }
 
@@ -820,6 +830,8 @@ pub fnc main(): int { val w = spawn Worker(); w.send(4); return 0; }
             "field:Worker.seen <- field:Worker.seen DERIVED_FROM 7:98 null",
             "before@0 <- old@0 DERIVED_FROM 7:5 null",
             "now@0 <- field:Worker.total DERIVED_FROM 9:5 null",
+            "builtin:stdio.println#param0 <- before@0 PASSED_AS 8:10 null",
+            "builtin:stdio.println#param0 <- now@0 PASSED_AS 10:10 null",
         ]
     );
 }
@@ -859,4 +871,88 @@ pub fnc main(): int { return g(Some(Some(4))); }
         gaps_of(&facts, "g/1"),
         r#"["constants-and-function-names-not-exported","match arms are guarded by the subject only"]"#
     );
+}
+
+/// A built-in has a name of its own, and one that changes an object says what
+/// goes into it.
+#[test]
+fn built_ins_and_what_they_change() {
+    let facts = facts(
+        "builtins",
+        "define class Bag as
+  pub let mut Array<int> items;
+  pub let int length = 0;
+  pub constructor(mut Array<int> items) { self.items = take! items; }
+  pub fnc put(mut self)(int v): void { self.items.add(v); }
+  pub fnc get(int i): int { return self.items.get(i); }
+  pub fnc size(): int { return self.items.size + self.length; }
+end
+fnc both(Bag bag, Array<int> xs, int i): int { return bag.get(i) + xs.get(i); }
+fnc text(String s, Bag bag): int { return s.length + bag.length; }
+fnc fill(mut Bag bag, int v): void { bag.items.add(v); bag.items.set(0, v + 1); }
+fnc half(int n): Result<int, Error> {
+  if (n < 0) { return Err(new Error(\"negative\")); }
+  return Ok(Integer.div_trunc(n, 2));
+}
+pub fnc main(): int {
+  let mut xs = new Array<int>();
+  xs.add(7);
+  let mut bag = new Bag(take! xs);
+  bag.put(1);
+  fill(borrow! mut bag, 2);
+  return bag.size();
+}
+",
+    );
+    let calls = call_kinds(&facts);
+    let of = |function: &str| -> Vec<&str> {
+        let calls = calls.iter();
+        let calls = calls.filter_map(|call| call.strip_prefix(function)?.strip_prefix(' '));
+        calls.collect()
+    };
+    assert_eq!(of("Bag.put/1"), ["builtin builtin:Array.add EXACT"]);
+    assert_eq!(of("Bag.get/1"), ["builtin builtin:Array.get EXACT"]);
+    assert_eq!(
+        of("half/1"),
+        [
+            "builtin builtin:Error.constructor EXACT",
+            "builtin builtin:Err EXACT",
+            "builtin builtin:Integer.div_trunc EXACT",
+            "builtin builtin:Ok EXACT",
+        ]
+    );
+    // One statement calls `get` of a class and of an array: which is which is
+    // not known, so neither is listed.
+    assert!(of("both/3").is_empty());
+    assert_eq!(
+        gaps_of(&facts, "both/3"),
+        r#"["unresolved-calls-not-exported"]"#
+    );
+    let named = |function| named(&facts, function);
+    assert_eq!(
+        named("Bag.put/1")[3..],
+        [
+            "read v@0 5:55 null",
+            "write field:Bag.items 5:50 null",
+            "field:Bag.items <- v@0 DERIVED_FROM 5:50 null",
+            "builtin:Array.add#param0 <- v@0 PASSED_AS 5:50 null",
+        ]
+    );
+    let fill = named("fill/2");
+    for flow in [
+        "write field:Bag.items 11:47 null",
+        "field:Bag.items <- v@0 DERIVED_FROM 11:47 null",
+        "write field:Bag.items 11:65 null",
+        "field:Bag.items <- v@0 DERIVED_FROM 11:65 null",
+        "builtin:Array.set#param1 <- v@0 PASSED_DERIVED 11:65 null",
+    ] {
+        assert!(fill.iter().any(|row| row == flow), "{flow}: {fill:#?}");
+    }
+    // The length of a String is no field. That of the class is one.
+    let text = named("text/2");
+    let fields: Vec<_> = text.iter().filter(|row| row.contains("field:")).collect();
+    assert_eq!(fields, ["read field:Bag.length 10:57 null"]);
+    for function in ["Bag.put/1", "Bag.get/1", "Bag.size/0", "fill/2", "half/1"] {
+        assert_eq!(gaps_of(&facts, function), "[]", "{function}");
+    }
 }
