@@ -1499,6 +1499,9 @@ impl RootLower<'_, '_, '_> {
                     (files.write_text, files.write_text_result, false)
                 }
             }
+            NioOp::HttpGet => {
+                return Err("E_CAPABILITY_UNAVAILABLE: http.get works only in a TenantVM so far, whose host has a web client".into());
+            }
             NioOp::Split => return Err("E_NIO_SPLIT_IS_SYNCHRONOUS".into()),
         };
         let status = call(self.lower.builder, begin, &values);

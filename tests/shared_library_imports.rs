@@ -173,3 +173,54 @@ fn programs_that_read_and_write_files_compile() {
     assert!(copy.contains("from std.fs;"));
     accepts(copy);
 }
+
+#[test]
+fn programs_that_get_web_pages_compile() {
+    accepts(include_str!("fixtures/http-get-v1/page.atto"));
+}
+
+#[test]
+fn only_the_library_calls_the_web_client_of_the_host() {
+    refuses(
+        "pub susp fnc main(): int {\n  val parts = await host_http.get(\"https://example.com/\");\n  return 42;\n}\n",
+        "E_HOST_OPERATION: only atto.std/http can call host_http.get",
+    );
+    refuses(
+        "import namespace http from std.http;\npub susp fnc main(): int {\n  val text = http.redirect_target(\"a\", \"b\");\n  return 42;\n}\n",
+        "private",
+    );
+}
+
+/// The proxy client of HTTP actors is in the same module and keeps its own rules.
+#[test]
+fn the_proxy_client_keeps_its_rules() {
+    accepts(
+        "import namespace http from std.http;\npub susp fnc main(): int {\n  val pool = http.configure_pool(\"http://127.0.0.1:1\", 1, 1, 1, 1, 1);\n  return 42;\n}\n",
+    );
+    refuses(
+        "import namespace http from std.http;\npub susp fnc main(): int {\n  val answer = http.request();\n  return 42;\n}\n",
+        "HTTP client request requires an admitted suspendable HTTP actor",
+    );
+}
+
+/// Until the native runtime has a web client, a program that needs one is refused, and does not
+/// fail later at run time.
+#[test]
+fn native_programs_cannot_get_web_pages_yet() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let output = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
+        .arg("emit-hosted-nominal-object-v1")
+        .arg(root.join("tests/fixtures/http-get-v1/page.atto"))
+        .output()
+        .expect("run compiler");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "a native program got a web client"
+    );
+    assert!(
+        errors.contains("E_CAPABILITY_UNAVAILABLE: http.get"),
+        "{errors}"
+    );
+    assert!(output.stdout.is_empty());
+}

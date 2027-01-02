@@ -1,0 +1,25 @@
+// A page, its headers, and both kinds of failure.
+import namespace http from std.http;
+
+susp fnc show(String url): int {
+  do match trap! await http.get(url) over
+    on Ok(page) -> {
+      val types = page.header_values("Content-Type");
+      if !page.ok || types.size != 1 do return page.status; fi
+      val body = await page.text();
+      do match trap! await page.text() over
+        on Ok(again) -> { return 1; }
+        on Err(error) -> { console.log(error.message); }
+      end
+      return body.length;
+    }
+    on Err(error) -> {
+      console.log(error.message);
+      return 2;
+    }
+  end
+}
+
+pub susp fnc main(): int {
+  return await show("https://example.com/");
+}
