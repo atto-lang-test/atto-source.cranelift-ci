@@ -631,6 +631,37 @@ fn a_refused_arm_shows_the_loans_of_that_arm() {
 }
 
 #[test]
+fn a_try_value_has_a_graph() {
+    let accepted = [
+        "let a = new Box(); let int n = try eat(take! a) catch (e) 1 end; return n;",
+        "let Box c = try let b = new Box(); eat(take! b); new Box() catch (e) new Box() end; return show(c);",
+        // The loan is over when the value is there.
+        "let mut a = new Box(); val v = borrow! a; let int n = try show(v) catch (e) 1 end; return n + a.grow();",
+        "let a = new Box(); return try show(a) catch (e) eat(take! a) end;",
+    ];
+    for record in records(&accepted) {
+        assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+        assert!(record.contains("\"mir\":"), "no graph: {record}");
+    }
+    let refused = [
+        // The body may fail after it gave up the owner.
+        "let a = new Box(); let int n = try eat(take! a) catch (e) show(a) end; return n;",
+        "let a = new Box(); let int n = try eat(take! a) catch (e) 1 end; return n + show(a);",
+        "let a = new Box(); let int n = try show(a) catch (e) eat(take! a) end; return n + show(a);",
+    ];
+    for record in records(&refused) {
+        assert!(record.contains("\"code\":\"E_MOVED\""), "{record}");
+        assert!(operations(&record).concat().contains(&"Move"), "{record}");
+    }
+    for record in records(&[
+        "let a = new Box(); val v = borrow! a; let int n = try eat(take! a) catch (e) 1 end; return n + show(v);",
+        "let a = new Box(); val v = borrow! a; let int n = try eat(take! a) catch (e) show(v) end; return n;",
+    ]) {
+        assert!(record.contains("\"code\":\"E_BORROW\""), "{record}");
+    }
+}
+
+#[test]
 fn a_for_goes_from_its_body_to_its_step() {
     let body = |inside: &str| {
         format!(
