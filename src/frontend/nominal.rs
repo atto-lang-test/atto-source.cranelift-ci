@@ -9469,11 +9469,16 @@ impl<'d> Checker<'d> {
                             .find(|(_, f)| f.name == *field)
                             .ok_or_else(|| error("unknown moved field"))?;
                         let binding = Self::local(scope, name)?;
+                        if binding.moved_fields.contains(&index) {
+                            return Err(error(format!(
+                                "E_MOVED: field {name}.{} was moved",
+                                field.name
+                            )));
+                        }
                         if !field.ty.owner()
                             || (self.signature.owner != Some(class)
                                 && !self.opens(field.public, self.declarations.classes[class].unit))
                             || binding.access != Access::Own
-                            || binding.moved_fields.contains(&index)
                             || self.temporary_loans.contains(&binding.index)
                             || self.temporary_exclusive.contains(&binding.index)
                             || self.temporary_field_loans.contains(&(binding.index, index))
