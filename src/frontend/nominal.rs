@@ -11406,9 +11406,19 @@ impl<'d> Checker<'d> {
                 }
                 Stmt::Eval(value) => {
                     let value = self.expression(scope, value)?;
+                    let sent =
+                        value.ty == self.declarations.result_type(Ty::SendAck, Ty::SendError);
+                    // An error that nobody looks at is a bug (atto-spec
+                    // pipeline-effect-proof-v1, "Static must-handle policy"). A send is
+                    // also written as a statement of its own, so its answer may go unused.
+                    if matches!(value.ty, Ty::Result(_)) && !sent {
+                        return Err(error(
+                            "E_UNUSED: a Result must be used: match it, return it, or call unwrap or is_err",
+                        ));
+                    }
                     // The answer to a send has no name and holds no loan.
                     if value.ty.owner()
-                        && value.ty != self.declarations.result_type(Ty::SendAck, Ty::SendError)
+                        && !sent
                         && let Some(audit) = &mut self.audit
                     {
                         audit.unsupported(

@@ -316,3 +316,31 @@ fn unwritten_receivers_of_generic_methods_are_inferred() {
     let error = compile(&source("h.refill(1);")).unwrap_err();
     assert!(error.contains("E_BORROW"), "{error}");
 }
+
+#[test]
+fn a_result_may_not_be_dropped() {
+    let risky = "fnc risky(int value): Result<int, String> {
+          if value > 3 do return Err(\"too big\"); fi
+          return Ok(value);
+        }
+        fnc plain(int value): int { return value; }";
+    let source = format!("{risky} pub fnc main(): int {{ risky(5); return 42; }}");
+    let error = compile(&source).expect_err("nobody looks at the error");
+    assert!(error.contains("E_UNUSED: a Result must be used"), "{error}");
+    // Every way to look at it is fine, and so is an unused int or Option.
+    let source = format!(
+        "{risky}
+        fnc pass_on(int value): Result<int, String> {{ return risky(value); }}
+        pub fnc main(): int {{
+          risky(3).unwrap();
+          risky(5).is_err();
+          plain(1);
+          let mut Array<int> values = new Array<int>();
+          values.add(1);
+          values.pop();
+          val Result<int, String> kept = pass_on(5);
+          return kept.is_err() ? 42 : 1;
+        }}"
+    );
+    assert_eq!(run(&source), Some(42));
+}
