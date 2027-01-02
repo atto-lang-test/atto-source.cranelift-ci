@@ -8,7 +8,7 @@
 //! the inventory of `operands` keeps its code and its signature. The hooks of a
 //! general actor take part as callers; a handle may stay live across a wait.
 //!
-//! An operation on one element of a scalar column needs no handle but a view:
+//! An operation on one element of a column of scalars, or a read of text, needs no handle but a view:
 //! the address where the runtime keeps the elements and the length. It is as
 //! stable as the handle, so it is loaded and passed in the same way. The same
 //! goes for an ordinary array of scalars in a local that is never assigned.
@@ -60,6 +60,11 @@ fn of_local(local: usize) -> std::ops::Range<Column> {
 fn scalar(ty: Ty) -> bool {
     matches!(ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Enum(_))
 }
+/// Elements that are read where the runtime keeps them. An array in the state of an actor
+/// keeps its text in another form, and any function may be given such an array.
+fn in_place(declarations: &Declarations, ty: Ty) -> bool {
+    scalar(ty) || ty == Ty::Text && !declarations.text_in_state.get()
+}
 /// The row class when `class` is a store. What a function value captures also has
 /// a class number, which is beyond the declared ones.
 fn rows(declarations: &Declarations, class: usize) -> Option<usize> {
@@ -77,7 +82,9 @@ fn object_field(declarations: &Declarations, class: usize, field: usize) -> Opti
 fn store_type(declarations: &Declarations, ty: Ty) -> Option<Ty> {
     match ty {
         Ty::Class(class) => rows(declarations, class).map(|_| ty),
-        Ty::Array(element) => scalar(declarations.array_element(element)).then_some(ty),
+        Ty::Array(element) => {
+            in_place(declarations, declarations.array_element(element)).then_some(ty)
+        }
         _ => None,
     }
 }
@@ -124,7 +131,7 @@ fn column(declarations: &Declarations, array: &Value) -> Option<(Place, usize)> 
         _ => Some((direct(declarations, array)?, WHOLE)),
     }
 }
-/// The same when the elements hold no reference. `types` are those of the
+/// The same when a view can serve the elements. `types` are those of the
 /// locals.
 fn scalar_column(
     declarations: &Declarations,
@@ -135,19 +142,20 @@ fn scalar_column(
     let holds = match place_type(declarations, types, store)? {
         Ty::Class(class) => {
             let row = rows(declarations, class)?;
-            scalar(declarations.classes[row].fields[field].ty)
+            in_place(declarations, declarations.classes[row].fields[field].ty)
         }
         _ => true,
     };
     holds.then_some((store, field))
 }
-/// The array operand of an operation that a view can serve.
+/// The array operand of an operation that a view can serve. A write of text needs the
+/// handle, because the runtime checks that the array may keep it.
 fn viewable(value: &mut Value) -> Option<&mut Value> {
     match value {
-        Value::ArrayGet(array, _)
-        | Value::ArrayGetCopy(_, array, _)
-        | Value::ArraySet(array, _, _, _)
-        | Value::ArraySize(array) => Some(array),
+        Value::ArrayGet(array, _) | Value::ArrayGetCopy(_, array, _) | Value::ArraySize(array) => {
+            Some(array)
+        }
+        Value::ArraySet(array, _, _, ty) if *ty != Ty::Text => Some(array),
         _ => None,
     }
 }
@@ -365,7 +373,7 @@ impl Collector<'_> {
                 }
                 Instruction::ForEach(array, counter, element, value, body) => {
                     self.value(value)?;
-                    if scalar(self.local_types[*element]) {
+                    if in_place(self.declarations, self.local_types[*element]) {
                         for local in [*array, *counter, *element] {
                             self.bind(local);
                         }
@@ -763,7 +771,7 @@ pub(super) fn load_once(
             .array_types
             .borrow()
             .iter()
-            .any(|ty| scalar(*ty))
+            .any(|ty| in_place(declarations, *ty))
     {
         return false;
     }
