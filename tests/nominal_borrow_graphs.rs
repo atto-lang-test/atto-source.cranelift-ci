@@ -170,7 +170,7 @@ fn what_the_recorder_does_not_know_has_no_graph() {
     ]);
     // `b` is set while `w` borrows it, in a loop.
     let round = "let mut a = new Box(); let mut b = new Box(); val w = borrow! mut b; let int n = 0; \
-                 while n < 2 do n = n + 1; if n > 4 do n = n + w.grow(); break; fi \
+                 while n < 2 do set n <- n + 1; if n > 4 do set n <- n + w.grow(); break; fi \
                  set b <- a; done return n;";
     for record in records_of("main", &[round]) {
         assert!(record.contains("\"code\":\"E_BORROW\""), "{record}");
@@ -307,7 +307,7 @@ fn a_refused_use_of_a_message_is_in_the_graph() {
         "sink.send(take! mail.value); show(mail.value);",
         "sink.send(take! mail.value); sink.send(take! mail.value);",
         "if mail.value.value > 3 { sink.send(take! mail.value); } show(mail.value);",
-        "let int n = 0; while n < 2 do n = n + 1; sink.send(take! mail.value); done",
+        "let int n = 0; while n < 2 do set n <- n + 1; sink.send(take! mail.value); done",
         "val lent = borrow! mail.value; sink.send(take! mail.value); show(lent);",
     ]);
     let codes = ["E_MOVED", "E_MOVED", "E_MOVED", "E_MOVED", "E_BORROW"];
@@ -369,8 +369,7 @@ fn cleanups_in_cleanups(depth: usize) -> String {
 
 #[test]
 fn each_way_out_has_a_cleanup_of_its_own() {
-    let start =
-        "let mut a = new Box(); let int n = 0; while n < 9 do n = n + 1; try { set n <- show(a);";
+    let start = "let mut a = new Box(); let int n = 0; while n < 9 do set n <- n + 1; try { set n <- show(a);";
     let end =
         "} finally { val w = borrow! mut a; set n <- w.grow(); } set n <- show(a); done return n;";
     // A failure and the end of the body are ways out of every one.
@@ -406,7 +405,7 @@ fn each_way_out_has_a_cleanup_of_its_own() {
 fn a_cleanup_sees_what_every_way_out_did() {
     let body = |leave: &str, cleanup: &str, after: &str| {
         format!(
-            "let a = new Box(); let int n = 0; while n < 3 do n = n + 1; \
+            "let a = new Box(); let int n = 0; while n < 3 do set n <- n + 1; \
              try {{ if n > 1 {{ {leave} }} }} finally {{ {cleanup} }} {after} done return n;"
         )
     };
@@ -490,7 +489,7 @@ fn a_parameter_that_is_used_after_a_move_says_so() {
 #[test]
 fn each_arm_of_a_value_is_a_path_of_its_own() {
     let accepted = [
-        "let a = new Box(); let int n = 0; n = n < 2 ? eat(take! a) : show(a); return n;",
+        "let a = new Box(); let int n = 0; set n <- n < 2 ? eat(take! a) : show(a); return n;",
         "let a = new Box(); val s = 2; \
          let int n = match s over on 1 -> eat(take! a) on 2 -> show(a) on _ -> 3 end; return n;",
         "let a = new Box(); let int n = 0; let c = n < 2 ? take! a : new Box(); return show(c);",
@@ -510,7 +509,7 @@ fn each_arm_of_a_value_is_a_path_of_its_own() {
         assert_eq!(returns, 1, "{record}");
     }
     let refused = [
-        "let a = new Box(); let int n = 0; n = n < 2 ? eat(take! a) : 1; return show(a);",
+        "let a = new Box(); let int n = 0; set n <- n < 2 ? eat(take! a) : 1; return show(a);",
         "let a = new Box(); val s = 2; \
          let int n = match s over on 1 -> eat(take! a) on _ -> 3 end; return n + show(a);",
     ];
@@ -523,7 +522,7 @@ fn each_arm_of_a_value_is_a_path_of_its_own() {
 #[test]
 fn a_binding_of_an_if_arm_ends_with_the_arm() {
     let body = "let int n = 0; while n < 3 do \
-                n = if n < 2 then val b = new Box(); n + show(b) else n + 1 fi; done return n;";
+                set n <- if n < 2 then val b = new Box(); n + show(b) else n + 1 fi; done return n;";
     for record in records(&[body]) {
         assert!(record.contains("\"verdict\":\"accept\""), "{record}");
         let all = operations(&record).concat();
@@ -540,9 +539,9 @@ fn an_arm_is_not_in_the_way_of_another() {
         "let mut a = new Box(); val w = borrow! mut a; val s = 2; \
          let int n = match s over on 1 -> w.grow() on _ -> a.value end; return n;",
         "let mut a = new Box(); val w = borrow! mut a; let int n = 0; \
-         n = if n > 6 then a.value elif n > 3 then w.value else show(a) fi; return n + show(a);",
+         set n <- if n > 6 then a.value elif n > 3 then w.value else show(a) fi; return n + show(a);",
         "let a = new Box(); val v = borrow! a; let int n = 0; \
-         n = n > 6 ? show(v) : eat(take! a); return n;",
+         set n <- n > 6 ? show(v) : eat(take! a); return n;",
     ];
     for record in records(&accepted) {
         assert!(record.contains("\"verdict\":\"accept\""), "{record}");
@@ -550,11 +549,11 @@ fn an_arm_is_not_in_the_way_of_another() {
     let refused = [
         // The loan is used after the value, or next to it.
         "let mut a = new Box(); val w = borrow! mut a; let int n = 0; \
-         n = if n > 6 then a.value else 1 fi; return n + w.value;",
+         set n <- if n > 6 then a.value else 1 fi; return n + w.value;",
         "let mut a = new Box(); val w = borrow! mut a; let int n = 0; \
-         n = (n > 6 ? a.value : 1) + w.value; return n;",
+         set n <- (n > 6 ? a.value : 1) + w.value; return n;",
         "let a = new Box(); val v = borrow! a; let int n = 0; \
-         while n < 2 do n = n > 6 ? show(v) : eat(take! a) + n; done return n;",
+         while n < 2 do set n <- n > 6 ? show(v) : eat(take! a) + n; done return n;",
     ];
     for record in records(&refused) {
         assert!(record.contains("\"verdict\":\"reject\""), "{record}");
@@ -616,7 +615,7 @@ fn a_refused_arm_shows_the_loans_of_that_arm() {
          let int n = match s over on 1 -> show(v) on _ -> eat(take! a) + show(a) end; return n;",
         // This loan is one of the arm itself, and the refusal is about it.
         "let a = new Box(); let int n = 0; \
-         n = if n < 2 then val v = borrow! a; eat(take! a) + show(v) else 1 fi; return n;",
+         set n <- if n < 2 then val v = borrow! a; eat(take! a) + show(v) else 1 fi; return n;",
     ]);
     for (record, code) in records.iter().zip(["E_MOVED", "E_BORROW"]) {
         assert!(record.contains(&format!("\"code\":\"{code}\"")), "{record}");
@@ -807,7 +806,7 @@ fn a_loan_that_one_path_ended_is_still_shown_on_the_other() {
     // The handler throws again for other failures, and that path needs `w` no more.
     let records = records(&[
         "let mut a = new Box(); val w = borrow! mut a; let int n = 0; \
-         try { n = 2; } catch (Error e) { } finally { set a <- new Box(); } \
+         try { set n <- 2; } catch (Error e) { } finally { set a <- new Box(); } \
          return n + w.grow();",
     ]);
     assert!(
