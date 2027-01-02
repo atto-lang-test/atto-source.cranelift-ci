@@ -45,18 +45,23 @@ are as above. The map target ends in `-nominal-object`.
 - Sites have the line and column that atto-source.rs reports.
 - The arms of a returned `match` are statements. Other `match` arms have no site
   of their own; the statements in them do.
+- A `catch` counts as `error` each time it is entered, and the block of a
+  `finally` or `defer` as `cleanup` each time it runs. Their sites are at the
+  `try` or `defer`, as in atto-source.rs. When a `try` has more than one
+  `catch`, each is at its own.
 - Each build also compiles the program without its counters and requires the
   bytes of the ordinary object.
 
 These fail with `E_COVERAGE_UNSUPPORTED`: imports, modules and namespaces; tasks
-and channels; `try`, `trap`, `defer` and `recover`; `match` inside a larger
-expression; generic declarations; and `mtd` methods outside a class. The last two
+and channels; `recover`; `match` inside a larger expression; generic declarations; and `mtd` methods outside a class. The last two
 have no agreed site key yet.
 
 ## Objects for debugging
 
 `orescranelift emit-debug-nominal-object-v1 SOURCE.atto UNIT MAP.json > OBJECT`
-compiles the same nominal programs for atto-debugger. Nothing is counted.
+compiles the same nominal programs for atto-debugger, except those with `catch` or
+`trap!` (`E_DEBUG_UNSUPPORTED`): the runtime would report a failure that the
+program went on from. Nothing is counted.
 Instead, each spawn, send and broadcast of a general actor first calls
 `atto_source_mail_site_v1(SITES, ROW)`, which the native runtime of
 atto-source.llvm stores with the event (its `docs/ACTOR_EVENTS_V1.md`). And each

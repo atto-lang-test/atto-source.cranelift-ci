@@ -136,8 +136,8 @@ pub fnc main(): int { return down(0); }
 fn refused_programs_write_nothing_and_maps_are_not_overwritten() {
     let refused = dir(
         "refused",
-        "fnc f(int a): int { try { return a; } catch (e) { return 7; } }
-pub fnc main(): int { return f(1); }
+        "fnc first<T>(T a, T b): T { return a; }
+pub fnc main(): int { return first<int>(1, 2); }
 ",
     );
     let out = emit(&refused, "emit-profile-nominal-object-v1");

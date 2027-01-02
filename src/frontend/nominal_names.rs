@@ -399,6 +399,7 @@ const FIELDS: &str = "fields-of-other-objects-not-exported";
 pub(crate) const WRITES: &str = "writes-into-objects-not-exported";
 pub(crate) const CONSTANTS: &str = "constants-and-function-names-not-exported";
 const ARMS: &str = "ternary arms are not guard-indexed";
+const CAUGHT: &str = "sources-of-caught-errors-not-exported";
 
 /// `Owner.field`, named as the functions of the owner are.
 fn qualified(module: &Option<String>, owner: &str, field: &str) -> String {
@@ -731,6 +732,33 @@ impl Parser {
             let local = plan.declare(name, at, false);
             if let Some(subject) = subject {
                 plan.flows(Place::Local(local), at, subject, How::Part);
+            }
+        }
+    }
+    /// `catch (e)`: what was thrown, by this function or by one that it calls.
+    pub(super) fn names_caught(&mut self, at: usize, name: &str) {
+        if let Some(plan) = self.naming() {
+            plan.declare(name, at, false);
+            plan.noted(CAUGHT);
+        }
+    }
+    /// `|int x|` of a `defer`. Its value is written after the block.
+    pub(super) fn names_captured(&mut self, at: usize, name: &str) -> Option<usize> {
+        let plan = self.naming()?;
+        let local = plan.declare(name, at, false);
+        plan.used(Place::Local(local), true, at, at);
+        Some(local)
+    }
+    /// The arguments that were just read are the values of these locals.
+    pub(super) fn names_capture(&mut self, head: usize, locals: &[Option<usize>]) {
+        let Some(plan) = self.cover.as_mut() else {
+            return;
+        };
+        let values = std::mem::take(&mut plan.arguments);
+        for (local, (value, _)) in locals.iter().zip(values) {
+            let (from, how) = self.handed(value, How::Copy);
+            if let (Some(local), Some(plan)) = (*local, self.naming()) {
+                plan.flows(Place::Local(local), head, from, how);
             }
         }
     }

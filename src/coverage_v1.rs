@@ -134,7 +134,7 @@ pub(crate) fn emit(
 fn instrument_nominal(
     source: &str,
     unit: &str,
-) -> Result<(nominal_frontend::Program, Vec<nominal_frontend::CoverSite>), String> {
+) -> Result<(nominal_frontend::Program, nominal_frontend::Inventory), String> {
     if !logical_unit(unit) {
         return Err("invalid logical unit".into());
     }
@@ -144,13 +144,14 @@ fn instrument_nominal(
     if nominal_native::emit_uncounted(&program)? != plain {
         return Err("E_COVERAGE_INVENTORY: counters changed the program (compiler bug)".into());
     }
-    Ok((program, inventory.sites))
+    Ok((program, inventory))
 }
 
 /// Call counters for `emit-profile-nominal-object-v1`: three for each source
 /// function, in the order of the map (atto-profiler CALL_COUNTS_V1).
 pub(crate) fn emit_calls(source: &str, unit: &str) -> Result<(Vec<u8>, String), String> {
-    let (program, sites) = instrument_nominal(source, unit)?;
+    let (program, inventory) = instrument_nominal(source, unit)?;
+    let sites = inventory.sites;
     // The hooks of an actor are tasks and its members have no function.
     if program.uses_cli || program.root_suspends || !program.tasks.is_empty() {
         return Err("E_PROFILE_UNSUPPORTED: actors and other hosted programs".into());
@@ -192,7 +193,12 @@ pub(crate) fn emit_calls(source: &str, unit: &str) -> Result<(Vec<u8>, String), 
 /// The object of `emit-debug-nominal-object-v1`: spawns, sends and failures tell
 /// the runtime which row of the map they are, for the actor events of atto-debugger.
 pub(crate) fn emit_actor_sites(source: &str, unit: &str) -> Result<(Vec<u8>, String), String> {
-    let (program, sites) = instrument_nominal(source, unit)?;
+    let (program, inventory) = instrument_nominal(source, unit)?;
+    if inventory.catches {
+        // The runtime would report a failure that the program went on from.
+        return Err("E_DEBUG_UNSUPPORTED: 'catch' and 'trap!'".into());
+    }
+    let sites = inventory.sites;
     let used = nominal_frontend::actor_sites(&program, &sites)?;
     if used.is_empty() {
         return Err("E_DEBUG_UNSUPPORTED: no spawn or send of a general actor".into());
@@ -222,7 +228,8 @@ pub(crate) fn emit_actor_sites(source: &str, unit: &str) -> Result<(Vec<u8>, Str
 
 /// As `emit`, for the nominal lane (`emit-hosted-nominal-object-v1`).
 pub(crate) fn emit_nominal(source: &str, unit: &str) -> Result<(Vec<u8>, String), String> {
-    let (program, sites) = instrument_nominal(source, unit)?;
+    let (program, inventory) = instrument_nominal(source, unit)?;
+    let sites = inventory.sites;
     let mut order: Vec<usize> = (0..sites.len()).collect();
     order.sort_unstable_by(|&a, &b| sites[a].key.cmp(&sites[b].key));
     if order.windows(2).any(|w| sites[w[0]].key == sites[w[1]].key) {

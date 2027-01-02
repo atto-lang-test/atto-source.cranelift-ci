@@ -120,6 +120,32 @@ fn programs_without_actors_are_refused_and_nothing_is_written() {
     assert!(!dir.0.join("m").exists());
 }
 
+/// The runtime would report a failure that the program went on from.
+#[test]
+fn a_program_that_catches_failures_is_refused_and_a_cleanup_is_not() {
+    let caught = "'catch' and 'trap!'";
+    for (name, body, refused) in [
+        ("try", "try { return a; } catch (e) { return 1; }", true),
+        ("trap", "val r = trap! (a + 1); return 1;", true),
+        ("finally", "try { return a; } finally { }", false),
+        ("defer", "defer { }; return a;", false),
+    ] {
+        let source = format!("{}\nfnc more(int a): int {{ {body} }}\n", fixture("places"));
+        let dir = dir(name, &source);
+        let out = debug(&dir);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), !refused, "{name}: {error}");
+        assert_eq!(out.stdout.is_empty(), refused, "{name}");
+        assert_eq!(
+            error.contains("E_DEBUG_UNSUPPORTED"),
+            refused,
+            "{name}: {error}"
+        );
+        assert_eq!(error.contains(caught), refused, "{name}: {error}");
+        assert_eq!(dir.0.join("m").exists(), !refused, "{name}");
+    }
+}
+
 /// The ordinary program and the one for debugging, linked with `runtime`.
 fn link(dir: &Dir, runtime: &Path, builder: &str) {
     let plain = ok(compiler(dir, &["emit-hosted-nominal-object-v1", "p.atto"]));

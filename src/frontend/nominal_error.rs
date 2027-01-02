@@ -147,10 +147,18 @@ impl Parser {
     /// The catch clauses of `guarded`: `catch {` and `catch (e) {` take
     /// everything thrown, `catch (Type e) {` what is a Type. The first clause
     /// that matches runs; an error that none matches is thrown on, unchanged.
-    pub(super) fn catches(&mut self, guarded: Vec<Stmt>, depth: usize) -> Result<Stmt, String> {
+    pub(super) fn catches(
+        &mut self,
+        guarded: Vec<Stmt>,
+        head: usize,
+        depth: usize,
+    ) -> Result<Stmt, String> {
         let hidden = format!("$failure{}", self.at);
         let mut clauses = Vec::new();
-        while self.eat("catch") {
+        while self.peek() == "catch" {
+            let clause = self.at;
+            self.at += 1;
+            let names = self.names_begin();
             if matches!(clauses.last(), Some((None, _, _))) {
                 return Err(error(
                     "E_CATCH_UNREACHABLE: an earlier catch takes everything",
@@ -166,12 +174,18 @@ impl Parser {
                 {
                     ty = Some(self.ty(0)?);
                 }
+                let at = self.at;
                 name = self.name()?;
+                self.names_caught(at, &name);
                 self.need(")")?;
             }
             self.need("{")?;
-            let body = self.statements(&["}"], depth + 1)?;
+            let mut body = self.statements(&["}"], depth + 1)?;
             self.need("}")?;
+            self.names_end(names);
+            // A single clause is reported at its `try`, as in atto-source.rs.
+            let only = clauses.is_empty() && self.peek() != "catch";
+            self.cover_block("error", if only { head } else { clause }, &mut body);
             clauses.push((ty, name, body));
         }
         if let [(None, _, _)] = clauses.as_slice() {

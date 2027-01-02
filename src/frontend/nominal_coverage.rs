@@ -3,7 +3,7 @@
 //!   function entry  `<name>/<arity>` or `<Class>.<name>/<arity>`
 //!   statement       `<fn>/site/<n>`
 //!   if / else arm   `<fn>/g<n>`
-//!   missing else    `<fn>/coverage/<event>`
+//!   missing else, `catch`, `finally` and `defer`   `<fn>/coverage/<event>`
 //! The parser numbers the sites and puts a `Stmt::Cover` where each one counts.
 //! Without a plan it inserts nothing, so ordinary builds are unchanged.
 use super::*;
@@ -17,6 +17,13 @@ pub(crate) struct CoverSite {
     pub(crate) column: usize,
     /// The innermost guard around the site, by its number in the function.
     pub(crate) guard: Option<usize>,
+}
+
+impl CoverSite {
+    /// Whether it counts a statement, and not an entry, an arm or a block.
+    pub(crate) fn is_statement(&self) -> bool {
+        self.key[self.function.len()..].starts_with("/site/")
+    }
 }
 
 /// The condition of an arm, a loop or a match: `<fn>/g<number>`.
@@ -79,6 +86,8 @@ pub(crate) struct CoverCall {
 pub(crate) struct Inventory {
     /// It has functions and calls, but no statements and guards.
     pub(crate) declarations: bool,
+    /// The source goes on after some failures: it has a `catch` or a `trap!`.
+    pub(crate) catches: bool,
     /// The sites of the source come first, then the function entries of files
     /// that it imports.
     pub(crate) own: usize,
@@ -100,13 +109,7 @@ const REFUSED: &[&str] = &[
     "Channel",
     "Stream",
     "HttpServer",
-    "try",
-    "catch",
-    "finally",
-    "defer",
     "recover",
-    "trap",
-    "trap!",
     "module",
     "import",
     "namespace",
@@ -116,6 +119,9 @@ const REFUSED: &[&str] = &[
 
 /// Those that the index reads in a source with imports.
 const LINKED: &[&str] = &["module", "import", "namespace"];
+
+/// Words of code that goes on after a failure.
+const CATCHING: &[&str] = &["catch", "trap", "trap!", "trap!?"];
 
 /// What a plan accepts and numbers.
 #[derive(Clone, Copy, PartialEq)]
@@ -157,7 +163,7 @@ pub(super) struct Plan {
     calls: Vec<CoverCall>,
     pub(super) names: names::Names,
     /// The arguments that were read last, until `cover_call`.
-    arguments: Vec<(names::Range, Option<String>)>,
+    pub(super) arguments: Vec<(names::Range, Option<String>)>,
     /// The statement that is being parsed, as an index of `sites`.
     pub(super) current: Option<usize>,
     /// The guards around the current token, as indexes of `guards`.
@@ -381,7 +387,7 @@ impl Parser {
         self.at + usize::from(self.peek() == "do" && conditional)
     }
     pub(super) fn cover_statement(&mut self, token: usize) -> Option<Stmt> {
-        let throws = self.tokens.get(token).is_some_and(|word| word == "throw!");
+        let throws = matches!(self.peek_at(token), "throw" | "throw!" | "raise" | "raise!");
         let plan = self.cover_all()?;
         let key = format!("/site/{}", plan.next.statement);
         plan.next.statement += 1;
@@ -536,6 +542,15 @@ impl Parser {
         if let Some(plan) = self.cover_all() {
             let key = format!("/g{}", plan.guards[guard].number);
             let hit = plan.hit("branch", key, token);
+            body.insert(0, hit);
+        }
+    }
+    /// Counts a `catch` (`error`), or what a `finally` or `defer` runs
+    /// (`cleanup`). Its event comes after the events of its body.
+    pub(super) fn cover_block(&mut self, kind: &'static str, token: usize, body: &mut Vec<Stmt>) {
+        if let Some(plan) = self.cover_all() {
+            let key = format!("/coverage/{}", plan.next.event);
+            let hit = plan.hit(kind, key, token);
             body.insert(0, hit);
         }
     }
@@ -717,6 +732,7 @@ fn covered(
     files: bool,
 ) -> Result<(Program, Inventory), String> {
     parser.cover = Some(plan);
+    let catches = parser.tokens.iter().any(|word| CATCHING.contains(&&**word));
     let root = parser.unit_body(false, false)?;
     let mut plan = parser.cover.take().expect("the plan stays until here");
     if let Some(what) = plan.refused.take().filter(|_| !plan.declarations) {
@@ -748,6 +764,7 @@ fn covered(
     found_names.resolve(&program);
     let inventory = Inventory {
         declarations,
+        catches,
         own,
         files: plan.files,
         sites: plan.sites,
@@ -810,7 +827,7 @@ pub(crate) fn actor_sites(program: &Program, sites: &[CoverSite]) -> Result<Vec<
         }
     }
     if !used.is_empty() {
-        let statement = |site: &u32| matches!(sites[*site as usize].kind, "region" | "error");
+        let statement = |site: &u32| sites[*site as usize].is_statement();
         let placed = bodies(program).flat_map(|function| purity::covers(&function.body));
         used.extend(placed.filter(statement));
     }

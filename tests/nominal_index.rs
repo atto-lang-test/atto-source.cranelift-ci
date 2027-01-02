@@ -49,8 +49,8 @@ fn shared(row: &str) -> String {
     }
 }
 
-/// What a loop variable and the names of a match arm come from. atto-source.rs
-/// has no record for that.
+/// What a loop variable and the names of a match arm come from, and the names of a
+/// `catch` and a `defer`. atto-source.rs has no record for that.
 const ONLY_HERE: &[&str] = &[
     r#""kind":"flow","fn":"main/0","dst":"main/0#v@0","src":"main/0#a@0","rel":"DERIVED_FROM","line":9,"col":16,"guard":"main/0/g0""#,
     r#""kind":"flow","fn":"look/1","dst":"look/1#v@0","src":"look/1#o@0","rel":"DERIVED_FROM","line":3,"col":5,"guard":"look/1/g0""#,
@@ -59,7 +59,19 @@ const ONLY_HERE: &[&str] = &[
     r#""kind":"flow","fn":"h/1","dst":"h/1#v@1","src":"h/1#o@0","rel":"DERIVED_FROM","line":4,"col":5,"guard":"h/1/g0""#,
     r#""kind":"flow","fn":"h/1","dst":"h/1#v@0","src":"h/1#o@0","rel":"DERIVED_FROM","line":13,"col":5,"guard":"h/1/g0""#,
     r#""kind":"flow","fn":"h/1","dst":"h/1#v@1","src":"h/1#o@0","rel":"DERIVED_FROM","line":14,"col":5,"guard":"h/1/g0""#,
+    r#""kind":"binding","id":"one/1#e@0","fn":"one/1","name":"e","type":"Error","mutable":false,"role":"local","param_index":null,"line":6,"col":43"#,
+    r#""kind":"binding","id":"both/1#e@0","fn":"both/1","name":"e","type":"Error","mutable":false,"role":"local","param_index":null,"line":12,"col":18"#,
+    r#""kind":"binding","id":"nested/1#e@0","fn":"nested/1","name":"e","type":"Error","mutable":false,"role":"local","param_index":null,"line":30,"col":18"#,
+    r#""kind":"binding","id":"guarded/1#e@0","fn":"guarded/1","name":"e","type":"Error","mutable":false,"role":"local","param_index":null,"line":18,"col":40"#,
 ];
+/// The value of a call in a `try`. atto-source.rs lists only the names in it.
+fn called_in_try(expected: &str, rows: &[String]) -> Option<usize> {
+    let (to, rest) = expected.split_once("\",\"src\":\"")?;
+    let (_, place) = rest.split_once("\",\"rel\":\"DERIVED_FROM\"")?;
+    let wanted = format!("\"RETURNED_FROM\"{place}");
+    rows.iter()
+        .position(|row| row.starts_with(&format!("{to}\",")) && row.ends_with(&wanted))
+}
 /// A result or a field that is a part of a value, or that is passed on directly.
 /// atto-source.rs lists only the names in a value.
 fn only_part(row: &str) -> bool {
@@ -94,7 +106,7 @@ fn functions_guards_and_sites_are_those_of_the_reference_compiler() {
     for entry in folders.map(|name| fs::read_dir(base.join(name)).unwrap()) {
         compared += compare(entry);
     }
-    assert_eq!(compared, 15);
+    assert_eq!(compared, 17);
 }
 fn compare(entries: fs::ReadDir) -> usize {
     let mut compared = 0;
@@ -123,7 +135,9 @@ fn compare(entries: fs::ReadDir) -> usize {
         let mut missing = Vec::new();
         for expected in expected.lines() {
             let same = |wanted: &str| rows.iter().position(|row| row == wanted);
-            let found = same(expected).or_else(|| same(&before_match(expected, &facts)?));
+            let found = same(expected)
+                .or_else(|| same(&before_match(expected, &facts)?))
+                .or_else(|| called_in_try(expected, &rows));
             match found {
                 Some(at) => drop(rows.swap_remove(at)),
                 None => missing.push(expected.to_owned()),
@@ -417,8 +431,8 @@ pub fnc main(): int {
 fn unsupported_and_wrong_programs_give_no_facts() {
     for (name, source, expected) in [
         (
-            "try",
-            "fnc f(int a): int { try { return a; } catch (e) { return 7; } }
+            "generic",
+            "fnc first<T>(T a, T b): T { return a; }
 pub fnc main(): int { return 0; }",
             "E_INDEX_UNSUPPORTED",
         ),
@@ -435,6 +449,42 @@ pub fnc main(): int { return 0; }",
         assert!(error.contains(expected), "{name}: {error}");
         assert!(!error.contains("E_COVERAGE"), "{name}: {error}");
     }
+}
+
+/// `defer` with values of its own: each is a local that gets its argument.
+#[test]
+fn caught_errors_and_deferred_values_are_locals() {
+    let source = "fnc note(int a): int { return a; }
+fnc f(int a): int {
+  defer (|int x, int y| -> || -> { note(x + y); })(a, 7);
+  try { return note(a); } catch (e) { return e.code; }
+}
+pub fnc main(): int { return f(1); }
+";
+    let facts = facts("deferred", source);
+    let about = |kind: &str, name: &str| {
+        let rows = of_kind(&facts, kind).into_iter();
+        let rows = rows.filter(|row| row.contains(name));
+        rows.cloned().collect::<Vec<_>>()
+    };
+    let locals = about("binding", "f/1#");
+    let named = |name: &str, ty: &str, place: &str| {
+        let row = format!("\"name\":\"{name}\",\"type\":\"{ty}\"");
+        locals
+            .iter()
+            .any(|one| one.contains(&row) && one.contains(place))
+    };
+    assert!(named("x", "int", "\"line\":3,\"col\":15"), "{locals:#?}");
+    assert!(named("y", "int", "\"line\":3,\"col\":22"), "{locals:#?}");
+    assert!(named("e", "Error", "\"line\":4,\"col\":34"), "{locals:#?}");
+    let to_x = about("flow", "\"dst\":\"f/1#x@0\"");
+    assert_eq!(to_x.len(), 1, "{to_x:#?}");
+    assert!(to_x[0].contains("\"src\":\"f/1#a@0\",\"rel\":\"COPIED_FROM\""));
+    let passed = about("flow", "\"dst\":\"note/1#param0\",\"src\":\"f/1#");
+    assert_eq!(passed.len(), 3, "{passed:#?}");
+    // Nothing says what `e` was thrown by, so the function is not complete.
+    let function = about("function", "\"id\":\"f/1\"");
+    assert!(function[0].contains("sources-of-caught-errors-not-exported"));
 }
 
 /// The interface that `atto-index update --attoc orescranelift` uses.

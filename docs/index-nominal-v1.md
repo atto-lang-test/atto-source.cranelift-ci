@@ -62,7 +62,8 @@ it. The same goes for an argument: in `f(g(x))` the parameter of `f` is
 `RETURNED_FROM` `g`, and in `f(g(x) + self.v)` it is `PASSED_DERIVED` from both.
 atto-source.rs records only the names in such a value. The
 variable of a `for ... of` loop and the names in a `match` arm are derived from the
-array and the subject; atto-source.rs has no record for that. It also puts the
+array and the subject, and the `x` of `defer (|int x| -> ...)(v)` from `v`;
+atto-source.rs has no record for that, or for the `e` of `catch (e)`. It also puts the
 subject of a `match` under the guard of that match, although it is read before.
 
 A function is `full` when nothing is missing. Otherwise its `gaps` say what is:
@@ -75,12 +76,12 @@ A function is `full` when nothing is missing. Otherwise its `gaps` say what is:
 | `fields-of-other-objects-not-exported` | fields of an object that is not `self`, if its class is not in this file or it is not in a local. The length of a `String`, the size of an array and the message of an `Error` are no fields |
 | `writes-into-objects-not-exported` | the flow into a deeper field, as in `a.b.c = v` and `a.b.c.add(v)`, or into a part of an element |
 | `constants-and-function-names-not-exported` | reads of a constant of another file |
+| `sources-of-caught-errors-not-exported` | what the `e` of `catch (e)` was thrown by |
 | `ternary arms are not guard-indexed` | that only one arm of a value `if` or `? :` runs |
 | `match arms are guarded by the subject only` | which arm a record is in |
 
 `--index-nominal-facts-v1` reads one closed source. It refuses programs with
-`try`, `trap!`, tasks, channels, imports, namespaces, modules, generic
-declarations or a `match` inside an expression with `E_INDEX_UNSUPPORTED`, as
+tasks, channels, imports, namespaces, modules, generic declarations or a `match` inside an expression with `E_INDEX_UNSUPPORTED`, as
 coverage objects do. The command in the next section accepts them.
 `--index-facts-v1` is unchanged: it covers closed `int` and `bool` programs,
 without positions.
@@ -107,10 +108,10 @@ The facts are those of `--index-nominal-facts-v1`, and also cover:
   are not listed either, and a call into one is one of a built-in.
 - **Files without `main`**, which others import.
 - **Modules.** `twice` in `module text` is `text.twice/1`.
-- **Statements that have no counter yet**: `try`, `trap!`, `defer`, tasks,
-  channels, lambdas, generic declarations, methods outside their class, and
-  `match` in an expression. A source with one of these has functions, parameters
-  and calls, but no `site` and `guard` records. Every function then has the gap
+- **Statements that have no counter yet**: tasks, channels, lambdas, generic
+  declarations, methods outside their class, and `match` in an expression. A
+  source with one of these has functions, parameters and calls, but no `site` and
+  `guard` records. Every function then has the gap
   `statements-and-guards-not-exported`, and a call is told apart from others of
   its name in the whole function instead of in its statement.
 

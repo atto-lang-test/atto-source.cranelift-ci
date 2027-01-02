@@ -206,7 +206,7 @@ fn unit_record(header: &Header<'_>, outcome: &str, diagnostic: &str) -> String {
         false => format!(r#","dependencies":[{}]"#, files.join(",")),
     };
     format!(
-        r#"{{"kind":"unit","schema":"atto-index-facts-v1","unit":{},"source_sha256":"{}","compiler":"atto-source.cranelift","compiler_version":"cranelift-nominal-sites-v5","compiler_git_sha":{},"outcome":"{outcome}","diagnostic":{diagnostic},"precision":"start-pos","lines":{}{dependencies}}}"#,
+        r#"{{"kind":"unit","schema":"atto-index-facts-v1","unit":{},"source_sha256":"{}","compiler":"atto-source.cranelift","compiler_version":"cranelift-nominal-sites-v6","compiler_git_sha":{},"outcome":"{outcome}","diagnostic":{diagnostic},"precision":"start-pos","lines":{}{dependencies}}}"#,
         quoted(header.unit),
         hex_digest(header.source.as_bytes()),
         header.revision.map_or_else(|| "null".into(), quoted),
@@ -379,13 +379,14 @@ fn facts(
             return Err("E_INDEX_UNSUPPORTED: two functions share a name and arity".into());
         }
         let guards = guards.get(id).map_or(&[][..], Vec::as_slice);
-        // The entry comes first. Arms are described by the guards.
+        // The entry comes first. Arms are described by the guards, and the
+        // other blocks by their statements.
         let Some((entry, sites)) = sites.get(id).and_then(|sites| sites.split_first()) else {
             return Err(format!(
                 "E_INDEX_INVENTORY: {id} has no entry (compiler bug)"
             ));
         };
-        let statements: Vec<_> = sites.iter().filter(|site| site.kind != "branch").collect();
+        let statements: Vec<_> = sites.iter().filter(|site| site.is_statement()).collect();
         let calls = calls.get(id).map_or(&[][..], Vec::as_slice);
         let none = Lists::default();
         let lists = lists.get(id).unwrap_or(&none);
