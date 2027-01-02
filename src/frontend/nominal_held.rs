@@ -455,7 +455,7 @@ pub(super) fn settle_layouts(
     functions: &mut [Function],
     tasks: &mut [TaskSignature],
 ) -> Result<(), String> {
-    if !declarations.has_workers() {
+    if !declarations.has_workers() && declarations.errors.is_empty() {
         return Ok(());
     }
     for task in tasks.iter_mut() {

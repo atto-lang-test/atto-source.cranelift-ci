@@ -372,6 +372,19 @@ impl Declarations {
         let fields = |class: &ErrorClass| class.fields.iter().map(layout).collect();
         self.errors.iter().map(fields).collect()
     }
+    /// The cells of the record of every error class. Without fields of its own an error
+    /// has two, and then the class is only in its code word.
+    pub(super) fn error_records(&self) -> Vec<(usize, Vec<Ty>)> {
+        let cells = |class: &ErrorClass| {
+            let mut cells = vec![Ty::Int, Ty::Text];
+            if !class.fields.is_empty() {
+                cells.push(Ty::Int);
+                cells.extend(class.fields.iter().map(|field| field.ty));
+            }
+            ((ERROR_SCHEMA - 1) as usize, cells)
+        };
+        self.errors.iter().map(cells).collect()
+    }
     fn error_identity(&self, class: usize) -> i64 {
         let fields = if self.errors[class].fields.is_empty() {
             0

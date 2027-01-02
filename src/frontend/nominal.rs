@@ -4847,6 +4847,7 @@ impl Declarations {
                     | Ty::Enum(_)
                     | Ty::Data(_)
                     | Ty::Worker(_)
+                    | Ty::Channel(_)
                     | Ty::ActorRef(_)
             ) || self.copy_sum(ty)
         };
@@ -6577,14 +6578,17 @@ impl Declarations {
                 makes_lambda.set(makes_lambda.get() | makes);
                 checked
             };
+            // The first check may end before it reaches a lambda.
             let lent = checks(HashSet::new());
+            let owned = lent
+                .is_err()
+                .then(|| checks(open.iter().copied().collect()));
             if makes_lambda.get() {
                 lambdas.push(index);
             }
-            let Err(lent) = lent else {
+            let (Err(lent), Some(owned)) = (lent, owned) else {
                 continue;
             };
-            let owned = checks(open.iter().copied().collect());
             if let Err(failure) = &owned
                 && !failure.contains("E_MOVED:")
             {
@@ -6788,6 +6792,8 @@ struct Checker<'a> {
     task_blocks: usize,
     /// The value is a name that moves to another name.
     moves_controls: bool,
+    /// Only a field of the next field read is wanted, as of `due` in `f().due.ticks`.
+    reads_part: bool,
     temporary_loans: HashSet<usize>,
     temporary_field_loans: HashSet<(usize, usize)>,
     temporary_exclusive: HashSet<usize>,
@@ -6913,6 +6919,7 @@ impl<'d> Checker<'d> {
             loan_control_depth: 0,
             task_blocks: 0,
             moves_controls: false,
+            reads_part: false,
             temporary_loans: HashSet::new(),
             temporary_field_loans: HashSet::new(),
             temporary_exclusive: HashSet::new(),
@@ -7851,9 +7858,9 @@ impl<'d> Checker<'d> {
             || self.temporary_exclusive.contains(&binding.index)
             || scope.values().any(|other| other.borrows(binding.index))
         {
-            return Err(error(
-                "E_BORROW: take requires an owner without any active loans",
-            ));
+            return Err(error(format!(
+                "E_BORROW: take requires an owner without any active loans: {name}"
+            )));
         }
         if self
             .capture_limit
@@ -8001,6 +8008,7 @@ impl<'d> Checker<'d> {
         class: usize,
         name: &str,
         moved: Option<&HashSet<usize>>,
+        part: bool,
     ) -> Result<TypedValue, String> {
         let (index, field) = self.declarations.classes[class]
             .fields
@@ -8014,7 +8022,9 @@ impl<'d> Checker<'d> {
         if !self.sees_field(class, field) {
             return Err(error("private field"));
         }
-        if receiver.access == Access::Own && field.ty.owner() {
+        // The temporary object lives until the whole value has been read.
+        let temporary = receiver.access == Access::Own || receiver.root.is_none();
+        if temporary && field.ty.owner() && !part {
             return Err(error(
                 "E_BORROW_AMBIGUOUS: loan from temporary record projection",
             ));
@@ -8969,6 +8979,7 @@ impl<'d> Checker<'d> {
                 value
             }
             Expr::Member(receiver, name) => {
+                let part = std::mem::take(&mut self.reads_part);
                 if let Some(value) = self.named_lifetime_projection(scope, receiver, name)? {
                     self.note_property(None, name);
                     return Ok(value);
@@ -9075,7 +9086,10 @@ impl<'d> Checker<'d> {
                         || (binding.access == Access::Own && binding.flavor.writable());
                     value
                 } else {
-                    self.expression(scope, receiver)?
+                    self.reads_part = matches!(receiver.as_ref(), Expr::Member(..));
+                    let receiver = self.expression(scope, receiver);
+                    self.reads_part = false;
+                    receiver?
                 };
                 self.note_property(Some(receiver.ty), name);
                 if self.extension(receiver.ty, name).is_some() {
@@ -9169,7 +9183,7 @@ impl<'d> Checker<'d> {
                     _ => return Err(error("field receiver must be nominal")),
                 };
                 let moved = direct.as_ref().map(|binding| &binding.moved_fields);
-                self.class_field(receiver, class, name, moved)?
+                self.class_field(receiver, class, name, moved, part)?
             }
             Expr::Index(array, index) => {
                 let array = self.expression(scope, array)?;
@@ -10585,7 +10599,7 @@ impl<'d> Checker<'d> {
                         field.name == *name && matches!(field.ty, Ty::Function(_) | Ty::Worker(_))
                     }) {
                         // The loan of the field lasts until the call has finished.
-                        let function = self.class_field(receiver, class, name, None)?;
+                        let function = self.class_field(receiver, class, name, None, false)?;
                         let value =
                             self.function_call(scope, function, args, immediately_awaited)?;
                         if matches!(value.ty, Ty::CallFuture(_)) {

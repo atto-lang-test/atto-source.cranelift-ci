@@ -58,6 +58,8 @@ fn no_control(name: &str, owner: &str) -> String {
         "E_TASK_CONTROL_TARGET: a Future has no {name}; if {owner} is a task, declare it without a type, or as a TaskFuture"
     ))
 }
+/// An error in a layout. Must match ORES_SOURCE_VALUE_ERROR.
+const ERROR_VALUE: u32 = 11;
 /// A function value in a layout. Must match ORES_SOURCE_VALUE_FUNCTION.
 const FUNCTION_VALUE: u32 = 12;
 
@@ -90,19 +92,29 @@ impl Declarations {
     pub(super) fn task_value_layout(&self, ty: Ty) -> Result<ActorValueLayout, String> {
         self.value_layout(ty, true)
     }
-    /// Gives each function value in `layout` the records that it can be. That is
-    /// known once every function value of the program has been checked.
+    /// Gives each function value and error in `layout` the records that it can be.
+    /// That is known once every function value of the program has been checked.
     pub(super) fn settle_functions(&self, layout: &mut ActorValueLayout) -> Result<(), String> {
         let mut known = BTreeMap::new();
         let mut at = 0;
         while at < layout.nodes.len() {
             let node = &layout.nodes[at];
-            if node.kind != FUNCTION_VALUE || node.schema == 0 {
+            let of_errors =
+                node.kind == ERROR_VALUE && node.child_count == 0 && !self.errors.is_empty();
+            let of_functions = node.kind == FUNCTION_VALUE && node.schema != 0;
+            if !of_errors && !of_functions {
                 at += 1;
                 continue;
             }
-            let ty = node.schema as usize - 1;
-            layout.nodes[at].schema = 0;
+            // `None` stands for errors, which are alike everywhere.
+            let ty = of_functions.then(|| node.schema as usize - 1);
+            if of_functions {
+                layout.nodes[at].schema = 0;
+            }
+            let records = match ty {
+                Some(ty) => self.function_records(ty),
+                None => self.error_records(),
+            };
             if let Some(&(child_begin, child_count)) = known.get(&ty) {
                 layout.nodes[at].child_begin = child_begin;
                 layout.nodes[at].child_count = child_count;
@@ -110,7 +122,7 @@ impl Declarations {
                 continue;
             }
             let mut children = Vec::new();
-            for (record, fields) in self.function_records(ty) {
+            for (record, fields) in records {
                 let mut edges = Vec::new();
                 for field in fields {
                     let inner = self.task_value_layout(field)?;
@@ -204,7 +216,7 @@ impl Declarations {
                     (4, Declarations::product_schema(id), vec![element; count], 0)
                 }
                 // Its class, which `Program::error_layouts` lists, is in the record.
-                Ty::Error | Ty::ErrorClass(_) if stays => (11, ERROR_SCHEMA, vec![], 0),
+                Ty::Error | Ty::ErrorClass(_) if stays => (ERROR_VALUE, ERROR_SCHEMA, vec![], 0),
                 _ => return Err(error("non-Sendable actor/task transfer shape")),
             };
             let mut edges = Vec::new();
@@ -1009,6 +1021,7 @@ impl Checker<'_> {
             loan_control_depth: 0,
             task_blocks: 0,
             moves_controls: false,
+            reads_part: false,
             temporary_loans: HashSet::new(),
             temporary_field_loans: HashSet::new(),
             temporary_exclusive: HashSet::new(),
