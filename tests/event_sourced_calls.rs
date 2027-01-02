@@ -161,13 +161,14 @@ fn a_program_cannot_run_here_yet() {
          pub susp fnc main(): int { const r = await transaction.commit(\"a\", []); return 1; }\n";
     std::fs::write(&source, program).expect("write");
     let output = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
-        .arg("emit-nominal-object-v1")
+        .arg("emit-hosted-nominal-object-v1")
         .arg(&source)
         .output()
         .expect("run compiler");
     std::fs::remove_file(&source).expect("remove");
     assert!(!output.status.success() && output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("E_EVENT_SOURCED_CALL: only"));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("E_EVENT_SOURCED_CALL: only"), "{error}");
 }
 
 /// Only the library file can send the text of a command to the runtime.
