@@ -833,6 +833,7 @@ impl Declarations {
             }),
             isolated: actor.isolated,
             serial: actor.serial,
+            converses: actor.converses,
             unary: false,
             function,
             fields,

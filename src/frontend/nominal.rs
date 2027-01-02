@@ -4617,6 +4617,8 @@ pub(crate) struct ActorSignature {
     pub(crate) mail: Option<MailActorSignature>,
     pub(crate) isolated: bool,
     pub(crate) serial: bool,
+    /// It implements a protocol, so only whoever started it talks to it.
+    pub(crate) converses: bool,
     pub(crate) unary: bool,
     pub(crate) function: usize,
     pub(crate) fields: Vec<ActorStateField>,
@@ -6392,6 +6394,7 @@ impl Declarations {
                     mail: None,
                     isolated: actor.isolated,
                     serial: actor.serial,
+                    converses: actor.converses,
                     unary: actor.unary,
                     function: index,
                     fields,
