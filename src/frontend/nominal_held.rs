@@ -222,7 +222,7 @@ fn contents(instruction: &mut Instruction) -> (Vec<&mut Value>, Vec<&mut Vec<Ins
         }
         Instruction::ForEach(_, _, _, array, body) => (vec![array], vec![body]),
         Instruction::Loop(body, _) => (vec![], vec![body]),
-        Instruction::Try(body, _, other) | Instruction::Protect(body, _, _, other) => {
+        Instruction::Try(body, _, other) | Instruction::Protect(body, _, _, other, _) => {
             (vec![], vec![body, other])
         }
         Instruction::If(condition, yes, no) => (vec![condition], vec![yes, no]),
