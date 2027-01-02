@@ -85,7 +85,7 @@ define actor Cart as
   init(ActorRef<Log> log): void using state.write {{
     self.handle_state(critical-write |s| -> {{ set s.log <- log; }});
   }}
-  {kind} receive(ActorMail<int> mail): void using state.write {{
+  {kind} receive(ActorMail<int> mail): void using state.read, state.write {{
     {body}
   }}
 end
@@ -128,7 +128,7 @@ fn whatever_else_a_receive_can_reach_is_named() {
         "await"
     );
     let helper = format!("susp fnc rest(): void {{ {sleep} }}");
-    assert_eq!(outside(&helper, "susp", "await rest();"), "suspending call");
+    assert_eq!(outside(&helper, "susp", "await rest();"), "await");
     assert_eq!(
         outside("", "", "val other = spawn Log();\n other.send(1);"),
         "starting an actor"

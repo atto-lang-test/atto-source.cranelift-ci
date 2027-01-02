@@ -24,19 +24,28 @@ struct Reached {
     tasks: BTreeSet<usize>,
 }
 
-pub(crate) fn actor_messages(program: &Program) -> String {
-    let body = |function: &Function| purity::mailed(&function.body);
-    let functions: Vec<_> = program.functions.iter().map(body).collect();
-    let tasks: Vec<_> = program.tasks.iter().map(|t| body(&t.function)).collect();
-    let reach = |roots: Reached| {
+/// What each function and task does, and which others it calls.
+struct Bodies {
+    functions: Vec<purity::Mailed>,
+    tasks: Vec<purity::Mailed>,
+}
+impl Bodies {
+    fn of(program: &Program) -> Self {
+        let body = |function: &Function| purity::mailed(&function.body);
+        Self {
+            functions: program.functions.iter().map(body).collect(),
+            tasks: program.tasks.iter().map(|t| body(&t.function)).collect(),
+        }
+    }
+    fn reach(&self, roots: Reached) -> Reached {
         let mut found = Reached::default();
         let mut open: Vec<_> = roots.functions.into_iter().map(|f| (false, f)).collect();
         open.extend(roots.tasks.into_iter().map(|t| (true, t)));
         while let Some((task, index)) = open.pop() {
             let (seen, all) = if task {
-                (&mut found.tasks, &tasks)
+                (&mut found.tasks, &self.tasks)
             } else {
-                (&mut found.functions, &functions)
+                (&mut found.functions, &self.functions)
             };
             if seen.insert(index) {
                 let does = &all[index];
@@ -45,15 +54,40 @@ pub(crate) fn actor_messages(program: &Program) -> String {
             }
         }
         found
-    };
+    }
+    fn all<'a>(&'a self, reached: &'a Reached) -> impl Iterator<Item = &'a purity::Mailed> {
+        let functions = reached.functions.iter().map(|f| &self.functions[*f]);
+        functions.chain(reached.tasks.iter().map(|t| &self.tasks[*t]))
+    }
+    /// A receive without any of these can run on a copy of the actor and leave no
+    /// trace: the copy drops what it sends and prints.
+    fn outside(&self, receive: usize) -> Option<&'static str> {
+        let reached = self.reach(Reached {
+            tasks: [receive].into(),
+            ..Reached::default()
+        });
+        self.all(&reached).find_map(|does| does.outside)
+    }
+}
 
+/// The `outside` of each general actor, empty for `-`.
+pub(crate) fn actor_outside(program: &Program) -> Vec<&'static str> {
+    let bodies = Bodies::of(program);
+    let receives = program.mail_actors.iter().map(|actor| actor.receive);
+    receives
+        .map(|receive| bodies.outside(receive).unwrap_or_default())
+        .collect()
+}
+
+pub(crate) fn actor_messages(program: &Program) -> String {
+    let bodies = Bodies::of(program);
     let actors = &program.mail_actors;
     let takes: Vec<_> = actors.iter().map(|a| types(&a.contract.messages)).collect();
     let own: Vec<Reached> = actors
         .iter()
         .map(|actor| {
             let hooks = [Some(actor.start), Some(actor.receive), actor.tear_down];
-            reach(Reached {
+            bodies.reach(Reached {
                 tasks: hooks.into_iter().flatten().collect(),
                 ..Reached::default()
             })
@@ -65,29 +99,16 @@ pub(crate) fn actor_messages(program: &Program) -> String {
         (0..all).filter(outside).collect()
     };
     let mut roots = Reached {
-        functions: nobody(functions.len(), |r| &r.functions),
-        tasks: nobody(tasks.len(), |r| &r.tasks),
+        functions: nobody(bodies.functions.len(), |r| &r.functions),
+        tasks: nobody(bodies.tasks.len(), |r| &r.tasks),
     };
     roots.functions.insert(program.entry);
     roots.functions.extend(&program.serve_callbacks);
-    let outside = reach(roots);
-
-    // A receive without any of these can run on a copy of the actor and leave no
-    // trace: the copy drops what it sends and prints.
-    let first_outside = |receive: usize| {
-        let reached = reach(Reached {
-            tasks: [receive].into(),
-            ..Reached::default()
-        });
-        let own = reached.tasks.iter().map(|t| &tasks[*t]);
-        let called = reached.functions.iter().map(|f| &functions[*f]);
-        own.chain(called).find_map(|does| does.outside)
-    };
+    let outside = bodies.reach(roots);
 
     let mut lines = BTreeSet::new();
     let mut add = |from: &str, reached: &Reached, lists: &[&str]| {
-        let bodies = reached.functions.iter().map(|f| &functions[*f]);
-        for does in bodies.chain(reached.tasks.iter().map(|t| &tasks[*t])) {
+        for does in bodies.all(reached) {
             for (actor, message) in &does.sends {
                 let message = takes[*actor][*message];
                 lines.insert(format!("sends\t{from}\t{}\t{message}", actors[*actor].name));
@@ -119,7 +140,7 @@ pub(crate) fn actor_messages(program: &Program) -> String {
         let _ = writeln!(text, "{line}");
     });
     for actor in actors {
-        let operation = first_outside(actor.receive).unwrap_or("-");
+        let operation = bodies.outside(actor.receive).unwrap_or("-");
         let _ = writeln!(text, "outside\t{}\t{operation}", actor.name);
     }
     text
