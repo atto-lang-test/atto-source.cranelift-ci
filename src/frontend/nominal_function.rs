@@ -33,9 +33,9 @@ pub(super) struct LambdaSyntax {
 /// awaited at once, and they go to one suspending function: the code of the only
 /// value, or a function that picks the code by the schema of the record.
 pub(super) struct FunctionType {
-    suspends: bool,
+    pub(super) suspends: bool,
     params: Vec<Ty>,
-    result: Ty,
+    pub(super) result: Ty,
     targets: Targets,
 }
 /// The class or environment, and the function, behind each possible receiver.
