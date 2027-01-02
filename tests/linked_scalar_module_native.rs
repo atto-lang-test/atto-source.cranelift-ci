@@ -1423,6 +1423,7 @@ fn a_library_may_import_a_namespace_that_the_program_shares() {
         ("report", "", "app.inc"),
         ("main", "", "app /* main */ . inc"),
         ("n", "", "app.more"),
+        ("n", "", "(app).more"),
     ] {
         let (accepted, stderr) = check(parameter, comment, call);
         assert!(accepted, "{parameter} {comment} {call}: {stderr}");
@@ -1441,6 +1442,41 @@ fn a_library_may_import_a_namespace_that_the_program_shares() {
     fs::write(&path, program.replace("return n;", "return ;;n")).unwrap();
     let (accepted, stderr) = check("n", "", "app.inc");
     assert!(!accepted && !stderr.contains("E_LINK"), "{stderr}");
+}
+
+#[test]
+fn a_namespace_keeps_its_dotted_name_and_all_its_files() {
+    let project = Project::new();
+    project.write(
+        "app/.atto.pkg.toml",
+        "[package]\nname = \"@acme.demo.app\"\nversion = \"1.0.0\"\n[dependencies]\n\
+        \"@acme.demo.lib\" = { path = \"../lib\" }\n",
+    );
+    project.write(
+        "lib/.atto.pkg.toml",
+        "[package]\nname = \"@acme.demo.lib\"\nversion = \"1.0.0\"\n[namespaces]\n\
+        \"net.http\" = \"one.atto\"\n",
+    );
+    for name in ["one", "two"] {
+        let source = format!("namespace net.http;\npub fnc {name}(): int {{ return 1; }}\n");
+        project.write(&format!("lib/{name}.atto"), &source);
+    }
+    for (at, import, call) in [
+        (0, "import net.http", "net.http.two()"),
+        (1, "import namespace net.http", "net.http.two()"),
+        (2, "import net.http as h", "h.two() + h.one()"),
+    ] {
+        let path = project.write(
+            &format!("app/main{at}.atto"),
+            &format!(
+                "{import} from pkg \"@acme.demo.lib\";\n\
+                pub fnc main(): int {{ return {call}; }}\n"
+            ),
+        );
+        let outcome = invoke("check-nominal-source-v1", &path);
+        let stderr = String::from_utf8_lossy(&outcome.stderr);
+        assert!(outcome.status.success(), "{import}: {stderr}");
+    }
 }
 
 #[test]
