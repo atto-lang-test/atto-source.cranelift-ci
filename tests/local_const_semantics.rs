@@ -184,7 +184,11 @@ fn redundant_val_mut_warns_and_preserves_the_fixed_binding() {
         if mode == "run" {
             assert_eq!(out.stdout, b"1\n");
         }
-        let bad = guest(mode, "fnc main():int{val mut int x=1;set x <- 2;return x;}", &[]);
+        let bad = guest(
+            mode,
+            "fnc main():int{val mut int x=1;set x <- 2;return x;}",
+            &[],
+        );
         assert_eq!(bad.status.code(), Some(1));
         assert!(bad.stdout.is_empty());
         assert!(String::from_utf8_lossy(&bad.stderr).contains("E_IMMUTABLE_REBIND"));
