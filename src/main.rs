@@ -854,6 +854,7 @@ fn run() -> Result<(), String> {
         }
         if mode == "print-actor-code-v1" {
             print!("{}", nominal_native::actor_code(&program)?);
+            print!("{}", nominal_frontend::actor_messages(&program));
             return Ok(());
         }
         let object = match mode.as_str() {
