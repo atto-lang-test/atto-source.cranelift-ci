@@ -16,7 +16,9 @@ define actor A as
       if mail.value eq 3 do try { await process.sleep_async(1); } finally { throw! new Error("after a wait"); } fi
       stdio.println("WRONG");
     } catch (e) { stdio.println("caught " + e.message); }
-    self.handle_state(critical-write |s| -> { s.seen += 1; if s.seen eq 3 do stdio.println(to_string(s.seen)); fi });
+    self.handle_state(critical-write |s| -> { s.seen += 1; });
+    val int seen = self.handle_state(critical-read |s| -> { return s.seen; });
+    if seen eq 3 do stdio.println(to_string(seen)); fi
   }
 end
 pub susp fnc main(): int {

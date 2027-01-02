@@ -1,6 +1,6 @@
 // The `finally` has moved the error before its own error arrives in the catch.
 // reject: E_MOVED
-susp fnc keep(Error e): void { stdio.println(e.message); }
+susp fnc keep(mut Error e): void { stdio.println(e.message); }
 pub susp fnc main(): int {
   val e = new Error("x");
   try {

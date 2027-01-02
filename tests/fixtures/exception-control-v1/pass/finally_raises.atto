@@ -3,7 +3,7 @@
 // exit: nonzero
 // err: second
 fnc f(): void { try { throw! new Error("first"); } finally { raise! new Error("second"); } }
-pub fnc main(): int {
+pub susp fnc main(): int {
   try { f(); } catch (e) { stdio.println("WRONG"); } finally { stdio.println("outer"); }
   return 0;
 }
