@@ -17,7 +17,7 @@ fnc read(Option<Result<Box, string>> o): int {
 fnc taken(rebind Option<Result<Box, string>> o): int {
   do match take! o over on Some(Ok(b)) -> { return keep(take! b); } on Some(Err(e)) -> { return 1; } on None -> { return 2; } end
 }
-pub fnc main(): int {
+pub susp fnc main(): int {
   val Result<Option<int>, string> big = Ok(Some(11));
   val Result<Option<int>, string> small = Ok(Some(3));
   val Result<Option<int>, string> none = Ok(None);

@@ -1181,10 +1181,13 @@ impl Checker<'_> {
     }
     /// Which variant a pattern names. `Some` and `Ok` are 1, `None` and `Err` 0.
     fn variant_ordinal(&self, ty: Ty, pattern: &Pattern) -> Result<usize, String> {
-        let (name, owner) = pattern
-            .path
-            .split_last()
-            .ok_or_else(|| error("E_TYPE: a literal cannot match an enum"))?;
+        let (name, owner) = pattern.path.split_last().ok_or_else(|| {
+            error(if Declarations::sum_schema(ty).is_some() {
+                "E_TYPE: an Option or Result pattern names a variant"
+            } else {
+                "E_TYPE: a literal cannot match an enum"
+            })
+        })?;
         let (Ty::Enum(id) | Ty::Data(id) | Ty::Owning(id)) = ty else {
             if !owner.is_empty() {
                 return Err(error("E_TYPE: an Option or Result pattern names a variant"));
