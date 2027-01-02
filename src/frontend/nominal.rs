@@ -1136,6 +1136,14 @@ impl Parser {
                     .all(|(token, text)| token == text)
             })
     }
+    /// At `sleep(5ms)`. A plain `sleep(milliseconds)` is read as a call.
+    fn at_timer(&self) -> bool {
+        let token = |ahead: usize| self.tokens.get(self.at + ahead).map(String::as_str);
+        token(0) == Some("sleep")
+            && token(1) == Some("(")
+            && token(2).is_some_and(|text| text.starts_with(|first: char| first.is_ascii_digit()))
+            && token(3).is_some_and(|text| text.starts_with(|first: char| first.is_alphabetic()))
+    }
     fn expr(&mut self, precedence: u8, depth: usize) -> Result<Expr, String> {
         if depth > MAX_DEPTH {
             return Err(error("expression nesting limit"));
@@ -1190,12 +1198,7 @@ impl Parser {
             self.names_state_end(names, block);
             self.need(")")?;
             Expr::StateGuard(write, binding, body, result)
-        } else if self.peek() == "sleep"
-            && self
-                .tokens
-                .get(self.at + 1)
-                .is_some_and(|token| token == "(")
-        {
+        } else if self.at_timer() {
             self.at += 2;
             let magnitude: i64 = crate::frontend::integer_digits(self.peek())?
                 .parse()
@@ -9219,11 +9222,13 @@ impl<'d> Checker<'d> {
             Expr::StateGuard(write, name, body, value) => {
                 self.lower_state_guard(scope, *write, name, body, value.as_deref())?
             }
+            Expr::Sleep(duration) if self.signature.actor.is_none() => {
+                // A wait is never early, so part of a millisecond counts as one.
+                let milliseconds = Expr::Int((duration + 999_999) / 1_000_000);
+                return self.plain_sleep(scope, milliseconds);
+            }
             Expr::Sleep(duration) => {
-                if self.signature.actor.is_none()
-                    || !self.can_suspend()
-                    || self.state_guard.is_some()
-                {
+                if !self.can_suspend() || self.state_guard.is_some() {
                     return Err(error(
                         "sleep requires a suspendable actor segment outside critical state",
                     ));
@@ -9234,6 +9239,17 @@ impl<'d> Checker<'d> {
                     let future = self.declarations.future_type(Ty::Void);
                     self.http_value(future, HttpOp::Sleep, vec![Value::Int(*duration)])
                 }
+            }
+            Expr::Call(callee, args)
+                if args.len() == 1
+                    && matches!(callee.as_ref(), Expr::Name(name) if name == "sleep"
+                        && !scope.contains_key(name)
+                        && !self.declares_function(name, 1)) =>
+            {
+                if self.signature.actor.is_some() {
+                    return Err(error("timer requires an explicit duration unit"));
+                }
+                return self.plain_sleep(scope, args[0].clone());
             }
             Expr::Call(callee, args) => {
                 // Inside an actor the name is the actor's own guard. A call that

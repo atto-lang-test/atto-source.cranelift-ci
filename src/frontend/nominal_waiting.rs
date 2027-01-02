@@ -112,4 +112,25 @@ impl Checker<'_> {
         let call = Value::HeldAwait(Box::new(from), found, calls);
         Ok(TypedValue::owned(Ty::CallFuture(id), call))
     }
+
+    pub(super) fn declares_function(&self, name: &str, arguments: usize) -> bool {
+        let key = (self.signature.unit, name.to_owned(), arguments);
+        self.declarations.function_names.contains_key(&key)
+            || self.declarations.generic_borrows.contains_key(&key)
+    }
+
+    /// `sleep(...)` outside an actor, which is `process.sleep_async(milliseconds)`.
+    pub(super) fn plain_sleep(
+        &mut self,
+        scope: &mut Scope,
+        milliseconds: Expr,
+    ) -> Result<TypedValue, String> {
+        if !self.can_suspend() || self.state_guard.is_some() {
+            return Err(error(
+                "sleep requires a function that can suspend, outside critical state",
+            ));
+        }
+        let sleep = Expr::Member(Box::new(Expr::Name("process".into())), "sleep_async".into());
+        self.expression(scope, &Expr::Call(Box::new(sleep), vec![milliseconds]))
+    }
 }

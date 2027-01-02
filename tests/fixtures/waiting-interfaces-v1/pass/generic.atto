@@ -6,7 +6,9 @@ end
 
 define class Once<T> implements Feed<T> as
   val Channel<T> queue;
-  constructor(rebind Channel<T> queue) { self.queue = take! queue; }
+  constructor() { self.queue = Channel.new<T>(4); }
+  pub susp fnc add(T item): void { writech self.queue, item; }
+  pub fnc close(): void { self.queue.close(); }
   pub susp fnc next(): Result<Option<T>, int> {
     try { return Ok(Some(readch self.queue)); } catch (e) { return Ok(None); }
   }
@@ -31,10 +33,11 @@ susp fnc sum(Feed<int> source): int {
 }
 
 pub susp fnc main(): int {
-  val Channel<int> queue = Channel.new<int>(4);
-  writech queue, 20;
-  writech queue, 23;
-  queue.close();
-  val Once<int> once = new Once<int>(take! queue);
-  return await sum(once) + await sum(new Broken());
+  val Once<int> once = new Once<int>();
+  await once.add(20);
+  await once.add(23);
+  once.close();
+  val int whole = await sum(once);
+  val int broken = await sum(new Broken());
+  return whole + broken;
 }
