@@ -290,7 +290,7 @@ impl<'a> Effects<'a> {
                     self.outside.get_or_insert(operation);
                 }
                 match op {
-                    CliOp::MailSpawn(actor, _, site) => {
+                    CliOp::MailSpawn(actor, _, site, _) => {
                         self.mail.push((self.site, *site));
                         self.placed.push((self.site, Reach::Spawn(*actor)));
                         self.mailed.starts.insert(*actor);
@@ -485,6 +485,8 @@ fn pure_cli(op: CliOp) -> bool {
         op,
         CliOp::ArgsCount
             | CliOp::Arg
+            | CliOp::EnvState
+            | CliOp::EnvText
             | CliOp::ByteOptionNew(_)
             | CliOp::ByteOptionTake(_)
             | CliOp::Bytes(

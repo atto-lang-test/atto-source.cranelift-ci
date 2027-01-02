@@ -15,6 +15,7 @@ const CONTRACT: usize = 56;
 #[derive(Clone, Copy)]
 pub(super) struct MailImports<T> {
     spawn: T,
+    bounded_spawn: T,
     send: T,
     reserve: T,
     restarted: T,
@@ -49,6 +50,7 @@ impl MailImports<FuncId> {
         let mut import = |name, count| declare(module, name, Linkage::Import, count, &[I32]);
         Ok(Self {
             spawn: import("ores_source_mail_spawn", 6)?,
+            bounded_spawn: import("ores_source_mail_spawn_bounded", 7)?,
             send: import("ores_source_mail_send", 6)?,
             restarted: import("ores_source_mail_restarted", 1)?,
             commit: import("ores_source_mail_commit", 1)?,
@@ -111,6 +113,7 @@ impl MailImports<FuncId> {
         let mut r = |id| module.declare_func_in_func(id, &mut ctx.func);
         MailImports {
             spawn: r(self.spawn),
+            bounded_spawn: r(self.bounded_spawn),
             send: r(self.send),
             restarted: r(self.restarted),
             commit: r(self.commit),
@@ -249,7 +252,7 @@ impl Lower<'_, '_> {
     pub(super) fn mail_operation(&mut self, op: CliOp, args: Vec<Value>) -> Result<Value, String> {
         let runtime = self.imports.mail.ok_or("E_MAIL_ACTOR_RUNTIME")?;
         match op {
-            CliOp::MailSpawn(ordinal, selection, site) => {
+            CliOp::MailSpawn(ordinal, selection, site, capacity) => {
                 self.mail_site(site)?;
                 let access = self.value_access()?;
                 let ptr = if args.is_empty() {
@@ -263,7 +266,13 @@ impl Lower<'_, '_> {
                     self.builder,
                     i64::from(selection == SupervisorSelection::Workers),
                 );
-                Ok(self.http_out(runtime.spawn, vec![ordinal, ptr, count, access, workers]))
+                let mut values = vec![ordinal, ptr, count, access, workers];
+                if let Some(capacity) = capacity {
+                    values.push(constant(self.builder, i64::from(capacity)));
+                    Ok(self.http_out(runtime.bounded_spawn, values))
+                } else {
+                    Ok(self.http_out(runtime.spawn, values))
+                }
             }
             CliOp::MailSend(_, ordinal, schema, site) => {
                 self.mail_site(site)?;
