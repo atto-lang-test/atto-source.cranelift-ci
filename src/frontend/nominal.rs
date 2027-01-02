@@ -2845,7 +2845,11 @@ impl Parser {
         let (mut init, mut on_start, mut receive, mut retire) = (None, None, None, None);
         while !self.eat("end") {
             if self.peek() == "mailbox" && self.tokens.get(self.at + 1).is_some_and(|t| t == "{") {
-                if mailbox_capacity.is_some() || contract.is_some() || pipe_contract.is_some() || unary {
+                if mailbox_capacity.is_some()
+                    || contract.is_some()
+                    || pipe_contract.is_some()
+                    || unary
+                {
                     return Err(error("E_MAILBOX: expected one mailbox on a general actor"));
                 }
                 self.at += 2;
@@ -2855,8 +2859,11 @@ impl Parser {
                     self.need(":")?;
                     match key.as_str() {
                         "capacity" if mailbox_capacity.is_none() => {
-                            let value = self.peek().parse::<u32>()
-                                .ok().filter(|v| (1..=1024).contains(v))
+                            let value = self
+                                .peek()
+                                .parse::<u32>()
+                                .ok()
+                                .filter(|v| (1..=1024).contains(v))
                                 .ok_or_else(|| error("E_MAILBOX: expected capacity 1..1024"))?;
                             self.at += 1;
                             mailbox_capacity = Some(value);
@@ -12500,7 +12507,9 @@ mod library_checks {
             source.replace("mail.value.n + 1", "false"),
             source.replace("new Add(41)", "41"),
             source.replace("mail.reply", "mail.respond_with(1).unwrap(); mail.reply"),
-            source.replace("val answer = await target.ask", "target.ask").replace("return answer.unwrap()", "return 0"),
+            source
+                .replace("val answer = await target.ask", "target.ask")
+                .replace("return answer.unwrap()", "return 0"),
         ] {
             assert!(check(&invalid, &[]).is_err(), "{invalid}");
         }

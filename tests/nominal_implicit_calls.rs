@@ -48,3 +48,16 @@ fn wrong_arity_and_shadowing_cannot_fall_back_to_a_free_function() {
     let error = compile(&local).unwrap_err();
     assert!(error.contains("local 'read' shadows"), "{error}");
 }
+
+#[test]
+fn a_static_method_has_no_implicit_receiver_even_with_a_class_parameter() {
+    let source = "
+        fnc read(): int { return 42; }
+        define class Cell as
+          read(): int { return 0; }
+          pub static fnc probe(Cell c): int { return read(); }
+        end
+        pub fnc main(): int { val c = new Cell(); return Cell.probe(c); }
+    ";
+    assert_eq!(run(source), Some(42));
+}
