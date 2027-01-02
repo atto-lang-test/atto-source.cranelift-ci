@@ -3991,6 +3991,11 @@ pub(crate) struct Program {
     /// out. `None` if another host cannot put its values away and read them back.
     #[allow(dead_code)]
     pub(crate) local_layouts: Vec<Vec<Option<ActorValueLayout>>>,
+    /// For each error class the fields that follow the message, in the same way. The
+    /// upper half of an error's code word, without `ERROR_HAS_FIELDS`, is the number of
+    /// its class from 1, or 0 for a plain `Error`.
+    #[allow(dead_code)]
+    pub(crate) error_layouts: Vec<Option<Vec<ActorValueLayout>>>,
     /// The code word and name of each error class, to report an uncaught one.
     pub(crate) errors: Vec<(i64, String)>,
 }
@@ -11842,12 +11847,14 @@ fn checked_units(
     let mail_actors = declarations.mail_programs(&mail_tasks);
     let actor_interfaces = declarations.actor_interfaces()?;
     let local_layouts = declarations.local_layouts(&functions, &tasks);
+    let error_layouts = declarations.error_layouts();
     let array_free = declarations.array_free_types();
     let threads = declarations.thread_entries.take();
     Ok(entry.map(|entry| Program {
         mail_actors,
         actor_interfaces,
         local_layouts,
+        error_layouts,
         errors: declarations.error_identities(),
         functions,
         array_free,
@@ -11940,8 +11947,16 @@ mod library_checks {
     fn suspending_functions_have_layouts_for_their_locals() {
         let program = parse(
             r#"
+            define class Late extends Error as
+              pub val int by;
+              pub val String who;
+            end
             fnc plain(String s): int { return 1; }
             susp fnc waits(String s, Array<int> seen): int { await process.sleep_async(1); return seen.size; }
+            susp fnc fails(Error given): int {
+              try { await process.sleep_async(1); throw! new Late("late", 3, "me"); }
+              catch (Late late) { await process.sleep_async(late.by); return given.message.length; }
+            }
             pub susp fnc main(): int {
               val later = task<int> { await process.sleep_async(1); return 2; };
               val first = await waits("a", [1]);
@@ -11973,6 +11988,18 @@ mod library_checks {
             })
             .collect();
         assert_eq!(kinds, [3, 8]);
+        let fails = (program.functions.iter())
+            .position(|function| function.suspends && function.parameters == 1)
+            .unwrap();
+        let errors = (of(fails).iter().flatten())
+            .filter(|layout| layout.nodes[layout.root as usize].kind == 11)
+            .count();
+        assert!(errors >= 2);
+        let [Some(late)] = &program.error_layouts[..] else {
+            panic!("one error class")
+        };
+        let kinds: Vec<_> = late.iter().map(|field| field.nodes[0].kind).collect();
+        assert_eq!(kinds, [1, 3]);
         // A future stays on its host.
         assert!(of(program.entry).iter().any(Option::is_none));
     }
