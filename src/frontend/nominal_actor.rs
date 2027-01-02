@@ -803,6 +803,7 @@ impl Checker<'_> {
             task_base: self.task_base + self.tasks.len(),
             capture_limit: Some(self.locals),
             external_reads: HashSet::new(),
+            lends_lambda: false,
             uses_pop: false,
             uses_codepoints: false,
             uses_double_text: false,
@@ -931,7 +932,7 @@ impl Checker<'_> {
             captures,
             layout: v2.then(|| layout.clone()),
         });
-        function::not_inside(result)?;
+        function::stays_here(result)?;
         let Ty::Future(payload) = self.declarations.future_type(result) else {
             unreachable!()
         };

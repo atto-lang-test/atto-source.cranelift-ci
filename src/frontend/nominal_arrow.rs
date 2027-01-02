@@ -209,7 +209,7 @@ impl Binding {
 impl Checker<'_> {
     /// Values that a plain store can replace.
     pub(super) fn replaceable(&self, ty: Ty) -> bool {
-        ty.owner() && (matches!(ty, Ty::Interface(_) | Ty::Function(_)) || self.exchangeable(ty))
+        ty.owner() && (matches!(ty, Ty::Interface(_)) || self.exchangeable(ty))
     }
     /// The state after a branch whose `arms` are the ones that continue.
     pub(super) fn join_arms(scope: &mut Scope, arms: impl Iterator<Item = Scope>) {
@@ -256,12 +256,6 @@ impl Checker<'_> {
         let (index, ty) = (scope[name].index, scope[name].ty);
         let value = self.expression_expected(scope, value, Some(ty))?;
         let value = self.coerce(value, ty)?;
-        let value = if matches!(ty, Ty::Function(_)) {
-            // A function never changes, so a second name may share it.
-            self.share_copy_sum(value)
-        } else {
-            value
-        };
         if let Some(audit) = &mut self.audit {
             let source = match &value.value {
                 Value::Local(source) => Some(*source),
@@ -375,8 +369,8 @@ impl Checker<'_> {
         value: &Expr,
         ty: Ty,
     ) -> Result<Value, String> {
-        let owner = ty.owner() && !matches!(ty, Ty::Function(_));
-        if owner && names_a_place(value) {
+        let owner = ty.owner();
+        if owner && names_a_place(value) && !self.function_literal(scope, value) {
             return Err(field_transfer(field));
         }
         let value = self.expression_expected(scope, value, Some(ty))?;

@@ -567,7 +567,7 @@ impl Declarations {
         if receive.result.name.as_slice() != ["void"] {
             return Err(error("E_TYPE: actor receive returns void"));
         }
-        let payload = self.resolve_member(unit, &message.ty.args[0])?;
+        let payload = self.resolve_sent(unit, &message.ty.args[0])?;
         let messages = self.union_members(payload);
         if messages.iter().any(|ty| {
             !matches!(
@@ -611,7 +611,7 @@ impl Declarations {
             .0
             .params
             .iter()
-            .map(|param| self.resolve_member(unit, &param.ty))
+            .map(|param| self.resolve_sent(unit, &param.ty))
             .collect::<Result<Vec<_>, _>>()?;
         let init_layouts = layouts(&init_types)?;
         let init_names = first.0.params.iter().map(|param| param.name.clone());
@@ -645,7 +645,7 @@ impl Declarations {
         let (mut fields, mut defaults) = (vec![], vec![]);
         let (mut state_kinds, mut slots, mut literals) = (vec![], vec![], vec![]);
         for field in actor.fields {
-            let ty = self.resolve_member(unit, &field.ty)?;
+            let ty = self.resolve_sent(unit, &field.ty)?;
             if actor.durable && self.holds_actor(ty) {
                 return Err(error(format!(
                     "E_NON_PERSISTABLE_STATE: an ActorRef cannot be stored, because the actor it names may be gone: {}",
