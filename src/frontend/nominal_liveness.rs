@@ -697,7 +697,32 @@ impl Checker<'_> {
         });
         let used = scope.keys().chain(bound).filter(|name| names(value, name));
         needs.after.extend(used.cloned());
-        Ok(self.block(scope, before, needs)?.0)
+        Ok(self.argument_block(scope, before, needs)?.0)
+    }
+    /// Statements inside an expression. The loans of the calls around them stay.
+    pub(super) fn argument_block(
+        &mut self,
+        scope: &mut Scope,
+        body: &[Stmt],
+        needs: Needs,
+    ) -> Result<(Vec<Instruction>, bool), String> {
+        let loans = (
+            self.temporary_loans.clone(),
+            self.temporary_field_loans.clone(),
+            self.temporary_exclusive.clone(),
+        );
+        let outer = std::mem::replace(&mut self.enclosing_loans, loans);
+        let checked = self.block(scope, body, needs);
+        self.end_call_loans();
+        self.enclosing_loans = outer;
+        checked
+    }
+    /// Ends the loans of the calls in one statement.
+    pub(super) fn end_call_loans(&mut self) {
+        let (reads, fields, writes) = &self.enclosing_loans;
+        self.temporary_loans.clone_from(reads);
+        self.temporary_field_loans.clone_from(fields);
+        self.temporary_exclusive.clone_from(writes);
     }
     fn block(
         &mut self,
