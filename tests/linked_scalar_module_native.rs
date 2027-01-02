@@ -1376,6 +1376,76 @@ default = "src/lib.atto"
 }
 
 #[test]
+fn a_library_may_import_a_namespace_that_the_program_shares() {
+    let project = Project::new();
+    let manifest = |name: &str, needs: &str, file: &str| {
+        format!(
+            "[package]\nname = \"@acme.demo.{name}\"\nversion = \"1.0.0\"\n[dependencies]\n\
+            \"@acme.demo.{needs}\" = {{ path = \"../{needs}\" }}\n[namespaces]\ndefault = \"{file}\"\n"
+        )
+    };
+    project.write("app/.atto.pkg.toml", &manifest("app", "lib", "api.atto"));
+    project.write("lib/.atto.pkg.toml", &manifest("lib", "app", "lib.atto"));
+    project.write(
+        "app/api.atto",
+        "pub fnc inc(int n): int { return n + 1; }\n",
+    );
+    // The comment names `main`, which the program's own file publishes.
+    project.write(
+        "lib/lib.atto",
+        "import default as app from pkg \"@acme.demo.app\";\n\
+        // used by the main program\n\
+        pub fnc twice(int n): int { return app.inc(n) * 2; }\n",
+    );
+    let path = project.write(
+        "app/main.atto",
+        "import fnc twice from pkg \"@acme.demo.lib\";\n\
+        pub fnc main(): int { return twice(20); }\n",
+    );
+    let outcome = invoke("check-nominal-source-v1", &path);
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert!(outcome.status.success(), "{stderr}");
+    assert_eq!(stderr.matches("W_PACKAGE_CYCLE").count(), 1, "{stderr}");
+}
+
+#[test]
+fn a_ring_of_many_packages_links() {
+    // The language asks for 64 packages; 128 is the limit here.
+    for (count, accepted) in [(64, true), (128, true), (129, false)] {
+        let project = Project::new();
+        for at in 0..count {
+            let next = (at + 1) % count;
+            project.write(
+                &format!("p{at}/.atto.pkg.toml"),
+                &format!(
+                    "[package]\nname = \"@acme.demo.p{at}\"\nversion = \"1.0.0\"\n[dependencies]\n\
+                    \"@acme.demo.p{next}\" = {{ path = \"../p{next}\" }}\n\
+                    [namespaces]\nm = \"m.atto\"\n[exports]\nm = \"m\"\n"
+                ),
+            );
+        }
+        project.write(
+            "p1/m.atto",
+            "namespace m;\ndefine pub module m as\n  pub fnc n(): int { return 42; }\nend\n",
+        );
+        let path = project.write(
+            "p0/main.atto",
+            "import module m from pkg \"@acme.demo.p1/m\";\n\
+            pub fnc main(): int { return m.n(); }\n",
+        );
+        let outcome = invoke("run", &path);
+        let stderr = String::from_utf8_lossy(&outcome.stderr);
+        assert_eq!(outcome.status.success(), accepted, "{count}: {stderr}");
+        let code = if accepted {
+            "W_PACKAGE_CYCLE"
+        } else {
+            "E_PACKAGE_LIMIT"
+        };
+        assert_eq!(stderr.matches(code).count(), 1, "{count}: {stderr}");
+    }
+}
+
+#[test]
 fn packages_that_depend_on_each_other_run_with_one_warning() {
     let project = Project::new();
     project.write(

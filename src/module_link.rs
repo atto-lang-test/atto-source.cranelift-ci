@@ -25,7 +25,6 @@ const MAX_SOURCE_GRAPH_DEPTH: usize = 16;
 const MAX_MANIFEST_BYTES: u64 = 4096;
 const MAX_SPECIFIER_BYTES: usize = 256;
 const MAX_PACKAGES: usize = 128;
-const MAX_PACKAGE_DEPTH: usize = 32;
 /// Folders and files looked at to find the files of one namespace.
 const MAX_PACKAGE_ENTRIES: usize = 4096;
 
@@ -1055,9 +1054,6 @@ fn collect_path_dependencies(
     open: &mut Vec<(String, PathBuf)>,
     cycles: &mut Vec<String>,
 ) -> Result<(), String> {
-    if open.len() > MAX_PACKAGE_DEPTH {
-        return Err("E_PACKAGE_LIMIT: dependency graph is too deep".into());
-    }
     open.push((owner.name.clone(), owner.directory.clone()));
     // In name order, so that the same graph always gives the same warnings.
     let mut dependencies: Vec<_> = owner.dependencies.iter().collect();
@@ -2040,7 +2036,12 @@ impl SourceGraph<'_> {
                 let owner = dependency(root, packages, &import.specifier)?;
                 let used = mentioned(body);
                 let names = &import.exported_name;
-                let files = namespace_files(owner, names, &used, self.module_bytes)?;
+                let mut files = namespace_files(owner, names, &used, self.module_bytes)?;
+                // `used` holds words of comments too. A file that is being read, such
+                // as the program's own, cannot be what this import is for.
+                let first = files.remove(0);
+                files.retain(|path| !self.visiting.contains(path));
+                files.insert(0, first);
                 let mut parts = Vec::with_capacity(files.len());
                 for (at, path) in files.into_iter().enumerate() {
                     self.expanded_edges += 1;
