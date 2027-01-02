@@ -9408,7 +9408,10 @@ impl<'d> Checker<'d> {
                             .ok_or_else(|| error("unknown moved field"))?;
                         let binding = Self::local(scope, name)?;
                         if binding.moved_fields.contains(&index) {
-                            return Err(error(format!("E_MOVED: field {name}.{} was moved", field.name)));
+                            return Err(error(format!(
+                                "E_MOVED: field {name}.{} was moved",
+                                field.name
+                            )));
                         }
                         if !field.ty.owner()
                             || (self.signature.owner != Some(class)
