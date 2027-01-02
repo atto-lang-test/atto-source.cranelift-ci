@@ -34,6 +34,8 @@ pub(crate) use thread::ThreadEntry;
 mod alias;
 #[path = "nominal_arrow.rs"]
 mod arrow;
+#[path = "nominal_try.rs"]
+mod attempts;
 #[path = "nominal_columns.rs"]
 mod columns;
 #[path = "nominal_const.rs"]
@@ -46,6 +48,8 @@ mod enums;
 mod errors;
 #[path = "nominal_function.rs"]
 mod function;
+#[path = "nominal_started.rs"]
+mod started;
 pub(crate) use function::Targets;
 #[allow(unused_imports)] // Used by the copy in atto-source.rs.
 pub(crate) use interface::{ActorInterface, ActorKind, ActorType, Reference, Widths};
@@ -168,6 +172,7 @@ fn lex_at(source: &str) -> Result<(Vec<String>, Vec<usize>), String> {
                     | "share"
                     | "take"
                     | "copy"
+                    | "nb"
                     | "stop"
                     | "throw"
                     | "raise"
@@ -440,6 +445,8 @@ enum Expr {
     SelectStatic(TypeSyntax, Vec<SelectArmSyntax>),
     ChannelNew(TypeSyntax, Box<Expr>),
     TryChannelWrite(Box<Expr>, Box<Expr>),
+    /// `nb writech ch, v`. `nb readch ch` is a prefix.
+    StartChannelWrite(Box<Expr>, Box<Expr>),
     Variant(Box<Expr>, Vec<(String, Expr)>),
     /// `ActorTargets<T>` or `ActorSlot<A>` before `.`.
     Type(TypeSyntax),
@@ -453,6 +460,8 @@ enum Expr {
     Cover(u32, Box<Expr>),
     /// The value of an `if` arm, after the arm's own bindings and discarded values.
     Arm(Vec<Stmt>, Box<Expr>),
+    /// `try … end`: one `try` statement whose bodies end in `Stmt::Give`.
+    Try(Vec<Stmt>),
 }
 /// Hosted migration profile: selection is resolved authority, not a value
 /// that the guest can fabricate or send through a DATA channel.
@@ -515,6 +524,8 @@ enum Stmt {
     Cooperate,
     Try(Vec<Stmt>, String, Vec<Stmt>),
     Return(Option<Expr>),
+    /// The value of a body of `Expr::Try`.
+    Give(Expr),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     Eval(Expr),
     /// Counts one coverage site. Only a coverage build has these.
@@ -703,6 +714,8 @@ struct Parser {
     at: usize,
     /// Names that the bodies parsed so far return or take.
     guard_binding: Option<String>,
+    /// The next list of statements ends in the value of a `try`.
+    gives_value: bool,
     targets: Vec<TypeSyntax>,
     stores: Vec<TypeSyntax>,
     named_signature: bool,
@@ -789,6 +802,7 @@ impl Parser {
             tokens: Vec::new(),
             at: 0,
             guard_binding: None,
+            gives_value: false,
             targets: Vec::new(),
             stores: Vec::new(),
             named_signature: false,
@@ -1377,8 +1391,14 @@ impl Parser {
             self.need("}")?;
             self.names_state_end(names, Some(block));
             Expr::Task(result, body)
-        } else if self.eat("try") {
-            if self.eat("writech") {
+        } else if let Some(started) = self.started_operation(depth)? {
+            started
+        } else if self.peek() == "try" {
+            self.one_channel_word()?;
+            self.at += 1;
+            if !matches!(self.peek(), "readch" | "writech" | "select") {
+                self.try_value(depth)?
+            } else if self.eat("writech") {
                 let start = self.at;
                 let channel = self.expr(0, depth + 1)?;
                 self.need(",")?;
@@ -2022,6 +2042,7 @@ impl Parser {
         if depth > MAX_DEPTH {
             return Err(error("statement nesting limit"));
         }
+        let gives_value = std::mem::take(&mut self.gives_value);
         let mut body = Vec::new();
         let names = self.names_begin();
         let enclosing = self.cover_current();
@@ -2037,6 +2058,10 @@ impl Parser {
             }
             let head = self.cover_head();
             body.extend(self.cover_statement(head));
+            if gives_value && let Some(value) = self.closing_value(terminators, depth)? {
+                body.push(value);
+                continue;
+            }
             let statement = if matches!(self.peek(), "val" | "const" | "let") {
                 self.cover_binds(head);
                 let stmt = self.binding_decl()?;
@@ -2132,19 +2157,15 @@ impl Parser {
                 let cleanup = self.deferred(suspends, head, depth)?;
                 // The cleanup covers everything after its registration, so a
                 // later `defer` nests inside and runs first.
+                self.gives_value = gives_value;
                 let rest = self.statements(terminators, depth + 1)?;
                 body.push(Stmt::Protect(rest, cleanup));
                 break;
             } else if self.eat("writech") {
-                let start = self.at;
-                let channel = self.expr(0, 0)?;
-                self.need(",")?;
-                let middle = self.at;
-                let value = self.expr(0, 0)?;
-                self.names_written(start, middle);
-                self.need(";")?;
-                Stmt::WriteChannel(channel, value)
-            } else if self.eat("do") {
+                self.write_channel()?
+            } else if self.peek() == "do" {
+                self.one_channel_word()?;
+                self.at += 1;
                 if let Some(negated) = self.conditional_head() {
                     body.push(self.branch(negated, Some("then"), depth, head, None)?);
                     continue;
@@ -2153,6 +2174,21 @@ impl Parser {
                     let task = self.expr(0, depth + 1)?;
                     self.need(";")?;
                     body.push(Stmt::Eval(task));
+                    continue;
+                }
+                if self.peek() == "try" {
+                    body.push(self.do_try(head, depth)?);
+                    continue;
+                }
+                // Waits, and `do readch ch;` drops the message that it takes.
+                if self.peek() == "readch" {
+                    let message = self.expr(0, depth + 1)?;
+                    self.need(";")?;
+                    body.push(Stmt::Eval(message));
+                    continue;
+                }
+                if self.eat("writech") {
+                    body.push(self.write_channel()?);
                     continue;
                 }
                 self.need("match")?;
@@ -2173,31 +2209,16 @@ impl Parser {
                 let body = self.statements(&["}"], depth + 1)?;
                 self.need("}")?;
                 Stmt::TaskScope(body)
+            } else if self.at_attempt() {
+                return Err(error(
+                    "E_UNUSED: an attempt gives what came of it; use it, as in 'match try writech ch, v over'",
+                ));
+            } else if self.bare_try() {
+                return Err(error(
+                    "E_TRY_VALUE: 'try … end' gives a value; write 'do try … end' for the statement",
+                ));
             } else if self.eat("try") {
-                self.need("{")?;
-                let guarded = self.statements(&["}"], depth + 1)?;
-                self.need("}")?;
-                let mut protected = None;
-                if self.peek() != "finally" {
-                    protected = Some(self.catches(guarded.clone(), head, depth)?);
-                }
-                if self.eat("finally") {
-                    self.need("{")?;
-                    let mut body = self.statements(&["}"], depth + 1)?;
-                    self.need("}")?;
-                    self.cover_block("cleanup", head, &mut body);
-                    Stmt::Protect(
-                        protected.map_or(guarded, |statement| vec![statement]),
-                        Cleanup {
-                            captures: Vec::new(),
-                            body,
-                            suspends: true,
-                            finally: true,
-                        },
-                    )
-                } else {
-                    protected.expect("a try without finally has a catch")
-                }
+                self.attempt(attempts::Form::Braces, head, depth)?
             } else if self.eat("rt") {
                 self.need("cooperate")?;
                 self.need(";")?;
@@ -2236,14 +2257,30 @@ impl Parser {
             } else {
                 let expr = self.expr(0, 0)?;
                 self.cover_expression(head);
-                self.need(";")?;
+                if !(gives_value && terminators.contains(&self.peek())) {
+                    self.need(";")?;
+                }
                 Stmt::Eval(expr)
             };
             body.push(statement);
         }
         self.names_end(names);
         self.cover_resume(enclosing);
+        if gives_value {
+            Self::end_in_value(&mut body)?;
+        }
         Ok(body)
+    }
+    /// After the word `writech`.
+    fn write_channel(&mut self) -> Result<Stmt, String> {
+        let start = self.at;
+        let channel = self.expr(0, 0)?;
+        self.need(",")?;
+        let middle = self.at;
+        let value = self.expr(0, 0)?;
+        self.names_written(start, middle);
+        self.need(";")?;
+        Ok(Stmt::WriteChannel(channel, value))
     }
     /// `defer statement;`, `defer { .. };`, `defer || -> { .. };` and the
     /// capturing `defer (|int x| -> || -> { .. })(value);`.
@@ -4261,6 +4298,8 @@ pub(crate) struct Program {
     pub(crate) uses_http: bool,
     pub(crate) uses_cli: bool,
     pub(crate) uses_channel_probe: bool,
+    /// Whether `nb` starts a channel operation somewhere.
+    pub(crate) starts_channels: bool,
     pub(crate) uses_nio: bool,
     pub(crate) uses_files: bool,
     pub(crate) uses_env: bool,
@@ -6616,6 +6655,7 @@ struct Checker<'a> {
     awaits_future: bool,
     uses_cli: bool,
     uses_channel_probe: bool,
+    starts_channels: bool,
     uses_nio: bool,
     uses_files: bool,
     uses_env: bool,
@@ -6656,6 +6696,8 @@ struct Checker<'a> {
     member_suspends: Option<bool>,
     loop_edges: Vec<LoopOwnershipEdges>,
     exceptional_ownership: Vec<Scope>,
+    /// The values of the `try` expressions around the current statement.
+    given: Vec<attempts::Given>,
     /// What the code around each `try` that catches every error can still see.
     caught: Vec<HashSet<String>>,
     /// The loans of the calls around a statement that is part of an argument.
@@ -6668,6 +6710,8 @@ struct Checker<'a> {
     /// What is needed after this statement, until the `if` or `match` that is
     /// its whole value starts.
     value_needs: Option<BTreeSet<String>>,
+    /// What the exits of the block need, for a `try` that is the whole value.
+    around_value: liveness::Needs,
     /// False inside a cleanup that must finish without suspending.
     cleanup_suspends: bool,
     uses_cleanup: bool,
@@ -6753,6 +6797,7 @@ impl<'d> Checker<'d> {
             awaits_future: false,
             uses_cli: false,
             uses_channel_probe: false,
+            starts_channels: false,
             uses_nio: false,
             uses_files: false,
             uses_env: false,
@@ -6787,12 +6832,14 @@ impl<'d> Checker<'d> {
             member_suspends: None,
             loop_edges: Vec::new(),
             exceptional_ownership: Vec::new(),
+            given: Vec::new(),
             caught: Vec::new(),
             enclosing_loans: EnclosingLoans::default(),
             needs: Default::default(),
             arm_needs: Default::default(),
             handler_needs: Default::default(),
             value_needs: None,
+            around_value: liveness::Needs::default(),
             cleanup_suspends: true,
             uses_cleanup: false,
             in_cleanup: false,
@@ -6892,6 +6939,15 @@ impl<'d> Checker<'d> {
     }
     fn can_suspend(&self) -> bool {
         self.member_suspends.unwrap_or(self.signature.suspends)
+    }
+    /// Whether a task or an operation on a channel may start here. An ordinary
+    /// function starts it in the scope of its caller.
+    fn can_start(&self) -> bool {
+        let ordinary = self.signature.actor.is_none()
+            && !self.signature.routine
+            && self.signature.constructor.is_none()
+            && self.member_suspends.is_none();
+        (self.can_suspend() || ordinary) && self.state_guard.is_none()
     }
     fn coerce(&self, value: TypedValue, expected: Ty) -> Result<TypedValue, String> {
         if value.ty == expected {
@@ -7648,6 +7704,7 @@ impl<'d> Checker<'d> {
                     })
                     .collect(),
             ),
+            Expr::Try(attempt) => attempts::returned(attempt),
             _ => value.clone(),
         }
     }
@@ -8042,6 +8099,9 @@ impl<'d> Checker<'d> {
                 None => Ok(value),
             };
         }
+        if let Expr::Try(attempt) = expr {
+            return self.try_expression(scope, attempt, expected);
+        }
         if let Expr::Arm(before, arm) = expr {
             return self.value_arm_block(scope, before, arm, expected);
         }
@@ -8056,6 +8116,10 @@ impl<'d> Checker<'d> {
             if let (Ty::Row(row), Ty::Class(class)) = (value.ty, expected)
                 && row == class
             {
+                return Ok(value);
+            }
+            // Whoever asked decides whether the handle may stay here, as for a task.
+            if fresh_task_as_future(&value, expected) {
                 return Ok(value);
             }
             self.coerce(value, expected)
@@ -8634,6 +8698,7 @@ impl<'d> Checker<'d> {
                     | Expr::Choose(..)
                     | Expr::Match(..)
                     | Expr::Arm(..)
+                    | Expr::Try(..)
             ) {
                 audit.unsupported("expression outside bounded ownership observation");
             }
@@ -8680,7 +8745,7 @@ impl<'d> Checker<'d> {
             return Ok(value);
         }
         let result = match expr {
-            Expr::Match(..) | Expr::Arm(..) => {
+            Expr::Match(..) | Expr::Arm(..) | Expr::Try(..) => {
                 return self.expression_expected(scope, expr, None);
             }
             Expr::Type(_) | Expr::Generic(..) => {
@@ -8723,6 +8788,9 @@ impl<'d> Checker<'d> {
             Expr::ChannelNew(ty, capacity) => return self.cli_channel_new(scope, ty, capacity),
             Expr::TryChannelWrite(channel, value) => {
                 return self.cli_try_channel_write(scope, channel, value);
+            }
+            Expr::StartChannelWrite(channel, value) => {
+                return self.start_channel_write(scope, channel, value);
             }
             Expr::List(_) => return Err(error("a list literal needs a declared Array type here")),
             Expr::Function(syntax) => return self.lambda(scope, syntax, None),
@@ -9147,6 +9215,7 @@ impl<'d> Checker<'d> {
                 }
                 "readch" => return self.cli_read(scope, operand),
                 "try readch" => return self.cli_try_read(scope, operand),
+                "nb readch" => return self.start_channel_read(scope, operand),
                 "stop!" => return self.generic_stop(scope, operand),
                 "trap!" | "trap" | "trap!?" => {
                     let preserve = op == "trap!?";
@@ -11161,7 +11230,9 @@ impl<'d> Checker<'d> {
         let needs = self.needs.clone();
         let arms = std::mem::take(&mut self.arm_needs);
         let handler = std::mem::take(&mut self.handler_needs);
+        let around = self.around_value.clone();
         let checked = self.statements_in(scope, body);
+        self.around_value = around;
         if checked.is_err()
             && let Some(audit) = &mut self.audit
         {
@@ -11204,6 +11275,7 @@ impl<'d> Checker<'d> {
                     Stmt::Let(..)
                         | Stmt::If(..)
                         | Stmt::Return(..)
+                        | Stmt::Give(..)
                         | Stmt::Loop(..)
                         | Stmt::For(..)
                         | Stmt::ForEach(..)
@@ -12034,6 +12106,10 @@ impl<'d> Checker<'d> {
                     returned = yes_returns && no_returns;
                     result.push(Instruction::If(condition, yes, no));
                 }
+                Stmt::Give(value) => {
+                    let code = self.give(scope, value)?;
+                    result.push(code);
+                }
                 Stmt::Eval(value) => {
                     let value = self.expression(scope, value)?;
                     // A send or a reply is also written as a statement of its own.
@@ -12490,6 +12566,7 @@ fn checked_units(
     let mut awaits_future = false;
     let mut uses_cli = false;
     let mut uses_channel_probe = false;
+    let mut starts_channels = false;
     let mut uses_nio = false;
     let mut uses_files = false;
     let mut uses_env = false;
@@ -12548,7 +12625,7 @@ fn checked_units(
         functions[function_index] = Some(Function {
             routine: signature.routine,
             suspends: signature.suspends,
-            spawns_tasks: !checker.tasks.is_empty(),
+            spawns_tasks: !checker.tasks.is_empty() || checker.starts_channels,
             gives_task: false,
             actor: signature.actor.filter(|_| method_effects.is_none()),
             result: signature.result,
@@ -12565,6 +12642,7 @@ fn checked_units(
         awaits_future |= checker.awaits_future;
         uses_cli |= checker.uses_cli;
         uses_channel_probe |= checker.uses_channel_probe;
+        starts_channels |= checker.starts_channels;
         uses_nio |= checker.uses_nio;
         uses_files |= checker.uses_files;
         uses_env |= checker.uses_env;
@@ -12672,6 +12750,7 @@ fn checked_units(
         uses_http,
         uses_cli,
         uses_channel_probe,
+        starts_channels,
         uses_nio,
         uses_files,
         uses_env,

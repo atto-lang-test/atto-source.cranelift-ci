@@ -853,7 +853,7 @@ impl Checker<'_> {
             locals.push((local, *ty));
         }
         let (mut code, result) = inner.lambda_body(&mut inside, syntax, result)?;
-        let tasks = !inner.tasks.is_empty();
+        let tasks = !inner.tasks.is_empty() || inner.starts_channels;
         if inner.uses_http || !inner.serve_callbacks.is_empty() || (tasks && !syntax.suspends) {
             return Err(error(
                 "E_FUNCTION_TYPE: a function value cannot start tasks or serve requests yet",
@@ -1094,6 +1094,7 @@ impl Checker<'_> {
         self.uses_text |= inner.uses_text;
         self.uses_arrays |= inner.uses_arrays;
         self.uses_channel_probe |= inner.uses_channel_probe;
+        self.starts_channels |= inner.starts_channels;
         self.uses_cleanup |= inner.uses_cleanup;
         self.uses_nio |= inner.uses_nio;
         self.uses_files |= inner.uses_files;

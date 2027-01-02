@@ -153,6 +153,54 @@ pub fnc main(): int { return given(4) + given(5); }
 
 /// Each clause counts on its own. atto-source.rs has no second clause.
 #[test]
+fn a_try_value_counts_like_the_statement() {
+    let counts = counted(
+        "try-value",
+        "fnc checked(int x): int { if x < 0 { throw! Error(\"negative\"); } return x; }
+fnc value(int a): int {
+  val int r = try
+    checked(a);
+  catch (e)
+    7;
+  finally
+    checked(1);
+  end;
+  return r;
+}
+fnc statement(int a): int {
+  let mut r = 0;
+  do try
+    set r <- checked(a);
+  catch (e)
+    set r <- 7;
+  finally
+    checked(1);
+  end
+  return r;
+}
+pub fnc main(): int { return value(3) + value(-1) + statement(3) + statement(-1); }
+",
+    );
+    assert!(counts.starts_with("20\n"), "{counts}");
+    for wanted in [
+        "value/1/coverage/4 error 3:15 1",
+        "value/1/coverage/6 cleanup 3:15 2",
+        "value/1/site/1 region 4:5 2",
+        "value/1/site/2 region 6:5 1",
+        "value/1/site/3 region 8:5 2",
+        "statement/1/coverage/5 error 14:3 1",
+        "statement/1/coverage/7 cleanup 14:3 2",
+        "statement/1/site/2 region 15:5 2",
+        "statement/1/site/3 region 17:5 1",
+        "statement/1/site/4 region 19:5 2",
+    ] {
+        assert!(
+            counts.lines().any(|line| line == wanted),
+            "{wanted}\n{counts}"
+        );
+    }
+}
+#[test]
 fn every_catch_clause_has_a_counter() {
     let source = "define class Missing extends Error as pub val int id; end
 fnc find(int a): int {
