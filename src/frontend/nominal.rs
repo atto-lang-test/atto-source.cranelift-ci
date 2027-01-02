@@ -19,8 +19,8 @@ mod cli;
 #[path = "nominal_coverage.rs"]
 mod coverage;
 pub(crate) use coverage::{
-    CallTarget, CoverCall, CoverGuard, CoverSite, Inventory, actor_sites, entry_sites,
-    parse_covered, parse_linked, resolved_calls,
+    CallTarget, Called, CoverCall, CoverGuard, CoverSite, Inventory, Says, actor_sites,
+    entry_sites, named_values, parse_covered, parse_linked, resolved_calls,
 };
 pub(crate) use double::DoubleOp;
 #[path = "nominal_nio.rs"]
@@ -78,7 +78,7 @@ mod migration;
 mod names;
 #[path = "nominal_namespace.rs"]
 mod namespace;
-pub(crate) use names::{Flow, Place, Range, Use};
+pub(crate) use names::{CONSTANTS, Flow, FunctionValue, Place, Range, Use, WRITES};
 pub(crate) use namespace::{published_names, shared_names};
 #[path = "nominal_pair.rs"]
 mod pair;
@@ -1365,9 +1365,12 @@ impl Parser {
             } else {
                 None
             };
+            let (names, block) = (self.names_begin(), self.at);
+            self.names_task();
             self.need("{")?;
             let body = self.statements(&["}"], depth + 1)?;
             self.need("}")?;
+            self.names_state_end(names, Some(block));
             Expr::Task(result, body)
         } else if self.eat("try") {
             if self.eat("writech") {
@@ -2111,7 +2114,7 @@ impl Parser {
             {
                 let suspends = self.eat("susp");
                 self.need("defer")?;
-                let cleanup = self.deferred(suspends, depth)?;
+                let cleanup = self.deferred(suspends, head, depth)?;
                 // The cleanup covers everything after its registration, so a
                 // later `defer` nests inside and runs first.
                 let rest = self.statements(terminators, depth + 1)?;
@@ -2158,12 +2161,13 @@ impl Parser {
                 self.need("}")?;
                 let mut protected = None;
                 if self.peek() != "finally" {
-                    protected = Some(self.catches(guarded.clone(), depth)?);
+                    protected = Some(self.catches(guarded.clone(), head, depth)?);
                 }
                 if self.eat("finally") {
                     self.need("{")?;
-                    let body = self.statements(&["}"], depth + 1)?;
+                    let mut body = self.statements(&["}"], depth + 1)?;
                     self.need("}")?;
+                    self.cover_block("cleanup", head, &mut body);
                     Stmt::Protect(
                         protected.map_or(guarded, |statement| vec![statement]),
                         Cleanup {
@@ -2226,8 +2230,10 @@ impl Parser {
     }
     /// `defer statement;`, `defer { .. };`, `defer || -> { .. };` and the
     /// capturing `defer (|int x| -> || -> { .. })(value);`.
-    fn deferred(&mut self, suspends: bool, depth: usize) -> Result<Cleanup, String> {
+    fn deferred(&mut self, suspends: bool, head: usize, depth: usize) -> Result<Cleanup, String> {
+        let names = self.names_begin();
         let mut captures = Vec::new();
+        let mut captured = Vec::new();
         let factory = self.peek() == "(" && self.tokens.get(self.at + 1).is_some_and(|v| v == "|");
         if factory {
             self.need("(")?;
@@ -2237,7 +2243,10 @@ impl Parser {
                     self.need(",")?;
                 }
                 let ty = self.ty(0)?;
-                captures.push((self.name()?, ty));
+                let at = self.at;
+                let name = self.name()?;
+                captured.push(self.names_captured(at, &name));
+                captures.push((name, ty));
             }
             self.need("->")?;
         }
@@ -2264,13 +2273,18 @@ impl Parser {
                 end += 1;
             }
             let suspends = suspends || self.tokens[start..end].iter().any(|v| v == "await");
-            let mut body = Vec::new();
+            let enclosing = self.cover_current();
+            let mut body: Vec<_> = self.cover_statement(start).into_iter().collect();
             let expression = self.peek() != "set";
             body.push(if expression {
-                Stmt::Eval(self.expr(0, 0)?)
+                let value = self.expr(0, 0)?;
+                self.cover_expression(start);
+                Stmt::Eval(value)
             } else {
                 self.set_statement()?
             });
+            self.cover_resume(enclosing);
+            self.cover_block("cleanup", head, &mut body);
             self.need(";")?;
             return Ok(Cleanup {
                 captures: Vec::new(),
@@ -2280,8 +2294,10 @@ impl Parser {
             });
         }
         self.need("{")?;
-        let body = self.statements(&["}"], depth + 1)?;
+        let mut body = self.statements(&["}"], depth + 1)?;
         self.need("}")?;
+        self.names_end(names);
+        self.cover_block("cleanup", head, &mut body);
         let mut arguments = Vec::new();
         if factory {
             self.need(")")?;
@@ -2289,6 +2305,7 @@ impl Parser {
             if arguments.len() != captures.len() {
                 return Err(error("defer factory argument count"));
             }
+            self.names_capture(head, &captured);
         }
         self.need(";")?;
         Ok(Cleanup {
@@ -2540,6 +2557,7 @@ impl Parser {
         self.cover_end();
         body.splice(0..0, entry);
         if !type_parameters.is_empty() {
+            self.cover_generic();
             self.no_targets_since(targets)?;
         }
         Ok(RawFunction {
@@ -2564,6 +2582,9 @@ impl Parser {
         self.cover_type(Some(("class", &name)));
         let targets = self.targets.len();
         let type_parameters = self.type_parameters()?;
+        if !type_parameters.is_empty() {
+            self.cover_generic_owner();
+        }
         let extends = if self.eat("extends") {
             Some(self.ty(0)?)
         } else {
@@ -3254,7 +3275,9 @@ impl Parser {
                 } else if self.eat("type") {
                     aliases.push(self.type_alias("as", public)?);
                 } else if self.eat("const") {
-                    consts.push(self.constant(public)?);
+                    let constant = self.constant(public)?;
+                    self.names_constant(&constant.name);
+                    consts.push(constant);
                 } else if self.eat("enum") {
                     enums.push(self.enumeration(public)?);
                 } else if self.eat("interface") {
@@ -3303,6 +3326,7 @@ impl Parser {
                 };
                 let mut function = self.function(name, public, false, routine)?;
                 function.suspends = suspends;
+                generics::waits_with_sendable(&mut function)?;
                 self.cover_suspends(suspends);
                 functions.push(function);
             }
@@ -4203,6 +4227,9 @@ impl ArrayFreeTypes {
 pub(crate) struct Program {
     /// The types of the locals, by statement. Empty in an ordinary build.
     local_types: names::LocalTypes,
+    builtin_calls: names::BuiltinCalls,
+    function_values: names::FunctionValues,
+    other_constants: HashSet<String>,
     pub(crate) functions: Vec<Function>,
     pub(crate) array_free: ArrayFreeTypes,
     pub(crate) entry: usize,
@@ -4527,6 +4554,10 @@ struct Declarations {
     function_types: RefCell<Vec<function::FunctionType>>,
     /// Empty unless the index asks.
     local_types: RefCell<names::LocalTypes>,
+    builtin_calls: RefCell<names::BuiltinCalls>,
+    function_values: RefCell<names::FunctionValues>,
+    /// The constants that are used, as they are written.
+    constants: HashSet<String>,
     result_types: RefCell<Vec<(Ty, Ty)>>,
     future_types: RefCell<Vec<Ty>>,
     union_types: RefCell<Vec<Vec<Ty>>>,
@@ -5631,7 +5662,7 @@ impl Declarations {
         found: Rc<RefCell<inference::Answers>>,
     ) -> Result<Self, String> {
         alias::expand(&mut units)?;
-        constant::expand(&mut units)?;
+        let constants = constant::expand(&mut units)?;
         let templates = generics::expand(&mut units, answers)?;
         targets::add_builder_classes(&mut units);
         inverted::add_store_classes(&mut units);
@@ -5657,6 +5688,9 @@ impl Declarations {
             option_types: RefCell::new(Vec::new()),
             function_types: RefCell::new(Vec::new()),
             local_types: RefCell::default(),
+            builtin_calls: RefCell::default(),
+            function_values: RefCell::default(),
+            constants,
             result_types: RefCell::new(Vec::new()),
             future_types: RefCell::new(Vec::new()),
             union_types: RefCell::new(Vec::new()),
@@ -6640,6 +6674,8 @@ struct Checker<'a> {
     inferring: bool,
     /// The statement being checked, if the source has a plan.
     site: Option<u32>,
+    /// What is known about the call that is being checked.
+    calling: names::Calling,
 }
 /// The loans of the calls that are being written: reads, reads of fields and
 /// exclusive ones.
@@ -6753,6 +6789,7 @@ impl<'d> Checker<'d> {
             owned_parameters: HashSet::new(),
             inferring: false,
             site: None,
+            calling: names::Calling::default(),
         }
     }
     /// Check one callable from its formals to its last statement.
@@ -7354,6 +7391,7 @@ impl<'d> Checker<'d> {
                 let [message] = args.as_slice() else {
                     return Err(error("Error requires one message"));
                 };
+                self.note_builtin("Error/1", "Error.constructor");
                 self.uses_text = true;
                 let message = self.expression(scope, message)?.expect(Ty::Text, false)?;
                 return Ok(Value::Product(ERROR_SCHEMA, vec![Value::Int(0), message]));
@@ -7698,6 +7736,7 @@ impl<'d> Checker<'d> {
         if value.root.is_none() && value.access != Access::Own {
             return Err(error("exclusive loan has unresolved origin"));
         }
+        self.calling.writes(&value);
         if let Some(root) = value.root {
             if previous_reads.contains(&root)
                 || self
@@ -7889,6 +7928,7 @@ impl<'d> Checker<'d> {
             let [payload] = args.as_slice() else {
                 return Err(error("sum constructor arity"));
             };
+            self.note_builtin(&format!("{variant}/1"), variant);
             let (ty, tag, payload) = if variant == "Some" {
                 let (ty, payload) = match expected {
                     Some(ty @ Ty::Option(_)) => {
@@ -8639,6 +8679,7 @@ impl<'d> Checker<'d> {
             }
             Expr::Member(receiver, name) => {
                 if let Some(value) = self.named_lifetime_projection(scope, receiver, name)? {
+                    self.note_property(None, name);
                     return Ok(value);
                 }
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "stdio")
@@ -8673,15 +8714,19 @@ impl<'d> Checker<'d> {
                     return self.enum_case_member(id, ordinal, &binding, name);
                 }
                 if let Some(value) = self.pipe_mail_member(scope, receiver, name, false)? {
+                    self.note_property(None, name);
                     return Ok(value);
                 }
                 if let Some(value) = self.old_state(receiver, name)? {
+                    self.note_property(None, name);
                     return Ok(value);
                 }
                 if let Some(value) = self.mail_member(scope, receiver, name, false)? {
+                    self.note_property(None, name);
                     return Ok(value);
                 }
                 if let Some((index, ty, mutable)) = self.state_member(receiver, name)? {
+                    self.note_property(None, name);
                     if self
                         .signature
                         .actor
@@ -8741,6 +8786,7 @@ impl<'d> Checker<'d> {
                 } else {
                     self.expression(scope, receiver)?
                 };
+                self.note_property(Some(receiver.ty), name);
                 if self.extension(receiver.ty, name).is_some() {
                     return Err(error(format!(
                         "E_UNSUPPORTED: an extension is not a value; call {name}(...) or write a lambda"
@@ -8857,12 +8903,15 @@ impl<'d> Checker<'d> {
             }
             Expr::IsError(name, ty) => self.is_error(scope, name, ty)?,
             Expr::Caught(name, ty) => self.caught(scope, name, ty.as_ref())?,
-            Expr::New(ty, arguments) => {
-                let ty = self.declarations.resolve_type(self.signature.unit, ty)?;
+            Expr::New(written, arguments) => {
+                let ty = self
+                    .declarations
+                    .resolve_type(self.signature.unit, written)?;
                 if matches!(ty, Ty::Array(_)) {
                     if !arguments.is_empty() {
                         return Err(error("Array constructor requires no arguments"));
                     }
+                    self.note_builtin("Array.constructor/0", "Array.constructor");
                     self.uses_arrays = true;
                     return Ok(TypedValue::owned(ty, Value::ArrayNew(Vec::new())));
                 }
@@ -8870,6 +8919,7 @@ impl<'d> Checker<'d> {
                     let [message] = arguments.as_slice() else {
                         return Err(error("Error constructor requires one String"));
                     };
+                    self.note_builtin("Error.constructor/1", "Error.constructor");
                     let message = self.expression(scope, message)?.expect(Ty::Text, false)?;
                     return Ok(TypedValue::owned(
                         ty,
@@ -8877,7 +8927,9 @@ impl<'d> Checker<'d> {
                     ));
                 }
                 if let Ty::ErrorClass(class) = ty {
-                    return self.new_error(scope, class, arguments);
+                    let value = self.new_error(scope, class, arguments)?;
+                    self.note_built(written, ty, self.error_fields(class, arguments.len()));
+                    return Ok(value);
                 }
                 let Ty::Class(class) = ty else {
                     return Err(error("new requires nominal class"));
@@ -8918,6 +8970,9 @@ impl<'d> Checker<'d> {
                 if arguments.len() != expected {
                     return Err(error("constructor arity mismatch"));
                 }
+                let given = fields.iter().filter(|field| field.init.is_none());
+                let given = given.map(|field| Some(field.name.clone())).collect();
+                self.note_built(written, ty, given);
                 let mut actuals = arguments.iter();
                 let mut values = Vec::new();
                 let mutable_mask = fields
@@ -9498,6 +9553,21 @@ impl<'d> Checker<'d> {
         args: &[Expr],
         immediately_awaited: bool,
     ) -> Result<TypedValue, String> {
+        let outer = std::mem::take(&mut self.calling);
+        let value = self.checked_call(scope, callee, args, immediately_awaited);
+        let found = std::mem::replace(&mut self.calling, outer);
+        if value.is_ok() {
+            self.note_call(callee, args.len(), found);
+        }
+        value
+    }
+    fn checked_call(
+        &mut self,
+        scope: &mut Scope,
+        callee: &Expr,
+        args: &[Expr],
+        immediately_awaited: bool,
+    ) -> Result<TypedValue, String> {
         let unit = self.signature.unit;
         // Resolve the family before free functions or builtins. A lexical callable
         // wins, while another local of that name prevents implicit receiver lookup.
@@ -9582,12 +9652,15 @@ impl<'d> Checker<'d> {
             return self.actor_member_call(scope, name, args);
         }
         if let Some(value) = self.nio_global(scope, callee, args)? {
+            self.builtin_as_written(callee);
             return Ok(value);
         }
         if let Some(value) = self.thread_global(scope, callee, args)? {
+            self.builtin_as_written(callee);
             return Ok(value);
         }
         if let Some(value) = self.cli_global(scope, callee, args)? {
+            self.builtin_as_written(callee);
             return Ok(value);
         }
         if matches!(callee, Expr::Name(name) if name == "tuple")
@@ -9596,6 +9669,7 @@ impl<'d> Checker<'d> {
             if args.is_empty() || args.len() > MAX_FIELDS {
                 return Err(error("native Copy tuple arity"));
             }
+            self.builtin_as_written(callee);
             let mut values = Vec::new();
             let mut element = None;
             for arg in args {
@@ -9625,6 +9699,7 @@ impl<'d> Checker<'d> {
             if args.len() != 1 {
                 return Err(error("to_string arity"));
             }
+            self.builtin_as_written(callee);
             let value = self.expression(scope, &args[0])?;
             if value.ty == Ty::Text {
                 return Ok(value);
@@ -9657,6 +9732,7 @@ impl<'d> Checker<'d> {
                     if !args.is_empty() || self.state_guard.is_some() {
                         return Err(error("process prelude arity or critical state loan"));
                     }
+                    self.builtin_as_written(callee);
                     let (op, ty) = match name.as_str() {
                         "unique_id" => (ProcessOp::UniqueId, Ty::Text),
                         "monotonic_ns" => (ProcessOp::MonotonicNs, Ty::Int),
@@ -9672,6 +9748,7 @@ impl<'d> Checker<'d> {
                     return self.http_client_global(scope, name, args);
                 }
                 if self.builtin_integer(receiver) && !scope.contains_key("Integer") {
+                    self.builtin_as_written(callee);
                     let op = match name.as_str() {
                         "div_trunc" => Binary::Div,
                         "rem" => Binary::Rem,
@@ -9711,6 +9788,7 @@ impl<'d> Checker<'d> {
                     let [arg] = args else {
                         return Err(error("stdio output arity"));
                     };
+                    self.builtin_as_written(callee);
                     let value = self.expression(scope, arg)?;
                     if !matches!(value.ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Text) {
                         return Err(error("unsupported stdio output value"));
@@ -9729,6 +9807,7 @@ impl<'d> Checker<'d> {
                     let [points] = args else {
                         return Err(error("String.from_codepoints arity"));
                     };
+                    self.builtin_as_written(callee);
                     let points_ty = self.declarations.array_type(Ty::Int);
                     let points = self.expression(scope, points)?.expect(points_ty, false)?;
                     let result = self.declarations.result_type(Ty::Text, Ty::Error);
@@ -9746,6 +9825,7 @@ impl<'d> Checker<'d> {
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "Array")
                     && name == "of"
                 {
+                    self.builtin_as_written(callee);
                     let mut values = Vec::new();
                     let mut element = None;
                     for arg in args {
@@ -9827,6 +9907,7 @@ impl<'d> Checker<'d> {
                             immediately_awaited,
                         );
                     }
+                    self.builtin_method(&receiver, name);
                     if receiver.ty.thread_receiver() {
                         return self.thread_method(receiver, name, args);
                     }
@@ -9902,15 +9983,13 @@ impl<'d> Checker<'d> {
                         return self.cli_channel_close(receiver, args);
                     }
                     if let Some(schema) = Declarations::sum_schema(receiver.ty) {
-                        if name == "unwrap_or" && matches!(receiver.ty, Ty::Option(_)) {
+                        if name == "unwrap_or" {
                             let [fallback] = args else {
-                                return Err(error("Option.unwrap_or arity"));
+                                return Err(error("unwrap_or needs one fallback value"));
                             };
                             let payload = self.declarations.sum_payload(receiver.ty, true)?;
                             if payload.owner() {
-                                return Err(error(
-                                    "Option.unwrap_or currently requires Copy payload",
-                                ));
+                                return Err(error("unwrap_or currently requires Copy payload"));
                             }
                             let fallback = self
                                 .expression_expected(scope, fallback, Some(payload))?
@@ -10261,11 +10340,17 @@ impl<'d> Checker<'d> {
         immediately_awaited: bool,
     ) -> Result<TypedValue, String> {
         let signature = &self.declarations.functions[index];
+        self.builtin_function(signature);
         if let Some(contract) = &signature.named_lifetime {
             return self.returned_loan_call(scope, index, args, signature, contract);
         }
         if signature.suspends && self.state_guard.is_some() {
             return Err(error("suspending helper in state guard"));
+        }
+        if signature.suspends
+            && let Some(class) = signature.owner
+        {
+            self.declarations.class_goes_to_tasks(class, &signature.name)?;
         }
         // The receiver, then the arguments. A named argument is looked up again
         // later, and only a synchronous call admits one.
@@ -11744,9 +11829,13 @@ impl<'d> Checker<'d> {
                 }
                 Stmt::Eval(value) => {
                     let value = self.expression(scope, value)?;
+                    // A send or a reply is also written as a statement of its own.
+                    let sent = [(Ty::SendAck, Ty::SendError), (Ty::Void, Ty::ReplyError)]
+                        .into_iter()
+                        .any(|(ok, failed)| value.ty == self.declarations.result_type(ok, failed));
                     // The answer to a send has no name and holds no loan.
                     if value.ty.owner()
-                        && value.ty != self.declarations.result_type(Ty::SendAck, Ty::SendError)
+                        && !sent
                         && let Some(audit) = &mut self.audit
                     {
                         audit.unsupported(
@@ -11764,6 +11853,13 @@ impl<'d> Checker<'d> {
                     }
                     if let Some(unused) = self.declarations.must_use(value.ty) {
                         return Err(error(format!("{unused} or transferred")));
+                    }
+                    // An error that nobody looks at is a bug (atto-spec
+                    // pipeline-effect-proof-v1, "Static must-handle policy").
+                    if matches!(value.ty, Ty::Result(_)) && !sent {
+                        return Err(error(
+                            "E_UNUSED: a Result must be used: match it, return it, or call unwrap or is_err",
+                        ));
                     }
                     if matches!(value.ty, Ty::TaskFuture(_)) {
                         self.uses_nio = true;
@@ -12138,7 +12234,7 @@ fn checked_units(
     if let Some(report) = &mut report {
         report.rows.clear();
     }
-    let declarations = Declarations::build(units, answers, found)?;
+    let mut declarations = Declarations::build(units, answers, found)?;
     // Reading bodies for their loans also reads methods that nothing calls.
     declarations.found.borrow_mut().clear();
     let entry = if library_module {
@@ -12366,6 +12462,9 @@ fn checked_units(
     let threads = declarations.thread_entries.take();
     Ok(entry.map(|entry| Program {
         local_types: declarations.local_types.take(),
+        builtin_calls: declarations.builtin_calls.take(),
+        function_values: declarations.function_values.take(),
+        other_constants: std::mem::take(&mut declarations.constants),
         mail_actors,
         actor_interfaces,
         widths,
@@ -13331,6 +13430,26 @@ pub fnc main(): int { return 0; }";
             [0, 1].map(|case| program.widths.part(schema, case)),
             [(2, 1), (1, 1)]
         );
+    }
+
+    #[test]
+    fn the_words_of_an_array_and_of_its_elements() {
+        let source = "define class Row as pub val int at; pub val String name; end
+fnc rows(): Array<Row> { let Array<Row> rows = []; return rows; }
+fnc found(): Result<Array<int>, String> { return Err(\"\"); }
+pub fnc main(): int { return 0; }";
+        let program = parse(source, &[]).unwrap();
+        let widths = &program.widths;
+        let (rows, found) = (program.functions[0].result, program.functions[1].result);
+        assert_eq!(widths.element(rows), Some([Ty::Int, Ty::Text].as_slice()));
+        // An array and a string have no word in common.
+        let [Ty::Int, numbers @ Ty::Array(_), Ty::Text] = widths.words(found)[..] else {
+            panic!("{:?}", widths.words(found));
+        };
+        assert_eq!(widths.element(numbers), Some([Ty::Int].as_slice()));
+        assert_eq!(widths.element(Ty::Int), None);
+        let schema = Declarations::sum_schema(found).unwrap();
+        assert_eq!(widths.word_of_schema(schema, 1), Some(numbers));
     }
 
     #[test]
