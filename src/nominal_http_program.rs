@@ -1489,6 +1489,9 @@ impl RootLower<'_, '_, '_> {
                     (files.write_text, files.write_text_result, false)
                 }
             }
+            NioOp::DurableCall => {
+                return Err("E_EVENT_SOURCED_CALL: this compiler cannot call event-sourced actors from Atto code yet".into());
+            }
             NioOp::Split => return Err("E_NIO_SPLIT_IS_SYNCHRONOUS".into()),
         };
         let status = call(self.lower.builder, begin, &values);

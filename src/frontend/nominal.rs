@@ -1240,7 +1240,8 @@ impl Parser {
                     if values.len() > MAX_ARGUMENTS {
                         return Err(error("list element limit"));
                     }
-                    if !self.eat(",") {
+                    // A comma can follow the last element too.
+                    if !self.eat(",") || self.peek() == "]" {
                         break;
                     }
                 }
@@ -4066,6 +4067,7 @@ pub(crate) struct Program {
     pub(crate) uses_channel_probe: bool,
     pub(crate) uses_nio: bool,
     pub(crate) uses_files: bool,
+    pub(crate) uses_durable_calls: bool,
     pub(crate) uses_cleanup: bool,
     pub(crate) uses_pop: bool,
     pub(crate) uses_codepoints: bool,
@@ -6363,6 +6365,7 @@ struct Checker<'a> {
     uses_channel_probe: bool,
     uses_nio: bool,
     uses_files: bool,
+    uses_durable_calls: bool,
     tail_initial_reads: usize,
     channel_reads: usize,
     tasks: Vec<TaskSignature>,
@@ -6489,6 +6492,7 @@ impl<'d> Checker<'d> {
             uses_channel_probe: false,
             uses_nio: false,
             uses_files: false,
+            uses_durable_calls: false,
             tail_initial_reads: 0,
             channel_reads: 0,
             tasks: Vec::new(),
@@ -11858,6 +11862,7 @@ fn checked_units(
     let mut uses_channel_probe = false;
     let mut uses_nio = false;
     let mut uses_files = false;
+    let mut uses_durable_calls = false;
     let mut uses_cleanup = false;
     let mut tasks = Vec::new();
     let mut lambdas = Vec::new();
@@ -11948,6 +11953,7 @@ fn checked_units(
         uses_channel_probe |= checker.uses_channel_probe;
         uses_nio |= checker.uses_nio;
         uses_files |= checker.uses_files;
+        uses_durable_calls |= checker.uses_durable_calls;
         uses_cleanup |= checker.uses_cleanup;
         tasks.extend(checker.tasks);
         lambdas.extend(checker.lambdas);
@@ -12045,6 +12051,7 @@ fn checked_units(
         uses_channel_probe,
         uses_nio,
         uses_files,
+        uses_durable_calls,
         uses_cleanup,
         uses_pop,
         uses_codepoints,

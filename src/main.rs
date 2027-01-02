@@ -14,6 +14,7 @@ mod counted_static_ready;
 mod counter;
 mod coverage_v1;
 pub mod critical_gate;
+mod event_sourced_calls;
 mod event_sourced_native;
 mod event_sourced_reader;
 mod frontend;
