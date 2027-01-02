@@ -1086,10 +1086,12 @@ impl Parser {
             loop {
                 let mut label = None;
                 let mut start = self.at;
-                if self
-                    .tokens
-                    .get(self.at + 1)
-                    .is_some_and(|token| token == ":" || token == "=")
+                // `|| : int -> 1` has no parameters and is not an argument called `||`.
+                if !self.at_lambda()
+                    && self
+                        .tokens
+                        .get(self.at + 1)
+                        .is_some_and(|token| token == ":" || token == "=")
                 {
                     let name = self.name()?;
                     if !self.eat(":") {
@@ -6540,6 +6542,8 @@ struct Checker<'a> {
     task_base: usize,
     capture_limit: Option<usize>,
     external_reads: HashSet<usize>,
+    /// Variables of the function value being checked that live in its record.
+    kept_variables: HashSet<usize>,
     /// The lambda that is checked next is only lent to a call.
     lends_lambda: bool,
     uses_pop: bool,
@@ -6668,6 +6672,7 @@ impl<'d> Checker<'d> {
             task_base: 0,
             capture_limit: None,
             external_reads: HashSet::new(),
+            kept_variables: HashSet::new(),
             lends_lambda: false,
             uses_pop: false,
             uses_codepoints: false,
