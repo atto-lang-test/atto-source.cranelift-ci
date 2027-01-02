@@ -95,7 +95,7 @@ pub(crate) use generic_actor::{
 };
 pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA, STATE_TEXT_ARRAY};
 #[allow(unused_imports)] // used by the CLI, not the library build
-pub(crate) use messages::actor_messages;
+pub(crate) use messages::{actor_messages, actor_outside};
 pub(crate) use migration::{MailDefault, MailField};
 pub(crate) use stream::StreamStage;
 
