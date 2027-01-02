@@ -1,8 +1,8 @@
 {
   "version": 1,
   "upstream": {
-    "commit": "6492ec90c81d7af5fb33eb3da6460babf74398d2",
-    "tree": "0ce72fa9dc3f1c9dd283df662e9d0052f641b663"
+    "commit": "9b7a518800fd20d48d3270130bf2cfca56fb97a2",
+    "tree": "3a296fcd60ed81052b0ad94911580f468e9dcba3"
   },
   "units": [
     {
@@ -98,8 +98,8 @@
     {
       "source": "stdlib/alloc/byte_region.atto",
       "output": "stdlib/alloc/byte_region.atto",
-      "source_sha256": "b6d8f6dc4c082ab853d377f9e552aaf853661b3637e8d6ac83fa42061e528da7",
-      "output_sha256": "b6d8f6dc4c082ab853d377f9e552aaf853661b3637e8d6ac83fa42061e528da7"
+      "source_sha256": "d24ad4e1ac102194962d9410100be4074c87bd3de07d57703ef7d1afe7c2d0b3",
+      "output_sha256": "d24ad4e1ac102194962d9410100be4074c87bd3de07d57703ef7d1afe7c2d0b3"
     },
     {
       "source": "stdlib/alloc/callable.atto",
@@ -308,8 +308,8 @@
     {
       "source": "stdlib/alloc/string_builder.atto",
       "output": "stdlib/alloc/string_builder.atto",
-      "source_sha256": "0fc9d6f4ffcda865db84e7da0f448773918a4e064fede211ad8e880dc7e20dba",
-      "output_sha256": "0fc9d6f4ffcda865db84e7da0f448773918a4e064fede211ad8e880dc7e20dba"
+      "source_sha256": "c4836773a6b610045f4de93ff37587917d87a88cd3f0c98d4baba6dcc7e2a488",
+      "output_sha256": "c4836773a6b610045f4de93ff37587917d87a88cd3f0c98d4baba6dcc7e2a488"
     },
     {
       "source": "stdlib/alloc/string_methods.atto",
@@ -494,8 +494,8 @@
     {
       "source": "stdlib/core/deploy_upgrade.atto",
       "output": "stdlib/core/deploy_upgrade.atto",
-      "source_sha256": "69a80cea57639ef3d6118a88a9f8a8c49531df3bfd62f9b331727a0222d9ca52",
-      "output_sha256": "69a80cea57639ef3d6118a88a9f8a8c49531df3bfd62f9b331727a0222d9ca52"
+      "source_sha256": "efc45fbe3dbed9b0d735858a0ccab5b5d5738cad50baffe65873f88e625de513",
+      "output_sha256": "efc45fbe3dbed9b0d735858a0ccab5b5d5738cad50baffe65873f88e625de513"
     },
     {
       "source": "stdlib/core/distributed/delivery.atto",
