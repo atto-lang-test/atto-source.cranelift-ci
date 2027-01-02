@@ -21,7 +21,7 @@ impl Audit {
         if self.cells.is_empty() || self.unavailable.is_some() {
             return;
         }
-        let order = self.from_entry();
+        let order = self.reachable_in_order();
         let mut before = vec![Vec::new(); self.blocks.len()];
         for &id in &order {
             for &next in &self.blocks[id].successors {
@@ -55,7 +55,7 @@ impl Audit {
     }
     /// The blocks that a path from the start reaches. Each comes after the ones
     /// that lead to it, except over the edge back of a loop.
-    fn from_entry(&self) -> Vec<usize> {
+    fn reachable_in_order(&self) -> Vec<usize> {
         let (mut order, mut seen) = (Vec::new(), HashSet::from([0]));
         let mut stack = vec![(0, 0)];
         while let Some((id, at)) = stack.pop() {
