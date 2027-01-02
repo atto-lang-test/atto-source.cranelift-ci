@@ -5,7 +5,7 @@ define class Box as
   pub fnc open(mut self)(): Future<int> {
     val whole = take! self.inside;
     set self.inside <- None;
-    return whole.unwrap();
+    return (take! whole).unwrap();
   }
 end
 fnc start(): Future<int> { return task { await sleep(1ms); return 42; }; }

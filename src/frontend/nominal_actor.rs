@@ -127,7 +127,9 @@ impl Declarations {
                 for field in fields {
                     let inner = self.task_value_layout(field)?;
                     let (nodes, steps) = (layout.nodes.len() as u64, layout.edges.len() as u64);
-                    layout.edges.extend(inner.edges.iter().map(|edge| edge + nodes));
+                    layout
+                        .edges
+                        .extend(inner.edges.iter().map(|edge| edge + nodes));
                     layout.nodes.extend(inner.nodes.into_iter().map(|mut node| {
                         node.child_begin += steps;
                         node
@@ -889,7 +891,10 @@ impl Checker<'_> {
         channel: &str,
     ) -> Result<Instruction, String> {
         let read = Expr::Prefix("try readch".into(), Box::new(Expr::Name(channel.into())));
-        let first = Expr::Call(Box::new(Expr::Member(Box::new(read), "unwrap".into())), vec![]);
+        let first = Expr::Call(
+            Box::new(Expr::Member(Box::new(read), "unwrap".into())),
+            vec![],
+        );
         let value = self.expression(scope, &first)?;
         let local = self.bind(
             scope,
@@ -1137,33 +1142,33 @@ impl Checker<'_> {
             unreachable!()
         };
         let started = if v3 {
-                Value::TaskSpawnV3(
-                    index,
-                    layout,
-                    actor_mask,
-                    text_mask,
-                    channel_mask,
-                    nio_masks,
-                    indexes.into_iter().map(Value::Local).collect(),
-                )
-            } else if v2 {
-                Value::TaskSpawnV2(
-                    index,
-                    layout,
-                    actor_mask,
-                    text_mask,
-                    channel_mask,
-                    indexes.into_iter().map(Value::Local).collect(),
-                )
-            } else {
-                Value::TaskSpawn(
-                    index,
-                    shape.unwrap(),
-                    actor_mask,
-                    text_mask,
-                    indexes.into_iter().map(Value::Local).collect(),
-                )
-            };
+            Value::TaskSpawnV3(
+                index,
+                layout,
+                actor_mask,
+                text_mask,
+                channel_mask,
+                nio_masks,
+                indexes.into_iter().map(Value::Local).collect(),
+            )
+        } else if v2 {
+            Value::TaskSpawnV2(
+                index,
+                layout,
+                actor_mask,
+                text_mask,
+                channel_mask,
+                indexes.into_iter().map(Value::Local).collect(),
+            )
+        } else {
+            Value::TaskSpawn(
+                index,
+                shape.unwrap(),
+                actor_mask,
+                text_mask,
+                indexes.into_iter().map(Value::Local).collect(),
+            )
+        };
         let started = if before.is_empty() {
             started
         } else {

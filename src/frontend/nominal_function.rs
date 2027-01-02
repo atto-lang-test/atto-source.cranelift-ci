@@ -1128,12 +1128,9 @@ impl Checker<'_> {
             })
             .collect();
         body.extend(code);
-        let own = self.declarations.function_type_of(
-            syntax.worker,
-            syntax.suspends,
-            params,
-            result,
-        );
+        let own =
+            self.declarations
+                .function_type_of(syntax.worker, syntax.suspends, params, result);
         let (Ty::Function(ty) | Ty::Worker(ty)) = own else {
             unreachable!()
         };

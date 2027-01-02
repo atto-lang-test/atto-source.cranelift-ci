@@ -1,4 +1,6 @@
-// a stored task fails unheard; 42 = nothing happens
+// exit: 1
+// says: a task that nobody awaited failed: unheard
+// A stored task that fails is not forgotten.
 fnc later(Channel<int> out, int n, int ms): Future<int> { return task { await sleep(ms); writech out, n; return n; }; }
 fnc bad(): Future<int> { return task { await sleep(5); throw new Error("unheard"); }; }
 define class Bag as

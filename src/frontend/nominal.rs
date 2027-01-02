@@ -5023,7 +5023,10 @@ impl Declarations {
             }
         }
         if !ty.args.is_empty() {
-            return Err(error(format!("E_TYPE: the compiler cannot build {} with type arguments here", ty.name.join("."))));
+            return Err(error(format!(
+                "E_TYPE: the compiler cannot build {} with type arguments here",
+                ty.name.join(".")
+            )));
         }
         // A resolved type argument was checked where it was written.
         let mut unit = unit;
