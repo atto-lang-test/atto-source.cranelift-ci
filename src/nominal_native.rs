@@ -31,7 +31,7 @@ mod cli;
 use cli::CliImports;
 #[path = "nominal_nio_native.rs"]
 mod nio;
-use nio::NioImports;
+use nio::{FileImports, NioImports};
 #[path = "nominal_actor_native.rs"]
 mod generic_actor;
 #[path = "nominal_thread_native.rs"]
@@ -42,7 +42,12 @@ mod actor_v2;
 use crate::nominal_frontend::ActorValueLayout;
 #[path = "nominal_control_native.rs"]
 mod control;
-use control::Control;
+use control::{Control, Reason};
+#[path = "nominal_actor_code.rs"]
+mod actor_code;
+#[cfg(test)]
+#[path = "nominal_actor_code_test.rs"]
+mod actor_code_test;
 #[path = "nominal_mail_native.rs"]
 mod mail;
 #[path = "nominal_mail_schema_native.rs"]
@@ -225,6 +230,7 @@ struct Imports<T> {
     pipe: Option<PipeImports<T>>,
     channel_probe: Option<ChannelProbeImports<T>>,
     nio: Option<NioImports<T>>,
+    files: Option<FileImports<T>>,
     mail: Option<MailImports<T>>,
 }
 impl Imports<FuncId> {
@@ -321,6 +327,10 @@ impl Imports<FuncId> {
         let nio = program
             .uses_nio
             .then(|| NioImports::declare(module))
+            .transpose()?;
+        let files = program
+            .uses_files
+            .then(|| FileImports::declare(module))
             .transpose()?;
         let mail = (!program.mail_actors.is_empty())
             .then(|| MailImports::declare(module, program))
@@ -455,6 +465,7 @@ impl Imports<FuncId> {
             pipe,
             channel_probe,
             nio,
+            files,
             mail,
         })
     }
@@ -476,6 +487,10 @@ impl Imports<FuncId> {
             .channel_probe
             .map(|probe| probe.references(module, ctx));
         let nio = self.nio.as_ref().map(|nio| nio.references(module, ctx));
+        let files = self
+            .files
+            .as_ref()
+            .map(|files| files.references(module, ctx));
         let mail = self.mail.map(|mail| mail.references(module, ctx));
         let mut reference = |id| module.declare_func_in_func(id, &mut ctx.func);
         Imports {
@@ -487,6 +502,7 @@ impl Imports<FuncId> {
             pipe,
             channel_probe,
             nio,
+            files,
             mail,
             begin: reference(self.begin),
             end: reference(self.end),
@@ -589,6 +605,8 @@ fn tail_output(function: &Function) -> Option<PreparedOutput> {
 
 struct FunctionGraph<'a> {
     program: &'a Program,
+    /// The functions that each function calls itself.
+    edges: &'a [Vec<usize>],
     lifetimes: &'a array_lifetime::ArrayLifetimes,
     handles: &'a array_lifetime::ArrayLifetimes,
     ids: &'a [Option<FuncId>],
@@ -738,8 +756,8 @@ enum Counters<'a, T> {
     /// Three call counters for each row, and the row of each function. A
     /// function only sees its own row.
     Calls(T, &'a [Option<u32>]),
-    /// No counters: spawns and sends name their statement. The digest of the
-    /// list of statements, and the row of each site in it.
+    /// No counters: spawns, sends and failures name their statement. The digest
+    /// of the list of statements, and the row of each site in it.
     Sites(T, &'a [Option<u32>]),
 }
 /// One past the largest count of a profiler row, so that it means "more".
@@ -776,6 +794,7 @@ struct Lower<'a, 'b> {
     array_frame: Option<ArrayFrame<'a>>,
     actor_heap: Option<[Value; 3]>,
     counters: Counters<'a, cranelift_codegen::ir::GlobalValue>,
+    statement: control::Statement,
     depth: Value,
     breaks: Vec<Block>,
     continues: Vec<Block>,
@@ -1014,7 +1033,8 @@ impl Lower<'_, '_> {
         ));
         let address = self.builder.ins().stack_addr(I64, slot, 0);
         let admitted = call(self.builder, arrays.get, &[region, token, index, address]);
-        one_guard(self.builder, admitted, self.fail);
+        let admitted = self.builder.ins().icmp_imm_s(IntCC::NotEqual, admitted, 0);
+        self.check(admitted, Reason::OutOfBounds);
         Ok(self
             .builder
             .ins()
@@ -1054,7 +1074,7 @@ impl Lower<'_, '_> {
             .builder
             .ins()
             .icmp(IntCC::UnsignedLessThan, index, length);
-        guard(self.builder, inside, self.fail);
+        self.check(inside, Reason::OutOfBounds);
         let flags = self.apart(Apart::Views);
         let elements = self.builder.ins().load(I64, flags, view, VIEW_ELEMENTS);
         let offset = self.builder.ins().ishl_imm_s(index, 3);
@@ -1160,6 +1180,11 @@ impl Lower<'_, '_> {
         value: Value,
     ) -> Result<Value, String> {
         if self.imports.http.is_some() {
+            // Only a failed `expect` writes to stderr from here. An HTTP
+            // program shows no text for a panic, so it goes without.
+            if stderr {
+                return Ok(constant(self.builder, 0));
+            }
             return Err("E_HTTP_STDIO_CONTINUATION_UNIMPLEMENTED".into());
         }
         let fd = if stderr { 2 } else { 1 };
@@ -1348,9 +1373,10 @@ impl Lower<'_, '_> {
                     }
                     Binary::Double(op) => self.double(*op, lhs, rhs),
                     Binary::BitAnd => self.builder.ins().band(lhs, rhs),
+                    Binary::BitOr => self.builder.ins().bor(lhs, rhs),
                     Binary::BitXor => self.builder.ins().bxor(lhs, rhs),
                     Binary::Rem | Binary::Mod => {
-                        one_guard(self.builder, rhs, self.fail);
+                        self.fault_unless(rhs, control::ZERO_DIVISOR);
                         // MIN rem -1 is 0, but a native remainder may trap on
                         // it. Every value rem 1 is 0 too, so divide by 1.
                         let negative_one = self.builder.ins().icmp_imm_s(IntCC::Equal, rhs, -1);
@@ -1573,7 +1599,7 @@ impl Lower<'_, '_> {
                     self.builder
                         .ins()
                         .icmp_imm_s(IntCC::UnsignedLessThan, index, *count as i64);
-                guard(self.builder, in_bounds, self.fail);
+                self.check(in_bounds, Reason::OutOfBounds);
                 let schema = constant(self.builder, *schema);
                 let count = constant(self.builder, *count as i64);
                 let checked = call(
@@ -1689,7 +1715,7 @@ impl Lower<'_, '_> {
                     .builder
                     .ins()
                     .icmp(IntCC::UnsignedLessThan, index, count);
-                guard(self.builder, valid, self.fail);
+                self.check(valid, Reason::OutOfBounds);
                 let (region, token) =
                     self.writable_array_typed(array, ty.persistent_array_element())?;
                 let old = if *ty == Ty::Bytes {
@@ -1765,25 +1791,20 @@ impl Lower<'_, '_> {
                 let serve = self.imports.http.as_ref().ok_or("E_HTTP_RUNTIME")?.serve;
                 self.http_out(serve, vec![server, receiver, lanes, step, retire])
             }
-            Guest::Block(body, result) => {
-                if self.statements(body)? {
-                    return Err("E_NOMINAL_BLOCK".into());
-                }
-                self.expression(result)?
-            }
+            Guest::Block(body, result) => self.block(body, result, "E_NOMINAL_BLOCK")?,
             Guest::ActorInline(body, result) => {
-                if self.imports.v2.is_none() || self.statements(body)? {
-                    return Err("E_HTTP_ACTOR_INLINE_REQUIRES_CONTINUATION".into());
+                const UNSUPPORTED: &str = "E_HTTP_ACTOR_INLINE_REQUIRES_CONTINUATION";
+                if self.imports.v2.is_none() {
+                    return Err(UNSUPPORTED.into());
                 }
-                self.expression(result)?
+                self.block(body, result, UNSUPPORTED)?
             }
             Guest::StateGuard(body, result) => {
-                if (self.actor_heap.is_none() && self.imports.v2.is_none())
-                    || self.statements(body)?
-                {
-                    return Err("E_HTTP_ACTOR_STATE_GUARD".into());
+                const UNSUPPORTED: &str = "E_HTTP_ACTOR_STATE_GUARD";
+                if self.actor_heap.is_none() && self.imports.v2.is_none() {
+                    return Err(UNSUPPORTED.into());
                 }
-                self.expression(result)?
+                self.block(body, result, UNSUPPORTED)?
             }
             Guest::Await(ty, _) => {
                 return Err(format!(
@@ -2058,17 +2079,48 @@ impl Lower<'_, '_> {
         Ok(())
     }
     fn statements(&mut self, code: &[Instruction]) -> Result<bool, String> {
+        let enclosing = self.begin_statements();
+        let ended = self.statement_list(code);
+        self.end_statements(enclosing);
+        ended
+    }
+    /// The result of a block belongs to its last statement.
+    fn block(
+        &mut self,
+        body: &[Instruction],
+        result: &Guest,
+        ended: &str,
+    ) -> Result<Value, String> {
+        let enclosing = self.begin_statements();
+        if self.statement_list(body)? {
+            return Err(ended.into());
+        }
+        let result = self.expression(result);
+        self.end_statements(enclosing);
+        result
+    }
+    fn cover(&mut self, site: u32) -> Result<(), String> {
+        match self.counters {
+            Counters::Refused => return Err("E_COVERAGE_UNSUPPORTED".into()),
+            Counters::Skipped | Counters::Calls(..) => {}
+            Counters::Sites(_, rows) => {
+                if let Some(row) = rows[site as usize] {
+                    self.begin_statement(row)?;
+                }
+            }
+            Counters::At(block, order) => {
+                let base = self.builder.ins().symbol_value(I64, block);
+                let counter = order[site as usize];
+                crate::linked_native::count_hit(self.builder, base, counter);
+            }
+        }
+        Ok(())
+    }
+    /// The statements without leaving the last one.
+    fn statement_list(&mut self, code: &[Instruction]) -> Result<bool, String> {
         for (position, instr) in code.iter().enumerate() {
             match instr {
-                Instruction::Cover(site) => match self.counters {
-                    Counters::Refused => return Err("E_COVERAGE_UNSUPPORTED".into()),
-                    Counters::Skipped | Counters::Calls(..) | Counters::Sites(..) => {}
-                    Counters::At(block, order) => {
-                        let base = self.builder.ins().symbol_value(I64, block);
-                        let counter = order[*site as usize];
-                        crate::linked_native::count_hit(self.builder, base, counter);
-                    }
-                },
+                Instruction::Cover(site) => self.cover(*site)?,
                 Instruction::Let(index, expr) | Instruction::Set(index, expr) => {
                     let value = self.expression(expr)?;
                     self.store_local(*index, value)?;
@@ -2271,7 +2323,7 @@ impl Lower<'_, '_> {
                 }
                 Instruction::Panic(error) => {
                     self.expression(error)?;
-                    self.builder.ins().jump(self.fail, &[]);
+                    self.panic();
                     return Ok(true);
                 }
                 Instruction::Return(value) => {
@@ -2666,6 +2718,7 @@ fn emit_function(
         }),
         actor_heap: None,
         counters,
+        statement: Default::default(),
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -2676,13 +2729,11 @@ fn emit_function(
     };
     if graph.prepared[index].is_some() {
         let split = last_print(&function.body).ok_or("E_HTTP_STDIO_PREPARE")?;
-        if lower.statements(&function.body[..split])? {
-            return Err("E_HTTP_STDIO_PREPARE_EARLY_RETURN".into());
-        }
         let Instruction::Eval(Guest::Print(_, _, _, value)) = &function.body[split] else {
             return Err("E_HTTP_STDIO_PREPARE".into());
         };
-        let prepared = lower.expression(value)?;
+        let early = "E_HTTP_STDIO_PREPARE_EARLY_RETURN";
+        let prepared = lower.block(&function.body[..split], value, early)?;
         // The caller prints the value, so a counted return is counted first.
         lower.statements(&function.body[split + 1..function.body.len() - 1])?;
         let success = lower.builder.ins().iconst(I32, 0);
@@ -3034,8 +3085,8 @@ pub(crate) fn emit_profiled(program: &Program, rows: &[Option<u32>]) -> Result<V
     })
 }
 
-/// The object of a program from `parse_covered` whose spawns and sends tell the
-/// runtime their statement: row `rows[i]` of the list named `digest` for site `i`.
+/// The object of a program from `parse_covered` whose spawns, sends and failures
+/// tell the runtime their statement: row `rows[i]` of the list named `digest` for site `i`.
 #[allow(dead_code)] // used by the CLI, not the library build
 pub(crate) fn emit_actor_sites(
     program: &Program,
@@ -3078,11 +3129,33 @@ pub(crate) fn emit_uncounted(program: &Program) -> Result<Vec<u8>, String> {
     emit_with(program, |_| Ok(Counters::Skipped))
 }
 
+/// One line for the code outside the actors and one for each actor type: its
+/// name and the SHA-256 of its code, as in `atto_source_mail_code_v1`.
+#[allow(dead_code)] // used by the CLI, not the library build
+pub(crate) fn actor_code(program: &Program) -> Result<String, String> {
+    let (_, code) = build(program, |_| Ok(Counters::Refused))?;
+    Ok(code
+        .ok_or("E_ACTOR_CODE: the program has no general actors")?
+        .to_string())
+}
+
 fn emit_with<'a>(
     program: &Program,
     counters: impl FnOnce(&mut ObjectModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
 ) -> Result<Vec<u8>, String> {
+    let (mut module, _) = build(program, counters)?;
+    module.close()?;
+    module.finish().emit().map_err(|e| e.to_string())
+}
+
+fn build<'a>(
+    program: &Program,
+    counters: impl FnOnce(&mut ObjectModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
+) -> Result<(ObjectModule, Option<actor_code::ActorCode>), String> {
     let mut module = object_module()?;
+    if !program.mail_actors.is_empty() {
+        module.record();
+    }
     if module.target_config().pointer_type() != I64 {
         return Err("E_NOMINAL_TARGET: 64-bit hosted target required".into());
     }
@@ -3323,6 +3396,7 @@ fn emit_with<'a>(
     let lifetimes = array_lifetime::ArrayLifetimes::new(program, array_lifetime::Kind::Arrays);
     let graph = FunctionGraph {
         program,
+        edges: &edges,
         lifetimes: &lifetimes,
         handles: &handles,
         ids: &ids,
@@ -3343,11 +3417,13 @@ fn emit_with<'a>(
                 .map_err(|error| format!("{error} in native callable {index}"))?;
         }
     }
+    let mut code = None;
     if hosted {
         http_program::emit_entries(&mut module, &imports, &graph, program, &texts)?;
         thread::emit_entries(&mut module, &imports, &graph)?;
         if !program.mail_actors.is_empty() {
             mail::emit_descriptors(&mut module, &graph, program)?;
+            code = Some(mail::emit_code(&mut module, program)?);
         }
     } else {
         emit_wrapper(
@@ -3356,6 +3432,5 @@ fn emit_with<'a>(
             ids[program.entry].ok_or("E_NOMINAL_ENTRY")?,
         )?;
     }
-    module.close()?;
-    module.finish().emit().map_err(|e| e.to_string())
+    Ok((module, code))
 }

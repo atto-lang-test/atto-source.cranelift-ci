@@ -121,6 +121,17 @@ impl RootLayout {
                     .map(|(i, _)| i),
             );
         }
+        // Only what this frame can call needs room in it. Otherwise every actor
+        // would hold slots for main, and a change there would change them all.
+        let mut called = Vec::new();
+        collect_code(&function.body, &mut BTreeMap::new(), &mut called);
+        let mut reached = BTreeSet::new();
+        while let Some(index) = called.pop() {
+            if reached.insert(index) {
+                called.extend(&graph.edges[index]);
+            }
+        }
+        inline.retain(|index| reached.contains(index));
         // A round may end after a suspension, so its marks are in the frame. Those
         // of a function that calls itself are saved with its other slots.
         let mut rounds = RoundSlots::new();
@@ -1470,6 +1481,14 @@ impl RootLower<'_, '_, '_> {
             NioOp::Close => (imports.close, imports.close_result, false),
             NioOp::Sleep => (imports.sleep, imports.sleep_result, false),
             NioOp::ThreadJoin(_) => (imports.thread_join, imports.thread_join_result, true),
+            NioOp::ReadText | NioOp::WriteText => {
+                let files = self.lower.imports.files.as_ref().ok_or("E_FILE_RUNTIME")?;
+                if op == NioOp::ReadText {
+                    (files.read_text, files.read_text_result, true)
+                } else {
+                    (files.write_text, files.write_text_result, false)
+                }
+            }
             NioOp::Split => return Err("E_NIO_SPLIT_IS_SYNCHRONOUS".into()),
         };
         let status = call(self.lower.builder, begin, &values);
@@ -1963,8 +1982,15 @@ impl RootLower<'_, '_, '_> {
         }
     }
     fn statements(&mut self, code: &[Instruction]) -> Result<bool, String> {
+        let enclosing = self.lower.begin_statements();
+        let ended = self.statement_list(code);
+        self.lower.end_statements(enclosing);
+        ended
+    }
+    fn statement_list(&mut self, code: &[Instruction]) -> Result<bool, String> {
         for (position, instruction) in code.iter().enumerate() {
             match instruction {
+                Instruction::Cover(site) => self.lower.cover(*site)?,
                 Instruction::Let(index, value) | Instruction::Set(index, value)
                     if self.suspends(value) =>
                 {
@@ -2004,7 +2030,7 @@ impl RootLower<'_, '_, '_> {
                 }
                 Instruction::Panic(error) => {
                     self.lower.expression(error)?;
-                    self.lower.builder.ins().jump(self.lower.fail, &[]);
+                    self.lower.panic();
                     return Ok(true);
                 }
                 Instruction::Return(value) => {
@@ -2236,8 +2262,7 @@ impl<'a, 'b: 'a> Control<'a, 'b> for RootLower<'a, 'b, '_> {
         in_actor
     }
     fn cleanup_running(&mut self, begins: bool) {
-        let Some(cli) = (self.lower.imports.cli.as_ref()).filter(|_| self.program.uses_task_scopes)
-        else {
+        let Some(cli) = &self.lower.imports.cli else {
             return;
         };
         let runtime = cli.cleanup_running;
@@ -2520,6 +2545,7 @@ fn emit_root(
         array_frame: None,
         actor_heap: None,
         counters,
+        statement: Default::default(),
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -2744,6 +2770,7 @@ fn emit_serve_lane(
         array_frame: None,
         actor_heap: None,
         counters,
+        statement: Default::default(),
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -4122,6 +4149,7 @@ fn emit_actor<'a>(
         array_frame: None,
         actor_heap: Some([heap, domain, epoch]),
         counters,
+        statement: Default::default(),
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -4261,6 +4289,7 @@ fn emit_actor<'a>(
             array_frame: None,
             actor_heap: Some(heap),
             counters,
+            statement: Default::default(),
             depth,
             breaks: Vec::new(),
             continues: Vec::new(),
@@ -4776,6 +4805,7 @@ fn emit_task(
         array_frame: None,
         actor_heap: None,
         counters,
+        statement: Default::default(),
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -5041,6 +5071,7 @@ pub(super) fn emit_pipe_receive(
         array_frame: None,
         actor_heap: None,
         counters,
+        statement: Default::default(),
         depth,
         breaks: vec![],
         continues: vec![],

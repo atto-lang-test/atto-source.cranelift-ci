@@ -31,6 +31,15 @@ fn names_a_place(value: &Expr) -> bool {
         _ => false,
     }
 }
+/// The local that `set name <- value;` borrows from, if the value is a place.
+pub(super) fn lender(value: &Expr) -> Option<&str> {
+    match value {
+        Expr::Name(name) => Some(name),
+        Expr::Member(inner, _) | Expr::Index(inner, _) => lender(inner),
+        Expr::Prefix(op, inner) if op == "borrow!" => lender(inner),
+        _ => None,
+    }
+}
 pub(super) fn refuse_self_move(name: &str, value: &Expr) -> Result<(), String> {
     let mut source = value;
     while let Expr::Prefix(op, inner) = source
@@ -90,6 +99,18 @@ pub(super) fn check_round(
         }
         return Ok(());
     }
+    if next.loan_ended && !original.loan_ended {
+        return Err(error(format!(
+            "E_BORROW: the loan {name} ended in a round of the loop and is needed by the next"
+        )));
+    }
+    // A widened local may hold a loan of each of its lenders, or a value.
+    let covered = original.widened
+        && !next.lender_gone
+        && next.lent_by().all(|root| original.lenders.contains(&root));
+    if covered {
+        return Ok(());
+    }
     if next.access == original.access
         && next.loan_root == original.loan_root
         && next.lenders == original.lenders
@@ -116,7 +137,7 @@ impl Binding {
     pub(super) fn borrows(&self, root: usize) -> bool {
         self.loan_root == Some(root) || self.lenders.contains(&root)
     }
-    fn lent_by(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(super) fn lent_by(&self) -> impl Iterator<Item = usize> + '_ {
         let single = self.loan_root.filter(|root| *root != self.index);
         single.into_iter().chain(self.lenders.iter().copied())
     }
@@ -124,33 +145,51 @@ impl Binding {
         self.loan_root = None;
         self.lenders.clear();
     }
-    /// This local holds what it holds on either of two paths.
+    /// This local holds what it holds on either of two paths. A loan that is
+    /// over on one of them cannot be used, but its lender stays lent as long as
+    /// the loan is open on the other.
     pub(super) fn join_loans(&mut self, other: &Binding) {
         self.lender_gone |= other.lender_gone;
-        if other.loan_expired {
-            self.loan_expired = true;
-        }
-        if self.loan_expired || self.lender_gone {
-            self.end_loans();
-        } else if self.access != other.access
+        self.loan_expired |= other.loan_expired;
+        self.loan_ended |= other.loan_ended;
+        self.named_loan |= other.named_loan;
+        if self.access != other.access
             || self.loan_root != other.loan_root
             || self.lenders != other.lenders
         {
             self.lenders = self.lent_by().chain(other.lent_by()).collect();
-            self.loan_root = Some(self.index);
+            self.loan_root = (!self.lenders.is_empty()).then_some(self.index);
             self.access = Access::Read;
         }
     }
+    /// Before a loop: this may also borrow from `lenders` at the start of a round.
+    pub(super) fn widen(&mut self, lenders: impl Iterator<Item = usize>) {
+        self.lenders = self.lent_by().chain(lenders).collect();
+        self.loan_root = (!self.lenders.is_empty()).then_some(self.index);
+        self.access = Access::Read;
+        self.named_loan = true;
+        self.widened = true;
+    }
+    /// Whether this keeps a local lent, on some path at least.
+    pub(super) fn lends(&self) -> bool {
+        self.loan_root.is_some() || !self.lenders.is_empty()
+    }
     /// The same for code that may turn `before` into `after` on the way.
     pub(super) fn join_change(&mut self, before: &Binding, after: &Binding) {
-        let state = |local: &Binding| {
-            let lenders = local.lenders.clone();
-            let gone = local.lender_gone || local.loan_expired;
-            (local.access, local.loan_root, lenders, gone)
-        };
-        if self.index == after.index && state(before) != state(after) {
+        if self.index == after.index && before.loan_state() != after.loan_state() {
             self.join_loans(after);
         }
+    }
+    fn loan_state(&self) -> (Access, Option<usize>, &BTreeSet<usize>, bool) {
+        let gone = self.lender_gone || self.loan_expired || self.loan_ended;
+        (self.access, self.loan_root, &self.lenders, gone)
+    }
+    /// Whether code that started with this left `after`.
+    pub(super) fn differs(&self, after: &Binding) -> bool {
+        self.loan_state() != after.loan_state()
+            || self.moved != after.moved
+            || self.moved_fields != after.moved_fields
+            || self.task_result_consumed != after.task_result_consumed
     }
     /// End the loans of locals that are not among `outside`.
     pub(super) fn end_lost_loans(&mut self, outside: &HashSet<usize>) {
@@ -170,7 +209,7 @@ impl Binding {
 impl Checker<'_> {
     /// Values that a plain store can replace.
     pub(super) fn replaceable(&self, ty: Ty) -> bool {
-        ty.owner() && (matches!(ty, Ty::Interface(_) | Ty::Function(_)) || self.exchangeable(ty))
+        ty.owner() && (matches!(ty, Ty::Interface(_)) || self.exchangeable(ty))
     }
     /// The state after a branch whose `arms` are the ones that continue.
     pub(super) fn join_arms(scope: &mut Scope, arms: impl Iterator<Item = Scope>) {
@@ -217,12 +256,18 @@ impl Checker<'_> {
         let (index, ty) = (scope[name].index, scope[name].ty);
         let value = self.expression_expected(scope, value, Some(ty))?;
         let value = self.coerce(value, ty)?;
-        let value = if matches!(ty, Ty::Function(_)) {
-            // A function never changes, so a second name may share it.
-            self.share_copy_sum(value)
-        } else {
-            value
-        };
+        if let Some(audit) = &mut self.audit {
+            let source = match &value.value {
+                Value::Local(source) => Some(*source),
+                _ => None,
+            };
+            audit.replace(
+                &scope[name],
+                source,
+                value.access == Access::Own,
+                value.root.filter(|_| value.access == Access::Read),
+            );
+        }
         if let Some(borrower) = Self::lent_to(scope, index) {
             return Err(error(format!(
                 "E_BORROW: {name} cannot be set while {borrower} borrows it"
@@ -255,6 +300,12 @@ impl Checker<'_> {
         };
         let mut value = self.hoist_numeric_continuations(value.value, code)?;
         let old = &scope[name];
+        if old.access == Access::Own
+            && !old.moved
+            && let Some(unused) = self.unfinished(ty)
+        {
+            return Err(error(format!("{unused} before {name} is set")));
+        }
         if matches!(ty, Ty::Array(_)) && old.access == Access::Own && !old.moved {
             // The right side may still read the old array.
             let new = self.bind(
@@ -282,6 +333,9 @@ impl Checker<'_> {
         binding.moved_fields.clear();
         binding.task_result_consumed = false;
         binding.loan_expired = false;
+        binding.named_loan = root.is_some();
+        binding.loan_ended = false;
+        binding.widened = false;
         binding.lender_gone = false;
         binding.returned_read_loan = false;
         // A later failure finds the local in this state.
@@ -320,8 +374,8 @@ impl Checker<'_> {
         value: &Expr,
         ty: Ty,
     ) -> Result<Value, String> {
-        let owner = ty.owner() && !matches!(ty, Ty::Function(_));
-        if owner && names_a_place(value) {
+        let owner = ty.owner();
+        if owner && names_a_place(value) && !self.function_literal(scope, value) {
             return Err(field_transfer(field));
         }
         let value = self.expression_expected(scope, value, Some(ty))?;
