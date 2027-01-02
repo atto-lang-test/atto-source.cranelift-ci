@@ -68,6 +68,8 @@ mod inverted;
 mod liveness;
 #[path = "nominal_mail.rs"]
 mod mail;
+#[path = "nominal_messages.rs"]
+mod messages;
 #[path = "nominal_migration.rs"]
 mod migration;
 #[path = "nominal_namespace.rs"]
@@ -87,6 +89,8 @@ pub(crate) use generic_actor::{
     PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
 };
 pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
+#[allow(unused_imports)] // used by the CLI, not the library build
+pub(crate) use messages::actor_messages;
 pub(crate) use migration::{MailDefault, MailField};
 pub(crate) use stream::StreamStage;
 
@@ -377,6 +381,11 @@ struct RawActor {
     isolated: bool,
     serial: bool,
     unary: bool,
+    /// The host stores its state; nothing but the host starts it.
+    durable: bool,
+    /// Calls `self.send`, which only a host can take.
+    outputs: bool,
+    has_state: bool,
     receive: RawFunction,
     fields: Vec<RawField>,
     receive_effects: (bool, bool),
@@ -2553,6 +2562,8 @@ impl Parser {
         })
     }
     fn actor(&mut self, public: Visibility) -> Result<RawActor, String> {
+        let first = self.at;
+        let mut durable = self.durable_modifier()?;
         let isolated = self.eat("isolated");
         let serial = if isolated { false } else { self.eat("serial") };
         let unary = !isolated && !serial && self.eat("unary");
@@ -2560,11 +2571,22 @@ impl Parser {
         if !isolated && !serial && !unary {
             self.eat("shared");
         }
+        if self.durable_modifier()? {
+            if durable {
+                return Err(mail::one_persistence_modifier());
+            }
+            durable = true;
+        }
+        if durable && self.peek() != "actor" {
+            return Err(error(
+                "E_ACTOR_PERSISTENCE_MODIFIER: `durable` and `persistent` are only for actors",
+            ));
+        }
         self.need("actor")?;
         let name = self.name()?;
         self.cover_type(Some(("actor", &name)));
         let implemented = if self.eat("implements") {
-            if isolated || unary {
+            if isolated || unary || durable {
                 return Err(error(
                     "E_TYPE: an actor with a protocol is `define actor` or `define serial actor`",
                 ));
@@ -2656,6 +2678,7 @@ impl Parser {
         let mut fields = Vec::new();
         let mut members = Vec::new();
         let mut migrations = Vec::new();
+        let mut has_state = false;
         let (mut init, mut on_start, mut receive, mut retire) = (None, None, None, None);
         while !self.eat("end") {
             if self.at_migration() {
@@ -2664,6 +2687,7 @@ impl Parser {
             }
             if self.peek() == "state" && self.tokens.get(self.at + 1).is_some_and(|t| t == "{") {
                 self.at += 2;
+                has_state = true;
                 while !self.eat("}") {
                     let field = self.actor_field(false)?;
                     mail::add_actor_field(&mut fields, field)?;
@@ -2671,6 +2695,7 @@ impl Parser {
                 continue;
             }
             if matches!(self.peek(), "let" | "val") {
+                has_state = true;
                 let field = self.actor_field(false)?;
                 mail::add_actor_field(&mut fields, field)?;
                 continue;
@@ -2686,7 +2711,13 @@ impl Parser {
                     self.eat("private");
                 }
                 self.eat("fnc");
-                self.name()?
+                let name = self.name()?;
+                if durable && matches!(name.as_str(), "load_state" | "save_state") {
+                    return Err(error(format!(
+                        "E_DURABLE_HOOK_OVERRIDE: the runtime stores the state of a durable actor; remove {name}"
+                    )));
+                }
+                name
             } else if private {
                 return Err(error("actor hooks cannot be private"));
             } else {
@@ -2746,6 +2777,11 @@ impl Parser {
             init = on_start.take();
         }
         self.cover_type(None);
+        let own_send = members.iter().any(|(member, _)| member.name == "send");
+        let outputs = !own_send
+            && self.tokens[first..self.at]
+                .windows(4)
+                .any(|words| words == ["self", ".", "send", "("]);
         Ok(RawActor {
             name,
             public,
@@ -2754,6 +2790,9 @@ impl Parser {
             isolated,
             serial,
             unary,
+            durable,
+            outputs,
+            has_state,
             receive,
             fields,
             receive_effects,
@@ -2806,7 +2845,13 @@ impl Parser {
                 .find(|word| {
                     !matches!(
                         *word,
-                        "inverted" | "isolated" | "serial" | "unary" | "shared"
+                        "inverted"
+                            | "isolated"
+                            | "serial"
+                            | "unary"
+                            | "shared"
+                            | "durable"
+                            | "persistent"
                     )
                 })
                 .is_some_and(|word| {
@@ -2985,7 +3030,7 @@ impl Parser {
                     ));
                 } else if matches!(
                     self.peek(),
-                    "actor" | "isolated" | "serial" | "unary" | "shared"
+                    "actor" | "isolated" | "serial" | "unary" | "shared" | "durable" | "persistent"
                 ) {
                     actors.push(self.actor(public)?);
                 } else {
@@ -5599,6 +5644,11 @@ impl Declarations {
                     result.register_mail_actor(unit, qualified, actor)?;
                     continue;
                 }
+                if actor.durable {
+                    return Err(error(
+                        "E_ACTOR_PERSISTENCE_MODIFIER: a durable actor receives ActorMail of a value type",
+                    ));
+                }
                 if !actor.migrations.is_empty() {
                     return Err(error(format!(
                         "actor {qualified}: only a general actor, whose receive takes ActorMail<T>, can migrate its state yet"
@@ -6026,8 +6076,10 @@ impl Declarations {
     /// Find the `mut` and `rebind` parameters whose body keeps the value: it
     /// checks when the value is owned, but not when it is lent. A body that
     /// fails both ways keeps the loan as written, and the ordinary check
-    /// reports the error. The answer never depends on another function, because
-    /// passing `take!` on needs an owned value however the callee uses it.
+    /// reports the error. If it uses an owned value after a move, the value
+    /// counts as kept, so that the report names the move and not the loan. The
+    /// answer never depends on another function, because passing `take!` on
+    /// needs an owned value however the callee uses it.
     fn infer_kept_parameters(&mut self) {
         let marks = self.structural_marks();
         let mut kept = Vec::new();
@@ -6049,14 +6101,21 @@ impl Declarations {
                 if signature.implicit_receiver {
                     checker.receiver_effects = Some(ReceiverEffects::default());
                 }
-                checker.callable(&mut None).is_ok()
+                checker.callable(&mut None).map(drop)
             };
-            if checks(HashSet::new()) || !checks(open.iter().copied().collect()) {
+            if checks(HashSet::new()).is_ok() {
+                continue;
+            }
+            let owned = checks(open.iter().copied().collect());
+            if owned
+                .as_ref()
+                .is_err_and(|failure| !failure.contains("E_MOVED:"))
+            {
                 continue;
             }
             for &lent in &open {
                 let others = open.iter().copied().filter(|other| *other != lent);
-                if open.len() == 1 || !checks(others.collect()) {
+                if open.len() == 1 || checks(others.collect()) != owned {
                     kept.push((index, lent));
                 }
             }
@@ -7924,6 +7983,8 @@ impl<'d> Checker<'d> {
                     | Expr::Task(..)
                     | Expr::Spawn(..)
                     | Expr::StateGuard(..)
+                    | Expr::IsError(..)
+                    | Expr::Caught(..)
             ) {
                 audit.unsupported("expression outside bounded ownership observation");
             }
@@ -8980,6 +9041,9 @@ impl<'d> Checker<'d> {
         if let Some(value) = self.stream_global(scope, callee, args)? {
             return Ok(value);
         }
+        if let Some(value) = self.mail_output(scope, callee, args)? {
+            return Ok(value);
+        }
         if let Some(method) = self.mail_method_callee(callee, args.len())? {
             return self.call(scope, &method, args, immediately_awaited);
         }
@@ -9685,7 +9749,7 @@ impl<'d> Checker<'d> {
         let ty = signature.result;
         if signature.suspends {
             if !immediately_awaited {
-                self.require_awaited(&signature, ty)?;
+                self.require_awaited(signature, ty)?;
                 Self::no_rows(&actuals)?;
                 if let Some(audit) = &mut self.audit {
                     audit.unsupported("kept suspending call outside observed ownership profile");
@@ -9746,6 +9810,9 @@ impl<'d> Checker<'d> {
     fn record_exceptional_ownership(&mut self, scope: &Scope) {
         for handler in &mut self.exceptional_ownership {
             Self::merge_moves(handler, scope);
+        }
+        if let Some(audit) = &mut self.audit {
+            audit.may_throw(scope);
         }
     }
     fn enter_loop_edges(&mut self) {
@@ -11545,7 +11612,9 @@ fn checked_units(
         if let Some(audit) = &mut checker.audit
             && (signature.routine
                 || signature.name.contains('<')
-                || signature.result.owner() && signature.named_lifetime.is_none()
+                || signature.result.owner()
+                    && signature.named_lifetime.is_none()
+                    && !matches!(signature.result, Ty::Class(_))
                 || declarations
                     .classes
                     .iter()
