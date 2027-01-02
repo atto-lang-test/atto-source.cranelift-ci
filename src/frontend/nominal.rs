@@ -4727,6 +4727,11 @@ impl Declarations {
     fn product_schema(index: usize) -> i64 {
         (1 << 24) + index as i64
     }
+    /// Whether this is the outcome of a `try writech` that may give an owned value
+    /// back. Only such an outcome has to be matched (atto-spec chapter 27).
+    fn holds_unsent(&self, ty: Ty) -> bool {
+        matches!(ty, Ty::TryWrite(id) if self.channel_types.borrow()[id].owner())
+    }
     fn try_write_schema(index: usize) -> i64 {
         (1 << 22) + index as i64
     }
@@ -6999,6 +7004,16 @@ impl<'d> Checker<'d> {
         formal: &Formal,
         synchronous: bool,
     ) -> Result<Value, String> {
+        let arg = match arg {
+            Expr::Prefix(op, step) if op == "take!" && targets::is_step(step) => {
+                // A value with a step of its own is lent like the call it was.
+                match formal.loan_for(arg) {
+                    Loan::Take => arg,
+                    _ => step.as_ref(),
+                }
+            }
+            _ => arg,
+        };
         let previous_reads = self.temporary_loans.clone();
         let loan = formal.loan_for(arg);
         let exclusive = loan == Loan::BorrowMut;
@@ -10708,7 +10723,7 @@ impl<'d> Checker<'d> {
         }
         if scope.values().any(|binding| {
             binding.index >= minimum
-                && matches!(binding.ty, Ty::TryWrite(_))
+                && self.declarations.holds_unsent(binding.ty)
                 && binding.access == Access::Own
                 && !binding.moved
         }) {
@@ -11881,7 +11896,7 @@ impl<'d> Checker<'d> {
                         self.check_request_join(scope, &yes_scope, &no_scope)?;
                     }
                     for (name, binding) in scope.iter() {
-                        if matches!(binding.ty, Ty::TryWrite(_))
+                        if self.declarations.holds_unsent(binding.ty)
                             && !yes_returns
                             && !no_returns
                             && yes_scope[name].moved != no_scope[name].moved

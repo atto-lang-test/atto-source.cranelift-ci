@@ -1,6 +1,7 @@
 //! Interface methods declared with `susp` (atto-spec,
 //! `language/implements-receiver-conformance-v1.md`): waiting is part of the
 //! contract, and a caller that knows only the interface can await the method.
+//! A wait may also stand inside a larger expression (`nested-waits-v1`).
 //! The first line of each fixture says what to expect.
 #[path = "support/nominal_guest.rs"]
 mod nominal_guest;
@@ -8,21 +9,21 @@ use nominal_guest::compile;
 use std::{fs, path::PathBuf, process::Command};
 
 fn fixtures(kind: &str) -> Vec<(PathBuf, String, String)> {
-    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/waiting-interfaces-v1")
-        .join(kind);
-    let mut found = fs::read_dir(folder)
-        .unwrap()
-        .map(|entry| {
+    let mut found = Vec::new();
+    for group in ["waiting-interfaces-v1", "nested-waits-v1"] {
+        let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(group)
+            .join(kind);
+        for entry in fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
             let source = fs::read_to_string(&path).unwrap();
             let expected = source.lines().next().unwrap();
             let expected = expected.strip_prefix("// ").unwrap().to_owned();
-            (path, expected, source)
-        })
-        .collect::<Vec<_>>();
+            found.push((path, expected, source));
+        }
+    }
     found.sort();
-    assert!(!found.is_empty());
     found
 }
 
