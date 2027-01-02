@@ -213,7 +213,7 @@ struct PrintImports<T> {
     view: T,
     from_int: T,
     from_bool: T,
-    write: T,
+    writev: T,
 }
 struct ProcessImports<T> {
     unique_id: T,
@@ -292,11 +292,11 @@ impl Imports<FuncId> {
             let mut signature = module.make_signature();
             signature
                 .params
-                .extend([I32, I64, I64].into_iter().map(AbiParam::new));
+                .extend([I32, I64, I32].into_iter().map(AbiParam::new));
             signature.returns.push(AbiParam::new(I64));
             Some(
                 module
-                    .declare_function("write", Linkage::Import, &signature)
+                    .declare_function("writev", Linkage::Import, &signature)
                     .map_err(|e| e.to_string())?,
             )
         } else {
@@ -462,9 +462,9 @@ impl Imports<FuncId> {
         } else {
             None
         };
-        let stdout = if let Some(write) = stdout_write {
+        let stdout = if let Some(writev) = stdout_write {
             Some(PrintImports {
-                write,
+                writev,
                 view: import("ores_string_region_view", 3, I32)?,
                 from_int: import("ores_string_from_i64", 1, I64)?,
                 from_bool: import("ores_string_from_bool", 1, I64)?,
@@ -662,7 +662,7 @@ impl Imports<FuncId> {
                 view: reference(stdout.view),
                 from_int: reference(stdout.from_int),
                 from_bool: reference(stdout.from_bool),
-                write: reference(stdout.write),
+                writev: reference(stdout.writev),
             }),
             arrays: self.arrays.as_ref().map(|arrays| ArrayImports {
                 begin: reference(arrays.begin),
@@ -1470,23 +1470,24 @@ impl Lower<'_, '_> {
         guard(self.builder, valid, self.fail);
         tag
     }
-    fn write_all(&mut self, write: FuncRef, fd: i64, ptr: Value, length: Value) {
+    /// Writes the `count` pieces (an address and a length each) at `pieces`, `total` bytes
+    /// together, with one call. Another thread can write between two calls, so a line and its
+    /// newline must not be apart. Only a system that takes less at a time needs more calls.
+    fn write_pieces(&mut self, writev: FuncRef, fd: i64, pieces: Value, count: i32, total: Value) {
         let header = self.builder.create_block();
         let body = self.builder.create_block();
+        let rest = self.builder.create_block();
         let done = self.builder.create_block();
         self.builder.append_block_param(header, I64);
-        self.builder.append_block_param(header, I64);
-        self.builder
-            .ins()
-            .jump(header, &[BlockArg::Value(ptr), BlockArg::Value(length)]);
+        self.builder.ins().jump(header, &[BlockArg::Value(total)]);
         self.builder.switch_to_block(header);
-        let ptr = self.builder.block_params(header)[0];
-        let remaining = self.builder.block_params(header)[1];
+        let remaining = self.builder.block_params(header)[0];
         self.builder.ins().brif(remaining, body, &[], done, &[]);
         self.builder.switch_to_block(body);
         self.builder.seal_block(body);
         let fd = self.builder.ins().iconst(I32, fd);
-        let wrote = call(self.builder, write, &[fd, ptr, remaining]);
+        let pieces_left = self.builder.ins().iconst(I32, i64::from(count));
+        let wrote = call(self.builder, writev, &[fd, pieces, pieces_left]);
         let positive = self
             .builder
             .ins()
@@ -1497,11 +1498,30 @@ impl Lower<'_, '_> {
             .icmp(IntCC::UnsignedLessThanOrEqual, wrote, remaining);
         let admitted = self.builder.ins().band(positive, within);
         guard(self.builder, admitted, self.fail);
-        let ptr = self.builder.ins().iadd(ptr, wrote);
         let remaining = self.builder.ins().isub(remaining, wrote);
+        self.builder.ins().brif(remaining, rest, &[], done, &[]);
+        self.builder.switch_to_block(rest);
+        self.builder.seal_block(rest);
+        let mut wrote = wrote;
+        for piece in 0..count {
+            let (at, size) = (piece * 16, piece * 16 + 8);
+            let flags = MemFlagsData::new();
+            let pointer = self.builder.ins().load(I64, flags, pieces, at);
+            let length = self.builder.ins().load(I64, flags, pieces, size);
+            let fits = self
+                .builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, length, wrote);
+            let taken = self.builder.ins().select(fits, length, wrote);
+            let pointer = self.builder.ins().iadd(pointer, taken);
+            let length = self.builder.ins().isub(length, taken);
+            self.builder.ins().store(flags, pointer, pieces, at);
+            self.builder.ins().store(flags, length, pieces, size);
+            wrote = self.builder.ins().isub(wrote, taken);
+        }
         self.builder
             .ins()
-            .jump(header, &[BlockArg::Value(ptr), BlockArg::Value(remaining)]);
+            .jump(header, &[BlockArg::Value(remaining)]);
         self.builder.seal_block(header);
         self.builder.switch_to_block(done);
         self.builder.seal_block(done);
@@ -1523,7 +1543,7 @@ impl Lower<'_, '_> {
         }
         let fd = if stderr { 2 } else { 1 };
         let stdout = self.imports.stdout.as_ref().ok_or("E_NOMINAL_STDOUT_ABI")?;
-        let write = stdout.write;
+        let writev = stdout.writev;
         let view = stdout.view;
         let handle = match ty {
             Ty::Text => value,
@@ -1535,23 +1555,18 @@ impl Lower<'_, '_> {
         one_guard(self.builder, handle, self.fail);
         let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
             StackSlotKind::ExplicitSlot,
-            16,
+            32,
             3,
         ));
-        let address = self.builder.ins().stack_addr(I64, slot, 0);
-        let length_slot = self.builder.ins().iadd_imm_s(address, 8);
-        let admitted = call(self.builder, view, &[handle, address, length_slot]);
+        // Two `struct iovec`: the text, and the newline.
+        let pieces = self.builder.ins().stack_addr(I64, slot, 0);
+        let length_slot = self.builder.ins().iadd_imm_s(pieces, 8);
+        let admitted = call(self.builder, view, &[handle, pieces, length_slot]);
         one_guard(self.builder, admitted, self.fail);
-        let ptr = self
-            .builder
-            .ins()
-            .load(I64, MemFlagsData::new(), address, 0);
-        let length = self
-            .builder
-            .ins()
-            .load(I64, MemFlagsData::new(), length_slot, 0);
-        self.write_all(write, fd, ptr, length);
+        let flags = MemFlagsData::new();
+        let length = self.builder.ins().load(I64, flags, pieces, 8);
         if !newline {
+            self.write_pieces(writev, fd, pieces, 1, length);
             return Ok(constant(self.builder, 0));
         }
         let newline = self
@@ -1560,8 +1575,11 @@ impl Lower<'_, '_> {
             .copied()
             .ok_or("E_NOMINAL_STDOUT_NEWLINE")?;
         let ptr = self.builder.ins().symbol_value(I64, newline);
-        let length = constant(self.builder, 1);
-        self.write_all(write, fd, ptr, length);
+        let one = constant(self.builder, 1);
+        self.builder.ins().store(flags, ptr, pieces, 16);
+        self.builder.ins().store(flags, one, pieces, 24);
+        let total = self.builder.ins().iadd(length, one);
+        self.write_pieces(writev, fd, pieces, 2, total);
         Ok(constant(self.builder, 0))
     }
     fn call_guest(&mut self, function: usize, arguments: &[Guest]) -> Result<Value, String> {
