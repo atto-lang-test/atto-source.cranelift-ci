@@ -484,9 +484,10 @@ impl Parser {
         }
         let at = self.cover_condition(start);
         if let Some(plan) = self.cover_all()
-            && let (Some(site), Some(&position)) = (plan.sites.last_mut(), plan.positions.get(at))
+            && let (Some(site), Some(&position)) = (plan.current, plan.positions.get(at))
         {
-            (site.line, site.column) = position;
+            // Not the last one, which may be a statement of a closure in the expression.
+            (plan.sites[site].line, plan.sites[site].column) = position;
         }
     }
     /// The `let`, `val` or `const` statement at `head` begins.
@@ -837,6 +838,13 @@ fn covered(
 fn bodies(program: &Program) -> impl Iterator<Item = &Function> {
     let tasks = program.tasks.iter().map(|task| &task.function);
     program.functions.iter().chain(tasks)
+}
+
+/// The sites that some code of the program counts.
+#[allow(dead_code)] // used by the CLI, not the library build
+pub(crate) fn placed_sites(program: &Program) -> BTreeSet<u32> {
+    let placed = bodies(program).flat_map(|function| purity::covers(&function.body));
+    placed.collect()
 }
 
 /// A function that counts its entry must count all of its sites. Otherwise a

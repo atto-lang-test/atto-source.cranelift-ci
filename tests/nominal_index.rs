@@ -206,7 +206,7 @@ pub fnc main(): int { val w = spawn Worker(); w.send(1); return 0; }
     );
 }
 
-/// Call counters do not reach into actors yet, and say so.
+/// Call counters have the functions that the index has.
 #[test]
 fn suspending_and_failing_actors_have_facts() {
     let source = "define actor Worker as
@@ -241,9 +241,12 @@ pub fnc main(): int { val w = spawn Worker(); w.send(false); return 0; }
     let args = ["emit-profile-nominal-object-v1", "p.atto", "p.atto", "m"];
     let out = compiler(&dir, &args);
     let error = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && out.stdout.is_empty());
-    assert!(error.contains("E_PROFILE_UNSUPPORTED"), "{error}");
-    assert!(!dir.0.join("m").exists());
+    assert!(out.status.success(), "{error}");
+    let map = fs::read_to_string(dir.0.join("m")).unwrap();
+    assert_eq!(map.matches("\"kind\":\"function\"").count(), 3, "{map}");
+    for key in ["Worker.on_start/0", "Worker.receive/1", "main/0"] {
+        assert!(map.contains(&format!("\"p.atto::{key}\"")), "{map}");
+    }
 }
 
 /// A `for ... of` loop takes a guard number (atto.tool-hooks.v1), and coverage
@@ -1330,4 +1333,37 @@ pub susp fnc main(): int { return await pass(1, 2); }
         gaps_of(&facts, "pass/2"),
         "[\"select arms are not guard-indexed\"]"
     );
+}
+
+/// The last statement of a closure was listed where the statement around the
+/// closure begins, and a failure or a missing hit then named the wrong line.
+#[test]
+fn a_statement_of_a_closure_keeps_its_own_place() {
+    let source = "fnc run(fnc(int) => int f): int { return f(1); }
+pub fnc main(): int {
+  let mut Array<int> all = [0];
+  run(|n| -> {
+    val twice = n * 2;
+    return twice;
+  });
+  all.add(run(|n| -> {
+    return n;
+  }));
+  return 42;
+}
+";
+    let facts = facts("closures", source);
+    let number = |row: &str, name: &str| {
+        let rest = row.split(name).nth(1).unwrap();
+        rest.split([',', '}']).next().unwrap().to_owned()
+    };
+    let places: Vec<_> = of_kind(&facts, "site")
+        .into_iter()
+        .filter(|row| row.contains(r#""fn":"main/0""#))
+        .map(|row| {
+            let (line, column) = (number(row, r#""line":"#), number(row, r#""col":"#));
+            format!("{line}:{column}")
+        })
+        .collect();
+    assert_eq!(places, ["3:3", "4:3", "5:5", "6:5", "8:6", "9:5", "11:3"]);
 }
