@@ -11,13 +11,17 @@ const UNSUPPORTED: [&str; 1] = [
 ];
 
 fn check(source: &str) -> Output {
+    compile("check-nominal-source-v1", source)
+}
+
+fn compile(command: &str, source: &str) -> Output {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = format!("atto-shared-import-{}-{id}.atto", std::process::id());
     let path = std::env::temp_dir().join(name);
     std::fs::write(&path, source).expect("write program");
     let output = Command::new(env!("CARGO_BIN_EXE_orescranelift"))
-        .arg("check-nominal-source-v1")
+        .arg(command)
         .arg(&path)
         .output()
         .expect("run compiler");
@@ -27,6 +31,13 @@ fn check(source: &str) -> Output {
 
 fn accepts(source: &str) {
     let output = check(source);
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{errors}\n{source}");
+}
+
+/// Accepts the program and makes native code for it.
+fn emits(source: &str) {
+    let output = compile("emit-hosted-nominal-object-v1", source);
     let errors = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{errors}\n{source}");
 }
@@ -202,6 +213,25 @@ fn the_proxy_client_keeps_its_rules() {
         "import namespace http from std.http;\npub susp fnc main(): int {\n  val answer = http.request();\n  return 42;\n}\n",
         "HTTP client request requires an admitted suspendable HTTP actor",
     );
+}
+
+#[test]
+fn write_lines_compiles_beside_tasks_and_library_streams() {
+    let program = |other: &str| {
+        format!(
+            "import module stream from std.stream;\n{other}\n\
+             pub susp fnc main(): int {{\n  \
+             await stream.write_lines(stdio.in.stream(), stdio.out);\n  return 0;\n}}\n"
+        )
+    };
+    emits(&program(""));
+    emits(&program(
+        "susp fnc other(): int { val t = task<int> { return 1; }; return await t; }",
+    ));
+    // The functions of the library file and the operation of the compiler in one program.
+    emits(&program(
+        "pub fnc first(): int { val s = stream.yielded<int>(3); return 1; }",
+    ));
 }
 
 /// Until the native runtime has a web client, a program that needs one is refused, and does not

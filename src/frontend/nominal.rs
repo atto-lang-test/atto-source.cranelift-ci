@@ -3624,7 +3624,6 @@ impl ModuleGraph {
                 // Only tests of the proxy client alone give it without the library file.
                 "http" => Some(cli::Provider::HttpClient),
                 "sqlite" => Some(cli::Provider::Sqlite),
-                "stream" => Some(cli::Provider::Stream),
                 "rx" => Some(cli::Provider::Rx),
                 "flow" => Some(cli::Provider::Flow),
                 _ => None,
@@ -3680,6 +3679,7 @@ impl ModuleGraph {
         parsed.provider = match parsed.library.as_deref() {
             Some("atto.std/fs") => Some(cli::Provider::Fs),
             Some("atto.std/http") => Some(cli::Provider::HttpClient),
+            Some("atto.std/stream") => Some(cli::Provider::Stream),
             _ => parsed.provider,
         };
         for mut inner in std::mem::take(&mut parsed.file_modules) {
