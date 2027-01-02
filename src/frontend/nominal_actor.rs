@@ -763,6 +763,7 @@ impl Checker<'_> {
             routine: false,
             suspends: true,
             actor: None,
+            instance_receiver: false,
             implicit_receiver: false,
             params: vec![],
             result,
