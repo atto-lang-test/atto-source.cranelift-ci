@@ -12,7 +12,7 @@
 //! Text and objects have a bounded table too, in the region of the invocation.
 //! The same analysis finds the rounds after which none of theirs is reachable.
 use super::{Binary, Function, Guest, Instruction, Program, Ty};
-use crate::nominal_frontend::{CliOp, NioOp, STATE_TEXT_ARRAY};
+use crate::nominal_frontend::{CliOp, NioOp, PlainClass, STATE_TEXT_ARRAY};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -34,6 +34,8 @@ struct Stores {
     parameters: BTreeSet<usize>,
     /// Text into a variable from before the round, which can keep it.
     texts: BTreeSet<usize>,
+    /// The same for an object of numbers and text.
+    objects: BTreeSet<usize>,
 }
 /// What one round of a loop can free.
 #[derive(Clone, Default)]
@@ -42,8 +44,18 @@ pub(super) struct RoundFrees {
     pub(super) tables: u8,
     /// The variables whose text stays.
     pub(super) kept: Vec<usize>,
+    /// The variables whose object stays.
+    pub(super) objects: Vec<KeptObject>,
 }
+#[derive(Clone, Copy)]
+pub(super) struct KeptObject {
+    pub(super) local: usize,
+    pub(super) class: usize,
+    pub(super) plain: PlainClass,
+}
+/// Each costs code at the end of the round.
 const MOST_KEPT: usize = 16;
+const MOST_KEPT_OBJECTS: usize = 4;
 #[derive(Default)]
 pub(super) struct ArrayLifetimes {
     kind: Kind,
@@ -599,11 +611,17 @@ impl<'a> Region<'a> {
                     let rebinds_parameter = self.whole && *local < self.function.parameters;
                     let outlives = !self.whole && !self.declared.contains(local);
                     if (rebinds_parameter || outlives) && !self.free(value) {
-                        let text = matches!(self.function.local_types.get(*local), Some(Ty::Text));
-                        if outlives && text && self.lifetimes.kind == Kind::Handles {
-                            stores.texts.insert(*local);
-                        } else {
-                            stores.anywhere = true;
+                        let handles = outlives && self.lifetimes.kind == Kind::Handles;
+                        match self.function.local_types.get(*local) {
+                            Some(Ty::Text) if handles => {
+                                stores.texts.insert(*local);
+                            }
+                            Some(Ty::Class(class))
+                                if handles && self.program.plain_classes[*class].is_some() =>
+                            {
+                                stores.objects.insert(*local);
+                            }
+                            _ => stores.anywhere = true,
                         }
                     }
                 }
@@ -861,12 +879,41 @@ impl ArrayLifetimes {
     ) -> RoundFrees {
         let round = Region::new(program, self, function, Some((condition, step, body)));
         let stores = round.stores();
-        if stores.anywhere || !stores.parameters.is_empty() || stores.texts.len() > MOST_KEPT {
+        let objects = stores.objects.iter().filter_map(|local| {
+            let Some(Ty::Class(class)) = function.local_types.get(*local) else {
+                return None;
+            };
+            Some(KeptObject {
+                local: *local,
+                class: *class,
+                plain: program.plain_classes[*class]?,
+            })
+        });
+        let objects = objects.collect::<Vec<_>>();
+        let texts = stores.texts.len()
+            + objects
+                .iter()
+                .map(|object| object.plain.text.count_ones() as usize)
+                .sum::<usize>();
+        if stores.anywhere
+            || !stores.parameters.is_empty()
+            || texts > MOST_KEPT
+            || objects.len() > MOST_KEPT_OBJECTS
+        {
             return RoundFrees::default();
         }
+        let mut tables = round.makes();
+        if tables == 0 {
+            return RoundFrees::default();
+        }
+        if !objects.is_empty() {
+            // Only the mark of this table tells which of them the round made.
+            tables |= RECORDS;
+        }
         RoundFrees {
-            tables: round.makes(),
+            tables,
             kept: stores.texts.into_iter().collect(),
+            objects,
         }
     }
 }

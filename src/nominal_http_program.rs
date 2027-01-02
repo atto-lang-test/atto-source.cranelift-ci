@@ -361,7 +361,7 @@ impl RootLower<'_, '_, '_> {
                     .load(I64, flags, self.storage, offset)
             })
         });
-        self.lower.release_handles(marks, &frees.kept)
+        self.lower.release_handles(marks, frees)
     }
     fn return_status(&mut self, status: i64) {
         let status = constant(self.lower.builder, status);
