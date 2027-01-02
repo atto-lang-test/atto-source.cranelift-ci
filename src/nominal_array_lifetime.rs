@@ -275,6 +275,8 @@ fn makes_no_array(program: &Program, value: &Guest) -> bool {
                 | CliOp::TaskScopeClose
                 | CliOp::MailSpawn(..)
                 | CliOp::MailSend(..)
+                | CliOp::MailRequest(..)
+                | CliOp::MailReply(..)
                 | CliOp::MailReserve(_)
                 | CliOp::MailStart(_)
                 | CliOp::MailSlotDrop
@@ -328,6 +330,8 @@ fn copies_its_values(op: CliOp) -> bool {
             | CliOp::EnvText
             | CliOp::Write(..)
             | CliOp::MailSend(..)
+            | CliOp::MailRequest(..)
+            | CliOp::MailReply(..)
             | CliOp::MailRestarted
             | CliOp::MailOutput(_)
             | CliOp::MailStateGet(_)
