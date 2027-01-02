@@ -58,6 +58,9 @@ pub(crate) struct Signature {
     /// The line of the last token.
     pub(crate) end: usize,
     pub(crate) suspends: bool,
+    /// It or its class has type parameters. The program has one copy for each
+    /// type that is used, and none if it is not used.
+    pub(crate) generic: bool,
 }
 
 impl Signature {
@@ -187,6 +190,8 @@ pub(super) struct Plan {
     /// The guards around the current token, as indexes of `guards`.
     pub(super) open: Vec<usize>,
     pub(super) owner: Option<(&'static str, String)>,
+    /// The owner has type parameters.
+    generic_owner: bool,
     pub(super) function: String,
     next: Ordinals,
     refused: Option<String>,
@@ -283,6 +288,7 @@ impl Plan {
             current: None,
             open: Vec::new(),
             owner: None,
+            generic_owner: false,
             function: String::new(),
             next: Ordinals::default(),
             refused: None,
@@ -376,9 +382,23 @@ impl Parser {
     pub(super) fn cover_type(&mut self, owner: Option<(&'static str, &str)>) {
         if let Some(plan) = self.cover.as_mut() {
             plan.owner = owner.map(|(kind, name)| (kind, name.to_owned()));
+            plan.generic_owner = false;
             if let Some((kind, name)) = owner.filter(|(kind, _)| !kind.is_empty()) {
                 plan.kinds.insert(name.to_owned(), kind);
             }
+        }
+    }
+    /// The owner that has just begun has type parameters.
+    pub(super) fn cover_generic_owner(&mut self) {
+        if let Some(plan) = self.cover.as_mut() {
+            plan.generic_owner = true;
+        }
+    }
+    /// The function that ended last has type parameters.
+    pub(super) fn cover_generic(&mut self) {
+        let plan = self.cover.as_mut();
+        if let Some(signature) = plan.and_then(|plan| plan.signatures.last_mut()) {
+            signature.generic = true;
         }
     }
     /// Starts a function whose name is at `token`, and counts its entry.
@@ -605,6 +625,7 @@ impl Parser {
                 result: result.map_or_else(|| "void".into(), type_name),
                 end: 0,
                 suspends: false,
+                generic: plan.generic_owner,
             });
         }
     }
