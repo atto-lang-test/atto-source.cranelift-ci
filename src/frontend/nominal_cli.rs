@@ -81,6 +81,8 @@ pub(crate) enum CliOp {
     TaskAwait,
     TaskCancel,
     TaskDiscard,
+    /// The task is stored in another value, and comes back.
+    TaskKeep,
     TaskScopeOpen,
     /// The scope and how its body ended. Only the last cleanup of a scope.
     TaskScopeClose,

@@ -397,7 +397,7 @@ impl Declarations {
         Ok(self.function_type(suspends, types, result))
     }
     /// Whether a lambda can keep a value of this type. Handles with an end of
-    /// their own, such as sockets, threads, futures and protocol handles, stay
+    /// their own, such as sockets, threads and protocol handles, stay
     /// outside.
     fn captured(&self, ty: Ty) -> bool {
         let part = |ty: Ty| ty == Ty::Void || self.captured(ty);
@@ -420,6 +420,8 @@ impl Declarations {
             | Ty::Channel(_)
             | Ty::Error
             | Ty::ErrorClass(_)
+            | Ty::Future(_)
+            | Ty::TaskFuture(_)
             | Ty::Function(_) => true,
             Ty::Array(id) => part(self.array_element(id)),
             Ty::Option(id) => part(self.option_types.borrow()[id]),

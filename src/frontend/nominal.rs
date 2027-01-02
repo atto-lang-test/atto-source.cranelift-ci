@@ -4316,6 +4316,8 @@ pub(crate) struct Program {
     pub(crate) uses_channel_probe: bool,
     /// Whether `nb` starts a channel operation somewhere.
     pub(crate) starts_channels: bool,
+    /// Whether a task is stored in another value.
+    pub(crate) keeps_tasks: bool,
     pub(crate) uses_nio: bool,
     pub(crate) uses_files: bool,
     pub(crate) uses_env: bool,
@@ -12757,7 +12759,7 @@ fn checked_units(
     uses_dispatch |= declarations.link_lambdas(lambdas, &mut functions);
     let kept = held::resolve(&mut functions, &mut tasks)?;
     uses_cli |= kept.awaits;
-    uses_cli |= kept.awaits_task || kept.discards_task;
+    uses_cli |= kept.awaits_task || kept.discards_task || kept.keeps_task;
     uses_nio |= kept.discards_task;
     uses_http |= awaits_future && kept.awaits_runtime || kept.discards_response;
     uses_dispatch |= kept.dispatch;
@@ -12838,6 +12840,7 @@ fn checked_units(
         uses_cli,
         uses_channel_probe,
         starts_channels,
+        keeps_tasks: kept.keeps_task,
         uses_nio,
         uses_files,
         uses_env,

@@ -305,6 +305,8 @@ impl Origin {
 struct Origins {
     locals: Vec<Vec<Origin>>,
     results: Vec<Origin>,
+    /// What the program stores in fields, lists and other values.
+    stored: Origin,
 }
 impl Origins {
     fn of(&self, body: usize, value: &Value) -> Origin {
@@ -352,6 +354,7 @@ impl Origins {
                 channel: true,
                 ..Origin::default()
             },
+            Value::Cli(CliOp::TaskKeep, task) => self.of(body, &task[0]),
             Value::Http(..) | Value::Cli(..) => Origin {
                 runtime: true,
                 ..Origin::default()
@@ -380,6 +383,16 @@ impl Origins {
         }
         changed
     }
+    /// The same for a use of `value`, which may come from any place that stores one.
+    fn used(&self, body: usize, value: &Value) -> Origin {
+        let mut origin = self.of(body, value);
+        if origin.unknown {
+            origin.task |= self.stored.task;
+            origin.channel |= self.stored.channel;
+            origin.runtime |= self.stored.runtime;
+        }
+        origin
+    }
     /// One step: what `value`, which goes to `place` in `body`, adds.
     fn flow(&mut self, body: usize, place: Place, value: &Value) -> bool {
         let mut changed = false;
@@ -391,10 +404,15 @@ impl Origins {
         let goes_to = match place {
             Place::Local(local) => self.locals[body].get_mut(local),
             Place::Result => self.results.get_mut(body),
-            Place::Elements(_) | Place::Field | Place::Elsewhere => None,
+            Place::Field => Some(&mut self.stored),
+            Place::Elements(_) | Place::Elsewhere => None,
         };
         if let Some(known) = goes_to {
             changed |= known.add(&origin);
+        }
+        for part in stores(value) {
+            let origin = self.of(body, part);
+            changed |= self.stored.add(&origin);
         }
         match value {
             Value::Call(function, all) | Value::SuspCall(function, all) => {
@@ -442,6 +460,8 @@ pub(super) struct Needs {
     pub(super) dispatch: bool,
     /// A task is awaited through a `Future`.
     pub(super) awaits_task: bool,
+    /// A task becomes a part of another value.
+    pub(super) keeps_task: bool,
     /// A task that a call returned is not used.
     pub(super) discards_task: bool,
     pub(super) discards_response: bool,
@@ -512,6 +532,7 @@ pub(super) fn resolve(
             })
             .collect(),
         results: vec![Origin::default(); declared],
+        stored: Origin::default(),
     };
     let mut changed = true;
     while changed {
@@ -534,26 +555,22 @@ pub(super) fn resolve(
         let spare = function.locals;
         let mut used = None;
         walk(&mut function.body, &mut |place, value| {
-            let from = |value: &Value| origins.of(index, value);
-            if matches!(place, Place::Field) && from(value).task {
-                return Err(stored());
+            let from = |value: &Value| origins.used(index, value);
+            for part in stores_mut(value) {
+                if origins.of(index, part).task {
+                    keep(part);
+                    needs.keeps_task = true;
+                }
             }
-            let kept: &[Value] = match value {
-                Value::New(_, _, all) | Value::ArrayNew(all) | Value::Product(_, all) => all,
-                Value::ArrayAdd(_, element, _)
-                | Value::FlatArrayAdd(_, _, element)
-                | Value::ArraySet(_, _, element, _)
-                | Value::FlatArraySet(_, _, _, element)
-                | Value::Sum(_, _, Some(element)) => std::slice::from_ref(&**element),
-                _ => &[],
-            };
-            if kept.iter().any(|value| from(value).task) {
-                return Err(stored());
+            if matches!(place, Place::Field) && origins.of(index, value).task {
+                keep(value);
+                needs.keeps_task = true;
+                return Ok(());
             }
             match value {
                 Value::Http(HttpOp::FutureDiscard, all) => {
                     let origin = from(&all[0]);
-                    if !origin.held.is_empty() || origin.unknown && !runtime {
+                    if !origin.held.is_empty() || origin.unknown && !runtime && !origin.task {
                         return Err(discarded());
                     }
                     if origin.task && !origin.runtime || spawns && !responses {
@@ -567,7 +584,7 @@ pub(super) fn resolve(
                     let origin = from(&all[0]);
                     if origin.channel
                         || origin.runtime
-                        || origin.unknown
+                        || origin.unknown && !origin.task
                         || !origin.held.is_empty()
                         || !spawns
                     {
@@ -663,11 +680,33 @@ fn either(what: &str) -> String {
          await each of them on its own",
     ))
 }
-fn stored() -> String {
-    error(
-        "E_TASK_OWNER: a task cannot be a part of another value yet; \
-         await it, return it, or pass it to a call that is awaited at once",
-    )
+/// The parts of a new or changed value that come from elsewhere.
+fn stores(value: &Value) -> &[Value] {
+    match value {
+        Value::New(_, _, all) | Value::ArrayNew(all) | Value::Product(_, all) => all,
+        Value::ArrayAdd(_, element, _)
+        | Value::FlatArrayAdd(_, _, element)
+        | Value::ArraySet(_, _, element, _)
+        | Value::FlatArraySet(_, _, _, element)
+        | Value::Sum(_, _, Some(element)) => std::slice::from_ref(&**element),
+        _ => &[],
+    }
+}
+fn stores_mut(value: &mut Value) -> &mut [Value] {
+    match value {
+        Value::New(_, _, all) | Value::ArrayNew(all) | Value::Product(_, all) => all,
+        Value::ArrayAdd(_, element, _)
+        | Value::FlatArrayAdd(_, _, element)
+        | Value::ArraySet(_, _, element, _)
+        | Value::FlatArraySet(_, _, _, element)
+        | Value::Sum(_, _, Some(element)) => std::slice::from_mut(&mut **element),
+        _ => &mut [],
+    }
+}
+/// A stored task no longer ends with the function that stored it.
+fn keep(task: &mut Value) {
+    let value = std::mem::replace(task, Value::Int(0));
+    *task = Value::Cli(CliOp::TaskKeep, vec![value]);
 }
 /// A call of a `susp fnc` value becomes a call of the function behind its type.
 fn call_suspending(value: &mut Value) {
