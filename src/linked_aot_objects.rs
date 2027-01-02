@@ -674,7 +674,7 @@ mod tests {
                 "E_LINK_PATTERN_ELEMENT_TYPE",
             ),
             (
-                "pub fnc main(): int { let int x = 1; set x <- 42; return x; }",
+                "pub fnc main(): int { let int x = 1; x = 42; return x; }",
                 "E_PIPE_PARSE",
             ),
             (

@@ -314,7 +314,7 @@ fn explicit_scalar_parameter_rebind_preserves_prior_versions() {
             "E_IMMUTABLE_REBIND",
         ),
         (
-            "fnc main(rebind int n):int{set n <- 42;return n;}",
+            "fnc main(rebind int n):int{n=42;return n;}",
             "E_EXPLICIT_REBIND",
         ),
         (
@@ -363,7 +363,7 @@ fn set_parameter_and_checked_compound_versions() {
             "E_IMMUTABLE_REBIND",
         ),
         (
-            "fnc main(set int n):int{set n <- 42;return n;}",
+            "fnc main(set int n):int{n=42;return n;}",
             "E_EXPLICIT_REBIND",
         ),
         (

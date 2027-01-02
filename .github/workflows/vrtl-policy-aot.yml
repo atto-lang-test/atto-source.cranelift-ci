@@ -36,7 +36,7 @@ jobs:
           test "$(git hash-object tests/fixtures/vrtl_admission.atto)" = 87cbbdcabc55fb25ffda29c54519769fd7f0a339
           test "$(git hash-object tests/vrtl-policy/clock.atto)" = 283459214b3d0dfcf4ebfed7972693de96736bd5
           test "$(git hash-object tests/vrtl-policy/restart.atto)" = 78c5a8202cbd360bbd18959bf86bcc47a47097f3
-          test "$(git hash-object tests/vrtl-policy/dsp.atto)" = 37e9eee288527be38f750eae26ee46d1224131bd
+          test "$(git hash-object tests/vrtl-policy/dsp.atto)" = db4f9b451b28dfe5bfb3383febd05d37999dc0db
           test "$(git hash-object tests/vrtl-ordered-bindings/compute.atto)" = 41d2d2996afd7da02b57ddccb6c80ab5baf4b462
           test "$(git hash-object tests/vrtl-bounded-dsp/dsp-canonical.atto)" = 3a4c34e49784e5105dc9f712a5fd7aa3d5153da1
           cargo test --locked --lib canonical_vrtl_scalar_policy_native_cold_warm -- --nocapture | tee "$RUNNER_TEMP/vrtl-policy.log"
