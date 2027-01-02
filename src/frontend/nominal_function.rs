@@ -287,7 +287,7 @@ impl Parser {
             body
         } else {
             // The value counts as a statement of the function around it.
-            let value = self.cover_value(self.at, |parser| parser.expr(0, depth + 1))?;
+            let value = self.cover_value(self.at, true, |parser| parser.expr(0, depth + 1))?;
             vec![Stmt::Return(Some(value))]
         };
         self.names_lambda_end(names, start);

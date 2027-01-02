@@ -2038,9 +2038,16 @@ impl Parser {
             let head = self.cover_head();
             body.extend(self.cover_statement(head));
             let statement = if matches!(self.peek(), "val" | "const" | "let") {
+                self.cover_binds(head);
                 let stmt = self.binding_decl()?;
                 self.need(";")?;
-                stmt
+                match self.cover_bound(head) {
+                    Some((before, after)) => {
+                        body.extend([before, stmt]);
+                        after
+                    }
+                    None => stmt,
+                }
             } else if let Some(assignment) = self.guard_assignment()? {
                 assignment
             } else if self.peek() == "self"
@@ -2202,7 +2209,6 @@ impl Parser {
             } else if let Some(statement) = self.return_match_blocks(depth)? {
                 statement
             } else if self.eat("return") || self.eat("^") {
-                self.cover_return();
                 let void = self.eat("void");
                 let value = if void || self.peek() == ";" {
                     None
@@ -2424,8 +2430,9 @@ impl Parser {
             self.need(">")?;
         }
         let subject = self.at;
+        let reported = self.cover_binding(head);
         let target = self.expr(0, 0)?;
-        self.cover_match(head, subject);
+        self.cover_match(reported, subject);
         let statement = self.match_arms(target, depth)?;
         self.cover_close();
         Ok(statement)

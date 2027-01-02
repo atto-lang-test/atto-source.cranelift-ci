@@ -43,8 +43,12 @@ are as above. The map target ends in `-nominal-object`.
   actor share the counters, and the hits of a turn that failed or was restarted
   stay.
 - Sites have the line and column that atto-source.rs reports.
-- The arms of a returned `match` are statements. Other `match` arms have no site
-  of their own; the statements in them do.
+- The arms of a `match` that is used as a value are statements. The arms of a
+  `match` statement have no site of their own; the statements in them do. As in
+  atto-source.rs, `val x = match ...` counts three times: the declaration, the
+  match, and giving its value to `x`.
+- A method outside its class has the key of the class: `C.more/1` for
+  `mtd (C self) more(int n)`.
 - A `catch` counts as `error` each time it is entered, and the block of a
   `finally` or `defer` as `cleanup` each time it runs. Their sites are at the
   `try` or `defer`, as in atto-source.rs. When a `try` has more than one
@@ -64,8 +68,7 @@ are as above. The map target ends in `-nominal-object`.
   bytes of the ordinary object.
 
 These fail with `E_COVERAGE_UNSUPPORTED`: imports, modules and namespaces;
-`recover`; `match` inside a larger expression; and `mtd` methods outside a class,
-which have no agreed site key yet.
+HTTP servers and streams; `rt cooperate`; and `recover`.
 
 ## Objects for debugging
 

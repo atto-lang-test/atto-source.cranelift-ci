@@ -49,8 +49,8 @@ fn shared(row: &str) -> String {
     }
 }
 
-/// What a loop variable and the names of a match arm come from, and the names of a
-/// `catch` and a `defer`. atto-source.rs has no record for that.
+/// What a loop variable, the names of a match arm and a local with the value of a
+/// `match` come from, and the names of a `catch` and a `defer`. atto-source.rs has no record for that.
 const ONLY_HERE: &[&str] = &[
     r#""kind":"flow","fn":"main/0","dst":"main/0#v@0","src":"main/0#a@0","rel":"DERIVED_FROM","line":9,"col":16,"guard":"main/0/g0""#,
     r#""kind":"flow","fn":"look/1","dst":"look/1#v@0","src":"look/1#o@0","rel":"DERIVED_FROM","line":3,"col":5,"guard":"look/1/g0""#,
@@ -59,6 +59,10 @@ const ONLY_HERE: &[&str] = &[
     r#""kind":"flow","fn":"h/1","dst":"h/1#v@1","src":"h/1#o@0","rel":"DERIVED_FROM","line":4,"col":5,"guard":"h/1/g0""#,
     r#""kind":"flow","fn":"h/1","dst":"h/1#v@0","src":"h/1#o@0","rel":"DERIVED_FROM","line":13,"col":5,"guard":"h/1/g0""#,
     r#""kind":"flow","fn":"h/1","dst":"h/1#v@1","src":"h/1#o@0","rel":"DERIVED_FROM","line":14,"col":5,"guard":"h/1/g0""#,
+    r#""kind":"flow","fn":"size/2","dst":"size/2#v@0","src":"size/2#o@0","rel":"DERIVED_FROM","line":3,"col":5,"guard":"size/2/g0""#,
+    r#""kind":"flow","fn":"size/2","dst":"size/2#x@0","src":"size/2#k@0","rel":"DERIVED_FROM","line":2,"col":3,"guard":null"#,
+    r#""kind":"flow","fn":"size/2","dst":"size/2#x@0","src":"size/2#o@0","rel":"DERIVED_FROM","line":2,"col":3,"guard":null"#,
+    r#""kind":"flow","fn":"size/2","dst":"size/2#x@0","src":"size/2#v@0","rel":"DERIVED_FROM","line":2,"col":3,"guard":null"#,
     r#""kind":"binding","id":"one/1#e@0","fn":"one/1","name":"e","type":"Error","mutable":false,"role":"local","param_index":null,"line":6,"col":43"#,
     r#""kind":"binding","id":"both/1#e@0","fn":"both/1","name":"e","type":"Error","mutable":false,"role":"local","param_index":null,"line":12,"col":18"#,
     r#""kind":"binding","id":"nested/1#e@0","fn":"nested/1","name":"e","type":"Error","mutable":false,"role":"local","param_index":null,"line":30,"col":18"#,
@@ -106,7 +110,7 @@ fn functions_guards_and_sites_are_those_of_the_reference_compiler() {
     for entry in folders.map(|name| fs::read_dir(base.join(name)).unwrap()) {
         compared += compare(entry);
     }
-    assert_eq!(compared, 17);
+    assert_eq!(compared, 19);
 }
 fn compare(entries: fs::ReadDir) -> usize {
     let mut compared = 0;

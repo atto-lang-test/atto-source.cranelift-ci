@@ -105,7 +105,7 @@ A function is `full` when nothing is missing. Otherwise its `gaps` say what is:
 | `match arms are guarded by the subject only` | which arm a record is in |
 
 `--index-nominal-facts-v1` reads one closed source. It refuses programs with
-imports, namespaces, modules or a `match` inside an expression with `E_INDEX_UNSUPPORTED`, as
+imports, namespaces or modules with `E_INDEX_UNSUPPORTED`, as
 coverage objects do. The command in the next section accepts them.
 `--index-facts-v1` is unchanged: it covers closed `int` and `bool` programs,
 without positions.
@@ -132,8 +132,7 @@ The facts are those of `--index-nominal-facts-v1`, and also cover:
   are not listed either, and a call into one is one of a built-in.
 - **Files without `main`**, which others import.
 - **Modules.** `twice` in `module text` is `text.twice/1`.
-- **Statements that have no counter yet**: methods
-  outside their class, and `match` in an expression. A
+- **Statements that have no counter yet**: `rt cooperate`, HTTP servers and streams. A
   source with one of these has functions, parameters and calls, but no `site` and
   `guard` records. Every function then has the gap
   `statements-and-guards-not-exported`, and a call is told apart from others of
