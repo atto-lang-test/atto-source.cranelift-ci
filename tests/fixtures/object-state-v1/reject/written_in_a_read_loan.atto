@@ -1,4 +1,4 @@
-// expect: error
+// expect: E_MUTABILITY
 define class Point as
   pub let int x;
   constructor(int x) { self.x = x; }
