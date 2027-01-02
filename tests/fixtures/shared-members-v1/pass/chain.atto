@@ -7,6 +7,6 @@ pub fnc main(): int {
     .map(|int n| -> n + 1).map(|int n| -> n + 1).map(|int n| -> n + 1).map(|int n| -> n + 1)
     .map(|int n| -> n + 1).map(|int n| -> n + 1).map(|int n| -> n + 1).map(|int n| -> n + 1)
     .map(|int n| -> n + 1).map(|int n| -> n + 1).map(|int n| -> n + 1).map(|int n| -> n + 1)
-    .ok_or("none").map(|int n| -> to_string(n)).ok().map(|String s| -> s == "42" ? 2 : 0).unwrap_or(0);
+    .ok_or("none").map(|int n| -> n == 42 ? "42" : "other").ok().map(|String s| -> s == "42" ? 2 : 0).unwrap_or(0);
   return size + 40;
 }

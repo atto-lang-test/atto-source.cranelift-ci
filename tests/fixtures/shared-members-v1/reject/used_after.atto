@@ -1,4 +1,4 @@
-// moved
+// E_MOVED
 define class Box as
   pub val int size;
   pub constructor(int size) { self.size = size; }

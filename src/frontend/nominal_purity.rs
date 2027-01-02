@@ -197,8 +197,7 @@ impl<'a> Effects<'a> {
             | Value::ProductIndex(_, _, left, right)
             | Value::ArrayGet(left, right)
             | Value::Row(left, right)
-            | Value::ArrayGetCopy(_, left, right)
-            | Value::SumUnwrapOr(_, left, right) => {
+            | Value::ArrayGetCopy(_, left, right) => {
                 self.value(left);
                 self.value(right);
             }

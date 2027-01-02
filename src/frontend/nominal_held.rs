@@ -88,8 +88,7 @@ fn parts(value: &mut Value) -> (Option<&mut Vec<Instruction>>, Vec<&mut Value>) 
         | Value::ArrayGetCopy(_, a, b)
         | Value::ArrayAdd(a, b, _)
         | Value::FlatArrayAdd(_, a, b)
-        | Value::Row(a, b)
-        | Value::SumUnwrapOr(_, a, b) => vec![&mut **a, &mut **b],
+        | Value::Row(a, b) => vec![&mut **a, &mut **b],
         Value::Choose(a, b, c)
         | Value::Replace(a, b, c)
         | Value::ArraySet(a, b, c, _)

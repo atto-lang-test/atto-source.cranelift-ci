@@ -4037,7 +4037,6 @@ pub(crate) enum Value {
     Sum(i64, i64, Option<Box<Value>>),
     SumTest(i64, i64, Box<Value>),
     SumUnwrap(i64, i64, Box<Value>),
-    SumUnwrapOr(i64, Box<Value>, Box<Value>),
     InterfaceCast(Box<Value>),
     /// The class and function of each implementation, the receiver, arguments.
     /// A call of a function value has its environments in place of classes.
@@ -9867,31 +9866,15 @@ impl<'d> Checker<'d> {
                         return self.cli_channel_close(receiver, args);
                     }
                     if let Some(schema) = Declarations::sum_schema(receiver.ty) {
-                        if name == "unwrap_or" {
-                            let [fallback] = args else {
-                                return Err(error("unwrap_or needs one fallback value"));
-                            };
-                            let payload = self.declarations.sum_payload(receiver.ty, true)?;
-                            if payload.owner() {
-                                return Err(error("unwrap_or currently requires Copy payload"));
-                            }
-                            let fallback = self
-                                .expression_expected(scope, fallback, Some(payload))?
-                                .expect(payload, false)?;
-                            return Ok(TypedValue::plain(
-                                payload,
-                                Value::SumUnwrapOr(
-                                    schema,
-                                    Box::new(receiver.value),
-                                    Box::new(fallback),
-                                ),
-                            ));
-                        }
                         if name == "expect" {
                             let [message] = args else {
                                 return Err(error("expect requires one String message"));
                             };
                             return self.expect_success(scope, receiver, message);
+                        }
+                        if let Some(wrong) = self.shared_member_arity(receiver.ty, name, args.len())
+                        {
+                            return Err(wrong);
                         }
                         if !args.is_empty() {
                             return Err(error("sum inspection arity"));

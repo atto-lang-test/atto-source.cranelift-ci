@@ -1,16 +1,20 @@
-//! `option.map(f)`, `result.and_then(f)` and the other methods of `Option` and
-//! `Result` whose bodies are shared Atto functions. atto-common-source lists them
-//! in contracts/virtual-members-v1; the bodies are `alloc/option_with` and
-//! `alloc/result_with`.
+//! `option.map(f)`, `result.and_then(f)`, `array.filter(f)` and the other methods
+//! whose bodies are shared Atto functions. atto-common-source lists them in
+//! contracts/virtual-members-v1; the bodies are `alloc/option_with`,
+//! `alloc/result_with` and `alloc/array_with`.
 //!
 //! `value.map(f)` is a call of the shared `map(value, f)`. A program that may use
-//! such a method gets the two files as units of its own, like the built-in pairs.
+//! such a method gets the files as units of its own, like the built-in pairs.
 //! They are generic functions, so the call is an open site (`inference`), and its
 //! answer puts the value in front of the other arguments.
 use super::*;
 use std::sync::OnceLock;
 
-const FILES: [(Of, &str); 2] = [
+const FILES: [(Of, &str); 3] = [
+    (
+        Of::Array,
+        include_str!("../../stdlib/alloc/array_with.atto"),
+    ),
     (
         Of::Option,
         include_str!("../../stdlib/alloc/option_with.atto"),
@@ -23,6 +27,7 @@ const FILES: [(Of, &str); 2] = [
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Of {
+    Array,
     Option,
     Result,
 }
@@ -30,7 +35,7 @@ pub(super) enum Of {
 /// How the value that has the method is passed.
 #[derive(Clone, Copy)]
 pub(super) enum Receiver {
-    /// A value that nothing else owns.
+    /// As it is: a value that nothing else owns, or an array, which is only lent.
     Given,
     /// The method takes the value of a name or a field.
     Taken,
@@ -38,7 +43,7 @@ pub(super) enum Receiver {
     Copied,
 }
 
-/// The names in the two files.
+/// The names in the files.
 fn names() -> &'static HashSet<&'static str> {
     static NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
     NAMES.get_or_init(|| {
@@ -113,22 +118,26 @@ impl Checker<'_> {
     /// The unit with the body of `ty.name(...)`, if that is a shared function.
     pub(super) fn shared_member(&self, ty: Ty, name: &str, arity: usize) -> Option<(Of, usize)> {
         let of = match ty {
+            Ty::Array(_) => Of::Array,
             Ty::Option(_) => Of::Option,
             Ty::Result(_) => Of::Result,
             _ => return None,
         };
-        // This one only reads the value, so the checker has it itself.
-        let held = self.declarations.sum_payload(ty, true).ok()?;
-        if of == Of::Option && name == "unwrap_or" && !held.owner() {
-            return None;
-        }
         let templates = &self.declarations.templates;
         let unit = *templates.members.get(&of)?;
         let key = (unit, name.to_owned(), arity + 1);
         templates.functions.contains_key(&key).then_some((of, unit))
     }
+    /// The error for a shared method with the wrong number of arguments.
+    pub(super) fn shared_member_arity(&self, ty: Ty, name: &str, found: usize) -> Option<String> {
+        let takes = (0..4).find(|count| self.shared_member(ty, name, *count).is_some())?;
+        Some(error(format!(
+            "E_ARITY: {name} takes {takes} argument(s), found {found}"
+        )))
+    }
     pub(super) fn receiver_use(&self, scope: &Scope, receiver: &Expr, ty: Ty) -> Receiver {
         let place = match receiver {
+            _ if matches!(ty, Ty::Array(_)) => false,
             Expr::Name(name) => scope.contains_key(name),
             Expr::Member(..) | Expr::Index(..) => true,
             _ => false,

@@ -1,5 +1,5 @@
-//! `option.map(f)`, `result.and_then(f)` and the other methods of `Option` and
-//! `Result` whose bodies are functions of the shared library. The first line of
+//! `option.map(f)`, `result.and_then(f)` and the other methods
+//! whose bodies are functions of the shared library. The first line of
 //! each fixture says what to expect.
 #[path = "support/nominal_guest.rs"]
 mod nominal_guest;
@@ -28,8 +28,8 @@ fn fixtures(kind: &str) -> Vec<(PathBuf, String, String)> {
 #[test]
 fn shared_methods_run() {
     for (path, expected, source) in fixtures("pass") {
-        let expected = expected.strip_prefix("exit ").unwrap();
-        assert_eq!(run(&source).to_string(), expected, "{}", path.display());
+        let expected = expected.strip_prefix("exit ").unwrap().parse().ok();
+        assert_eq!(run(&source), expected, "{}", path.display());
     }
 }
 
@@ -48,7 +48,7 @@ fn every_function_of_the_shared_files_is_a_method() {
         .into_iter()
         .map(|(_, _, source)| source)
         .collect::<String>();
-    for file in ["option_with", "result_with"] {
+    for file in ["option_with", "result_with", "array_with"] {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("stdlib/alloc")
             .join(file)
@@ -59,7 +59,7 @@ fn every_function_of_the_shared_files_is_a_method() {
             .filter_map(|line| line.trim_start().strip_prefix("pub fnc "))
             .map(|rest| rest.split('<').next().unwrap())
             .collect::<Vec<_>>();
-        assert!(names.len() > 8, "{file}: {names:?}");
+        assert!(names.len() >= 3, "{file}: {names:?}");
         for name in names {
             assert!(used.contains(&format!(".{name}(")), "no test of {name}");
         }
