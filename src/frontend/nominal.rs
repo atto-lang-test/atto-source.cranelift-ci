@@ -48,6 +48,8 @@ mod enums;
 mod errors;
 #[path = "nominal_function.rs"]
 mod function;
+#[path = "nominal_started.rs"]
+mod started;
 pub(crate) use function::Targets;
 #[allow(unused_imports)] // Used by the copy in atto-source.rs.
 pub(crate) use interface::{ActorInterface, ActorKind, ActorType, Reference, Widths};
@@ -170,6 +172,7 @@ fn lex_at(source: &str) -> Result<(Vec<String>, Vec<usize>), String> {
                     | "share"
                     | "take"
                     | "copy"
+                    | "nb"
                     | "stop"
                     | "throw"
                     | "raise"
@@ -442,6 +445,8 @@ enum Expr {
     SelectStatic(TypeSyntax, Vec<SelectArmSyntax>),
     ChannelNew(TypeSyntax, Box<Expr>),
     TryChannelWrite(Box<Expr>, Box<Expr>),
+    /// `nb writech ch, v`. `nb readch ch` is a prefix.
+    StartChannelWrite(Box<Expr>, Box<Expr>),
     Variant(Box<Expr>, Vec<(String, Expr)>),
     /// `ActorTargets<T>` or `ActorSlot<A>` before `.`.
     Type(TypeSyntax),
@@ -1381,7 +1386,11 @@ impl Parser {
             self.need("}")?;
             self.names_state_end(names, Some(block));
             Expr::Task(result, body)
-        } else if self.eat("try") {
+        } else if let Some(started) = self.started_operation(depth)? {
+            started
+        } else if self.peek() == "try" {
+            self.one_channel_word()?;
+            self.at += 1;
             if !matches!(self.peek(), "readch" | "writech" | "select") {
                 self.try_value(depth)?
             } else if self.eat("writech") {
@@ -2139,7 +2148,9 @@ impl Parser {
                 break;
             } else if self.eat("writech") {
                 self.write_channel()?
-            } else if self.eat("do") {
+            } else if self.peek() == "do" {
+                self.one_channel_word()?;
+                self.at += 1;
                 if let Some(negated) = self.conditional_head() {
                     body.push(self.branch(negated, Some("then"), depth, head, None)?);
                     continue;
@@ -2183,6 +2194,10 @@ impl Parser {
                 let body = self.statements(&["}"], depth + 1)?;
                 self.need("}")?;
                 Stmt::TaskScope(body)
+            } else if self.at_attempt() {
+                return Err(error(
+                    "E_UNUSED: an attempt gives what came of it; use it, as in 'match try writech ch, v over'",
+                ));
             } else if self.bare_try() {
                 return Err(error(
                     "E_TRY_VALUE: 'try … end' gives a value; write 'do try … end' for the statement",
@@ -4265,6 +4280,8 @@ pub(crate) struct Program {
     pub(crate) uses_http: bool,
     pub(crate) uses_cli: bool,
     pub(crate) uses_channel_probe: bool,
+    /// Whether `nb` starts a channel operation somewhere.
+    pub(crate) starts_channels: bool,
     pub(crate) uses_nio: bool,
     pub(crate) uses_files: bool,
     pub(crate) uses_env: bool,
@@ -6620,6 +6637,7 @@ struct Checker<'a> {
     awaits_future: bool,
     uses_cli: bool,
     uses_channel_probe: bool,
+    starts_channels: bool,
     uses_nio: bool,
     uses_files: bool,
     uses_env: bool,
@@ -6761,6 +6779,7 @@ impl<'d> Checker<'d> {
             awaits_future: false,
             uses_cli: false,
             uses_channel_probe: false,
+            starts_channels: false,
             uses_nio: false,
             uses_files: false,
             uses_env: false,
@@ -6902,6 +6921,15 @@ impl<'d> Checker<'d> {
     }
     fn can_suspend(&self) -> bool {
         self.member_suspends.unwrap_or(self.signature.suspends)
+    }
+    /// Whether a task or an operation on a channel may start here. An ordinary
+    /// function starts it in the scope of its caller.
+    fn can_start(&self) -> bool {
+        let ordinary = self.signature.actor.is_none()
+            && !self.signature.routine
+            && self.signature.constructor.is_none()
+            && self.member_suspends.is_none();
+        (self.can_suspend() || ordinary) && self.state_guard.is_none()
     }
     fn coerce(&self, value: TypedValue, expected: Ty) -> Result<TypedValue, String> {
         if value.ty == expected {
@@ -8072,6 +8100,10 @@ impl<'d> Checker<'d> {
             {
                 return Ok(value);
             }
+            // Whoever asked decides whether the handle may stay here, as for a task.
+            if fresh_task_as_future(&value, expected) {
+                return Ok(value);
+            }
             self.coerce(value, expected)
         } else {
             Ok(value)
@@ -8739,6 +8771,9 @@ impl<'d> Checker<'d> {
             Expr::TryChannelWrite(channel, value) => {
                 return self.cli_try_channel_write(scope, channel, value);
             }
+            Expr::StartChannelWrite(channel, value) => {
+                return self.start_channel_write(scope, channel, value);
+            }
             Expr::List(_) => return Err(error("a list literal needs a declared Array type here")),
             Expr::Function(syntax) => return self.lambda(scope, syntax, None),
             Expr::Lambda(..) | Expr::NamedArg(..) | Expr::Symbol(..) => {
@@ -9162,6 +9197,7 @@ impl<'d> Checker<'d> {
                 }
                 "readch" => return self.cli_read(scope, operand),
                 "try readch" => return self.cli_try_read(scope, operand),
+                "nb readch" => return self.start_channel_read(scope, operand),
                 "stop!" => return self.generic_stop(scope, operand),
                 "trap!" | "trap" | "trap!?" => {
                     let preserve = op == "trap!?";
@@ -12512,6 +12548,7 @@ fn checked_units(
     let mut awaits_future = false;
     let mut uses_cli = false;
     let mut uses_channel_probe = false;
+    let mut starts_channels = false;
     let mut uses_nio = false;
     let mut uses_files = false;
     let mut uses_env = false;
@@ -12570,7 +12607,7 @@ fn checked_units(
         functions[function_index] = Some(Function {
             routine: signature.routine,
             suspends: signature.suspends,
-            spawns_tasks: !checker.tasks.is_empty(),
+            spawns_tasks: !checker.tasks.is_empty() || checker.starts_channels,
             gives_task: false,
             actor: signature.actor.filter(|_| method_effects.is_none()),
             result: signature.result,
@@ -12587,6 +12624,7 @@ fn checked_units(
         awaits_future |= checker.awaits_future;
         uses_cli |= checker.uses_cli;
         uses_channel_probe |= checker.uses_channel_probe;
+        starts_channels |= checker.starts_channels;
         uses_nio |= checker.uses_nio;
         uses_files |= checker.uses_files;
         uses_env |= checker.uses_env;
@@ -12694,6 +12732,7 @@ fn checked_units(
         uses_http,
         uses_cli,
         uses_channel_probe,
+        starts_channels,
         uses_nio,
         uses_files,
         uses_env,

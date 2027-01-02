@@ -107,7 +107,7 @@ fn whole_try(value: &mut Expr) -> Option<&mut Expr> {
 
 impl Parser {
     /// Whether `try` here is one attempt at a channel, which opens no block.
-    fn at_attempt(&self) -> bool {
+    pub(super) fn at_attempt(&self) -> bool {
         self.peek() == "try"
             && self
                 .tokens
@@ -125,6 +125,7 @@ impl Parser {
                 "'try' before a channel word is one attempt that does not wait; start the body with 'do readch ch;' or 'do writech ch, v;'",
             ));
         }
+        self.one_channel_word()?;
         self.need("try")?;
         if self.peek() == "{" {
             return Err(refuse("'do try' takes no braces; write 'do try … end'"));
