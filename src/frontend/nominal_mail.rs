@@ -7,6 +7,11 @@ use super::*;
 
 /// Runtime kind of an array in actor state (NativeSourceMailActorsV1.h).
 pub(crate) const STATE_ARRAY: u64 = 4;
+/// The same for an array of text, which the actor keeps a copy of.
+pub(crate) const STATE_TEXT_ARRAY: u64 = 5;
+pub(crate) fn is_state_array(kind: u64) -> bool {
+    matches!(kind, STATE_ARRAY | STATE_TEXT_ARRAY)
+}
 
 pub(crate) struct MailActorSignature {
     pub(crate) messages: Vec<Ty>,
@@ -81,13 +86,13 @@ impl MailActorSignature {
     /// Position among all arrays of the actor of the one in `cell`.
     fn state_array(&self, cell: usize) -> usize {
         let before = &self.state_kinds[..cell];
-        before.iter().filter(|kind| **kind == STATE_ARRAY).count()
+        before.iter().filter(|kind| is_state_array(**kind)).count()
     }
 }
 impl MailActorProgram {
     pub(crate) fn state_arrays(&self) -> usize {
         let kinds = self.state_kinds.iter();
-        kinds.filter(|kind| **kind == STATE_ARRAY).count()
+        kinds.filter(|kind| is_state_array(**kind)).count()
     }
 }
 
@@ -122,14 +127,18 @@ impl Parser {
             op @ ("+" | "-" | "*" | "/") if token(self.at + 4) == "=" => Some(op.to_owned()),
             _ => return Ok(None),
         };
+        let head = self.at;
         let binding = self.name()?;
         self.need(".")?;
-        let target = Expr::Member(Box::new(Expr::Name(binding)), self.name()?);
+        let field = self.name()?;
+        let target = Expr::Member(Box::new(Expr::Name(binding)), field.clone());
         if operator.is_some() {
             self.at += 1;
         }
         self.need("=")?;
+        let start = self.at;
         let value = self.expr(0, 0)?;
+        self.names_field(head, &field, start, operator.is_some());
         self.need(";")?;
         let value = match operator {
             Some(op) => Expr::Binary(op, Box::new(target.clone()), Box::new(value)),
@@ -476,9 +485,12 @@ impl Declarations {
         self.mail_actors.contains(&actor)
     }
     /// The arrays a state field of type `ty` owns: one, or one per column.
-    /// The actor keeps them apart from the memory of its messages, so an
-    /// element cannot refer to anything.
     pub(super) fn state_arrays(&self, ty: Ty) -> Result<usize, String> {
+        Ok(self.state_array_kinds(ty)?.len())
+    }
+    /// The runtime kind of each of them. The actor keeps them apart from the
+    /// memory of its messages, so an element cannot refer to anything there.
+    fn state_array_kinds(&self, ty: Ty) -> Result<Vec<u64>, String> {
         let elements: Vec<Ty> = match ty {
             Ty::Array(element) => vec![self.array_element(element)],
             Ty::Class(store) => match self.classes[store].rows {
@@ -486,19 +498,18 @@ impl Declarations {
                     let fields = self.classes[class].fields.iter();
                     fields.map(|field| field.ty).collect()
                 }
-                None => return Ok(0),
+                None => return Ok(vec![]),
             },
-            _ => return Ok(0),
+            _ => return Ok(vec![]),
         };
-        if elements
-            .iter()
-            .any(|ty| !matches!(ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Enum(_)))
-        {
-            return Err(error(
-                "E_STATE: an array in actor state holds int, double, bool or plain enum values",
-            ));
-        }
-        Ok(elements.len())
+        let kind = |ty: &Ty| match ty {
+            Ty::Int | Ty::Double | Ty::Bool | Ty::Enum(_) => Ok(STATE_ARRAY),
+            Ty::Text => Ok(STATE_TEXT_ARRAY),
+            _ => Err(error(
+                "E_STATE: an array in actor state holds int, double, bool, String or plain enum values",
+            )),
+        };
+        elements.iter().map(kind).collect()
     }
     /// Whether a value of this type names a running actor.
     fn holds_actor(&self, ty: Ty) -> bool {
@@ -560,7 +571,7 @@ impl Declarations {
         if receive.result.name.as_slice() != ["void"] {
             return Err(error("E_TYPE: actor receive returns void"));
         }
-        let payload = self.resolve_member(unit, &message.ty.args[0])?;
+        let payload = self.resolve_sent(unit, &message.ty.args[0])?;
         let messages = self.union_members(payload);
         if messages.iter().any(|ty| {
             !matches!(
@@ -604,7 +615,7 @@ impl Declarations {
             .0
             .params
             .iter()
-            .map(|param| self.resolve_member(unit, &param.ty))
+            .map(|param| self.resolve_sent(unit, &param.ty))
             .collect::<Result<Vec<_>, _>>()?;
         let init_layouts = layouts(&init_types)?;
         let init_names = first.0.params.iter().map(|param| param.name.clone());
@@ -638,7 +649,7 @@ impl Declarations {
         let (mut fields, mut defaults) = (vec![], vec![]);
         let (mut state_kinds, mut slots, mut literals) = (vec![], vec![], vec![]);
         for field in actor.fields {
-            let ty = self.resolve_member(unit, &field.ty)?;
+            let ty = self.resolve_sent(unit, &field.ty)?;
             if actor.durable && self.holds_actor(ty) {
                 return Err(error(format!(
                     "E_NON_PERSISTABLE_STATE: an ActorRef cannot be stored, because the actor it names may be gone: {}",
@@ -650,10 +661,17 @@ impl Declarations {
                 ty,
                 cell: state_kinds.len(),
             });
-            match self.state_arrays(ty)? {
-                0 => state_kinds.extend(self.state_kinds(ty)?),
-                arrays => state_kinds.extend(std::iter::repeat_n(STATE_ARRAY, arrays)),
+            let mut kinds = self.state_array_kinds(ty)?;
+            if actor.durable && kinds.contains(&STATE_TEXT_ARRAY) {
+                return Err(error(format!(
+                    "E_NON_PERSISTABLE_STATE: an array of String cannot be stored yet: {}",
+                    field.name
+                )));
             }
+            if kinds.is_empty() {
+                kinds = self.state_kinds(ty)?;
+            }
+            state_kinds.extend(kinds);
             let kept = field
                 .init
                 .as_ref()
