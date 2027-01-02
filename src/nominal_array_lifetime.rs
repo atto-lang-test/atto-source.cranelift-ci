@@ -187,9 +187,13 @@ fn walk_value<'a>(value: &'a Guest, visit: &mut dyn FnMut(Node<'a>)) {
             }
         }
         Guest::Await(_, future) | Guest::TrapAwait(_, future) => walk_value(future, visit),
+        Guest::CliStaticSelect(_, _, streams, arms) => {
+            for value in streams.iter().chain(arms.iter().map(|(_, arm)| arm)) {
+                walk_value(value, visit);
+            }
+        }
         // Not followed: the visitor sees the operation and gives up there.
         Guest::Http(..)
-        | Guest::CliStaticSelect(..)
         | Guest::CliMixedSelect(..)
         | Guest::TaskSpawn(..)
         | Guest::TaskSpawnV2(..)
@@ -208,7 +212,8 @@ fn not_followed(kind: Kind, value: &Guest) -> bool {
             | Guest::ActorInline(..)
             | Guest::SuspCall(..)
             | Guest::Await(..)
-            | Guest::TrapAwait(..) => return false,
+            | Guest::TrapAwait(..)
+            | Guest::CliStaticSelect(..) => return false,
             Guest::Cli(op, _) => return !copies_its_values(*op),
             _ => {}
         }
@@ -322,12 +327,17 @@ fn makes_no_array(program: &Program, value: &Guest) -> bool {
 }
 
 /// The runtime keeps no handle that it is given: it copies text and messages.
+/// A read is given only its stream, and what it returns is new.
 fn copies_its_values(op: CliOp) -> bool {
     matches!(
         op,
         CliOp::Nio(NioOp::Sleep | NioOp::ReadText | NioOp::WriteText)
             | CliOp::EnvState
             | CliOp::EnvText
+            | CliOp::Stdin
+            | CliOp::Read(..)
+            | CliOp::Select(..)
+            | CliOp::StreamNext(..)
             | CliOp::Write(..)
             | CliOp::MailSend(..)
             | CliOp::MailRestarted
@@ -624,6 +634,7 @@ impl<'a> Region<'a> {
                     Guest::ArrayGet(..) if self.lifetimes.copies_state_text => TEXT,
                     Guest::TextFromCodepoints(..)
                     | Guest::Cli(..)
+                    | Guest::CliStaticSelect(..)
                     | Guest::Await(..)
                     | Guest::TrapCall(..)
                     | Guest::TrapAwait(..) => TEXT | RECORDS,
