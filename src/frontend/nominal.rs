@@ -9100,7 +9100,6 @@ impl<'d> Checker<'d> {
                 } else {
                     self.expression(scope, receiver)?
                 };
-                self.require_named(&receiver)?;
                 self.note_property(Some(receiver.ty), name);
                 if self.extension(receiver.ty, name).is_some() {
                     return Err(error(format!(
@@ -11684,16 +11683,17 @@ impl<'d> Checker<'d> {
                             continue;
                         }
                         let before = self.temporary_loans.clone();
-                        // A field that was moved out may be set again.
+                        // A field that was moved out may be set again, also while
+                        // other fields are still empty.
                         let empty = self.emptied_field(scope, receiver, name);
-                        if let Some((local, field)) = &empty {
+                        let moved = empty.as_ref().map(|(local, _)| {
                             let binding = scope.get_mut(local).expect("checked binding");
-                            binding.moved_fields.remove(field);
-                        }
+                            std::mem::take(&mut binding.moved_fields)
+                        });
                         let receiver = self.expression(scope, receiver)?;
-                        if let Some((local, field)) = &empty {
+                        if let (Some((local, _)), Some(moved)) = (&empty, moved) {
                             let binding = scope.get_mut(local).expect("checked binding");
-                            binding.moved_fields.insert(*field);
+                            binding.moved_fields = moved;
                         }
                         if matches!(receiver.ty, Ty::Row(_)) {
                             let code = self.set_row_field(scope, receiver, name, value, &before)?;

@@ -443,3 +443,31 @@ fn a_field_of_a_field_is_taken_once_and_only_from_an_owner() {
         assert!(compile(&source).is_err(), "accepted: {body}");
     }
 }
+
+#[test]
+fn several_taken_fields_can_be_set_again_one_by_one() {
+    let source = format!(
+        "{NESTED}
+fnc size(Outer o): int {{ return o.step.n + o.other.n; }}
+pub fnc main(): int {{
+  let Outer o = new Outer();
+  val a = take! o.step;
+  val b = take! o.other;
+  set o.step <- new Step();
+  set o.other <- new Step();
+  return size(o) + a.n + b.n + size(o);
+}}"
+    );
+    assert_eq!(run(&source), 6);
+    for body in [
+        "val a = take! o.step; val b = take! o.other; set o.step <- new Step(); return size(o);",
+        "val a = take! o.step; val b = take! o.other; set o.step <- new Step(); return o.other.n;",
+    ] {
+        let source = format!(
+            "{NESTED}
+fnc size(Outer o): int {{ return o.step.n + o.other.n; }}
+pub fnc main(): int {{ let Outer o = new Outer(); {body} }}"
+        );
+        assert!(compile(&source).is_err(), "accepted: {body}");
+    }
+}
