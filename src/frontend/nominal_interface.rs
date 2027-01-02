@@ -129,7 +129,10 @@ impl Declarations {
         let all = (1, words.len() - 1);
         if let Ty::Result(index) = ty {
             let (ok, err) = self.result_types.borrow()[index];
-            let (ok, err) = (self.words(ok, &mut vec![ty]), self.words(err, &mut vec![ty]));
+            let (ok, err) = (
+                self.words(ok, &mut vec![ty]),
+                self.words(err, &mut vec![ty]),
+            );
             if text_apart(&ok, &err) {
                 return vec![(1 + ok.len(), err.len()), (1, ok.len())];
             }
@@ -321,7 +324,8 @@ impl Declarations {
 /// find it, so no word is text in one case and something else in the other.
 fn text_apart(ok: &[Ty], err: &[Ty]) -> bool {
     let error = |ty: &Ty| matches!(ty, Ty::Error | Ty::ErrorClass(_));
-    (ok.iter().zip(err)).any(|(ok, err)| (*ok == Ty::Text) != (*err == Ty::Text) && !error(ok) && !error(err))
+    (ok.iter().zip(err))
+        .any(|(ok, err)| (*ok == Ty::Text) != (*err == Ty::Text) && !error(ok) && !error(err))
 }
 
 /// A word that two cases of a `Result` share. Nobody can look into an error.
