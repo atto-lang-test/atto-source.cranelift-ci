@@ -14,6 +14,7 @@ mod counted_static_ready;
 mod counter;
 mod coverage_v1;
 pub mod critical_gate;
+mod event_sourced_calls;
 mod event_sourced_native;
 mod event_sourced_reader;
 mod frontend;
@@ -859,6 +860,9 @@ fn run() -> Result<(), String> {
             print!("{}", nominal_native::actor_code(&program)?);
             print!("{}", nominal_frontend::actor_messages(&program));
             return Ok(());
+        }
+        if program.uses_durable_calls {
+            return Err("E_EVENT_SOURCED_CALL: only atto-source.llvm can run a program that sends commands to event-sourced actors so far".into());
         }
         let object = match mode.as_str() {
             "emit-fuzz-nominal-object-v1" => nominal_native::emit_hooked(&program, true, false)?,
