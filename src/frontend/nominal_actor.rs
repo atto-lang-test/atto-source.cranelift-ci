@@ -962,7 +962,11 @@ impl Checker<'_> {
             let Some(binding) = scope.get(&name) else {
                 continue;
             };
-            let ty = binding.ty;
+            // Of a task declared as a Future, only the result goes along.
+            let ty = match binding.ty {
+                Ty::TaskFuture(at) if binding.task_as_future => Ty::Future(at),
+                ty => ty,
+            };
             let shared = matches!(
                 ty,
                 Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::ActorRef(_) | Ty::Channel(_)
