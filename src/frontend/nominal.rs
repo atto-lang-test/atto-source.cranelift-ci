@@ -88,7 +88,7 @@ pub(crate) use generic_actor::{
     ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA,
     PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
 };
-pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
+pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA, STATE_TEXT_ARRAY};
 #[allow(unused_imports)] // used by the CLI, not the library build
 pub(crate) use messages::actor_messages;
 pub(crate) use migration::{MailDefault, MailField};
