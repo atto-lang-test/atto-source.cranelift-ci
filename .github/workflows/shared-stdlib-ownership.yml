@@ -21,6 +21,6 @@ concurrency:
 
 jobs:
   audit:
-    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@3c716b366eaa0ed6be6ce5711299d02636eb1f17
+    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@967e030f37d881b569a9276b15203401e5cc9522
     with:
-      tool_revision: '3c716b366eaa0ed6be6ce5711299d02636eb1f17'
+      tool_revision: '967e030f37d881b569a9276b15203401e5cc9522'
