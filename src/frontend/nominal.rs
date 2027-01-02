@@ -48,7 +48,7 @@ mod errors;
 mod function;
 pub(crate) use function::Targets;
 #[allow(unused_imports)] // Used by the copy in atto-source.rs.
-pub(crate) use interface::{ActorInterface, ActorKind, ActorType, Widths};
+pub(crate) use interface::{ActorInterface, ActorKind, ActorType, Reference, Widths};
 #[path = "nominal_export.rs"]
 mod export;
 #[path = "nominal_extension.rs"]
@@ -8694,7 +8694,7 @@ impl<'d> Checker<'d> {
                         .actor
                         .is_some_and(|id| self.declarations.actors[id].owned_state())
                     {
-                        return self.generic_state_read(index, ty, mutable);
+                        return self.generic_state_read(scope, index, ty, mutable);
                     }
                     if ty == Ty::Text {
                         return Err(error(
@@ -13316,6 +13316,37 @@ pub fnc main(): int { return 0; }";
             .collect();
         // The fields of `Line` use the places of `Box`.
         assert_eq!(words, [1, 3, 4, 4, 1]);
+    }
+
+    #[test]
+    fn a_result_shares_no_word_between_text_and_a_number() {
+        let source = "fnc number(): Result<int, String> { return Ok(1); }
+fnc text(): Result<String, int> { return Ok(\"\"); }
+fnc texts(): Result<String, String> { return Ok(\"\"); }
+fnc checked(): Result<String, Error> { return Ok(\"\"); }
+fnc inner(): Option<Result<Option<String>, int>> { return None; }
+pub fnc main(): int { return 0; }";
+        let program = parse(source, &[]).unwrap();
+        let of = |index: usize| program.functions[index].result;
+        let (int, text) = (Ty::Int, Ty::Text);
+        let words: Vec<Vec<Ty>> = (0..5)
+            .map(|index| program.widths.words(of(index)))
+            .collect();
+        let expected = [
+            vec![int, int, text],
+            vec![int, text, int],
+            vec![int, text],
+            vec![int, text],
+            vec![int, int, int, text],
+        ];
+        // In the last one the `int` shares the word that says whether there is a string.
+        assert_eq!(words, expected);
+        let schema = Declarations::sum_schema(of(0)).unwrap();
+        // First `Err` and then `Ok`.
+        assert_eq!(
+            [0, 1].map(|case| program.widths.part(schema, case)),
+            [(2, 1), (1, 1)]
+        );
     }
 
     #[test]
