@@ -161,7 +161,10 @@ fn a_refused_write_is_in_the_graph() {
 fn what_the_recorder_does_not_know_has_no_graph() {
     let records = records(&[
         "let mut a = new Box(); let int n = a.add(2); return n;",
-        "let a = new Box(); let int n = 0; try { set n <- show(a); } finally { set n <- n + 1; } return n;",
+        &format!(
+            "let a = new Box(); let int n = 0; {} return n;",
+            cleanups_in_cleanups(10)
+        ),
     ]);
     // `b` is set while `w` borrows it, in a loop.
     let round = "let mut a = new Box(); let mut b = new Box(); val w = borrow! mut b; let int n = 0; \
@@ -352,6 +355,77 @@ fn a_throw_can_leave_a_try_between_any_two_statements() {
             .unwrap_or_else(|| panic!("no move: {record}"))
             .1;
         assert_eq!(edges.len(), 2, "{record}");
+    }
+}
+
+/// A `finally` in a `finally`, and so on. Each doubles the copies, or more.
+fn cleanups_in_cleanups(depth: usize) -> String {
+    (0..depth).fold("set n <- show(a);".to_owned(), |inner, _| {
+        format!("try {{ set n <- n + 1; }} finally {{ {inner} }}")
+    })
+}
+
+#[test]
+fn each_way_out_has_a_cleanup_of_its_own() {
+    let start =
+        "let mut a = new Box(); let int n = 0; while n < 9 do n = n + 1; try { set n <- show(a);";
+    let end =
+        "} finally { val w = borrow! mut a; set n <- w.grow(); } set n <- show(a); done return n;";
+    // A failure and the end of the body are ways out of every one.
+    let bodies = [
+        ("", 2),
+        ("if n > 4 { return n; }", 3),
+        ("if n > 4 { break; }", 3),
+        ("if n > 4 { continue; }", 3),
+        (
+            "if n > 4 { return n; } if n > 3 { continue; } if n > 2 { break; }",
+            5,
+        ),
+    ];
+    let sources = bodies.map(|(leave, _)| format!("{start} {leave} {end}"));
+    let records = records(&sources.each_ref().map(String::as_str));
+    for (record, (leave, ways)) in records.iter().zip(bodies) {
+        assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+        let operations = operations(record).concat();
+        let writes = operations.iter().filter(|op| **op == "Mutable").count();
+        // The loan that `w` gets, `w`, and the call through it.
+        assert_eq!(writes, 3 * ways, "{leave}: {record}");
+        let loans = record
+            .split("\"op\":{\"op\":\"Borrow\"")
+            .skip(1)
+            .map(|node| between(node, "\"loan\":", ","))
+            .collect::<Vec<_>>();
+        let different = loans.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(loans.len(), different.len(), "{leave}: {record}");
+    }
+}
+
+#[test]
+fn a_cleanup_sees_what_every_way_out_did() {
+    let body = |leave: &str, cleanup: &str, after: &str| {
+        format!(
+            "let a = new Box(); let int n = 0; while n < 3 do n = n + 1; \
+             try {{ if n > 1 {{ {leave} }} }} finally {{ {cleanup} }} {after} done return n;"
+        )
+    };
+    let count = "set n <- n + 1;";
+    let sources = [
+        // Only the way that leaves the loop moves, so the code after it still has `a`.
+        body("eat(take! a); break;", count, "set n <- show(a);"),
+        body("eat(take! a); return n;", count, "set n <- show(a);"),
+        body("eat(take! a); break;", "set n <- show(a);", ""),
+        body("eat(take! a); return n;", "set n <- show(a);", ""),
+        body("eat(take! a); continue;", count, ""),
+        "let a = new Box(); let int n = 0; defer { set n <- show(a); }; set n <- eat(take! a); return n;".to_owned(),
+    ];
+    let records = records(&sources.each_ref().map(String::as_str));
+    for (at, record) in records.iter().enumerate() {
+        let expected = match at < 2 {
+            true => "\"verdict\":\"accept\"",
+            false => "\"code\":\"E_MOVED\"",
+        };
+        assert!(record.contains(expected), "{record}");
+        assert!(operations(record).concat().contains(&"Move"), "{record}");
     }
 }
 
