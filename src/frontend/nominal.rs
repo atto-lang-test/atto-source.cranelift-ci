@@ -11421,16 +11421,10 @@ impl<'d> Checker<'d> {
                 }
                 Stmt::Eval(value) => {
                     let value = self.expression(scope, value)?;
-                    let sent =
-                        value.ty == self.declarations.result_type(Ty::SendAck, Ty::SendError);
-                    // An error that nobody looks at is a bug (atto-spec
-                    // pipeline-effect-proof-v1, "Static must-handle policy"). A send is
-                    // also written as a statement of its own, so its answer may go unused.
-                    if matches!(value.ty, Ty::Result(_)) && !sent {
-                        return Err(error(
-                            "E_UNUSED: a Result must be used: match it, return it, or call unwrap or is_err",
-                        ));
-                    }
+                    // A send or a reply is also written as a statement of its own.
+                    let sent = [(Ty::SendAck, Ty::SendError), (Ty::Void, Ty::ReplyError)]
+                        .into_iter()
+                        .any(|(ok, failed)| value.ty == self.declarations.result_type(ok, failed));
                     // The answer to a send has no name and holds no loan.
                     if value.ty.owner()
                         && !sent
@@ -11451,6 +11445,13 @@ impl<'d> Checker<'d> {
                     }
                     if let Some(unused) = self.declarations.must_use(value.ty) {
                         return Err(error(format!("{unused} or transferred")));
+                    }
+                    // An error that nobody looks at is a bug (atto-spec
+                    // pipeline-effect-proof-v1, "Static must-handle policy").
+                    if matches!(value.ty, Ty::Result(_)) && !sent {
+                        return Err(error(
+                            "E_UNUSED: a Result must be used: match it, return it, or call unwrap or is_err",
+                        ));
                     }
                     if matches!(value.ty, Ty::TaskFuture(_)) {
                         self.uses_nio = true;
