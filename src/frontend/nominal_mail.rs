@@ -193,7 +193,6 @@ impl Parser {
         }
         let result = self.ty(0)?;
         self.cover_signature(Some(&receiver), &params, Some(&result));
-        self.cover_type(None);
         // Without a clause the receiver decides: `mut self` may write.
         let effects = if self.peek() == "using" {
             Some(self.actor_effects()?)
@@ -207,8 +206,10 @@ impl Parser {
         let mut body = self.statements(&["}"], 0)?;
         self.need("}")?;
         self.cover_end();
+        self.cover_type(None);
         body.splice(0..0, entry);
         if !(type_parameters.is_empty() && own_parameters.is_empty()) {
+            self.cover_generic();
             self.no_targets_since(targets)?;
         }
         Ok(OutsideMethod {
@@ -1148,6 +1149,9 @@ impl Checker<'_> {
         self.exclusive_arms(scope, vec![], lowered, false, None)
     }
     /// `do match result over on Ok(v) -> {...} on Err(e) -> {...} end`.
+    /// A named result is lent to its arms, and `match take! result` gives it to
+    /// them. One with a payload that has to be used, such as a thread handle, is
+    /// still taken by its name alone.
     pub(super) fn result_match(
         &mut self,
         scope: &mut Scope,
@@ -1160,6 +1164,7 @@ impl Checker<'_> {
                     binding.access == Access::Read
                         || matches!(binding.ty, Ty::Owning(_))
                         || self.declarations.copy_sum(binding.ty)
+                        || self.declarations.enum_owns(binding.ty)
                 }) =>
             {
                 self.consume(scope, name)?

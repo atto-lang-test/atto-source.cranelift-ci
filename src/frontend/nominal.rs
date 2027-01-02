@@ -1274,7 +1274,9 @@ impl Parser {
                     if !future {
                         self.need("readch")?;
                     }
+                    let source = self.at;
                     let endpoint = self.expr(0, depth + 1)?;
+                    let until = self.at;
                     self.need(":")?;
                     self.eat("val");
                     let saved = self.at;
@@ -1285,8 +1287,11 @@ impl Parser {
                     } else {
                         (Some(candidate), self.name()?)
                     };
+                    let names = self.names_begin();
+                    self.names_selected(&binding, (source, until));
                     self.need("->")?;
                     let arm = self.expr(0, depth + 1)?;
+                    self.names_end(names);
                     arms.push(SelectArmSyntax {
                         future,
                         endpoint,
@@ -1396,9 +1401,12 @@ impl Parser {
             if !matches!(self.peek(), "readch" | "writech" | "select") {
                 self.try_value(depth)?
             } else if self.eat("writech") {
+                let start = self.at;
                 let channel = self.expr(0, depth + 1)?;
                 self.need(",")?;
+                let middle = self.at;
                 let value = self.expr(0, depth + 1)?;
+                self.names_written(start, middle);
                 Expr::TryChannelWrite(Box::new(channel), Box::new(value))
             } else {
                 self.need("readch")?;
@@ -2057,9 +2065,16 @@ impl Parser {
                 continue;
             }
             let statement = if matches!(self.peek(), "val" | "const" | "let") {
+                self.cover_binds(head);
                 let stmt = self.binding_decl()?;
                 self.need(";")?;
-                stmt
+                match self.cover_bound(head) {
+                    Some((before, after)) => {
+                        body.extend([before, stmt]);
+                        after
+                    }
+                    None => stmt,
+                }
             } else if let Some(assignment) = self.guard_assignment()? {
                 assignment
             } else if self.peek() == "self"
@@ -2217,7 +2232,6 @@ impl Parser {
             } else if let Some(statement) = self.return_match_blocks(depth)? {
                 statement
             } else if self.eat("return") || self.eat("^") {
-                self.cover_return();
                 let void = self.eat("void");
                 let value = if void || self.peek() == ";" {
                     None
@@ -2261,9 +2275,12 @@ impl Parser {
     }
     /// After the word `writech`.
     fn write_channel(&mut self) -> Result<Stmt, String> {
+        let start = self.at;
         let channel = self.expr(0, 0)?;
         self.need(",")?;
+        let middle = self.at;
         let value = self.expr(0, 0)?;
+        self.names_written(start, middle);
         self.need(";")?;
         Ok(Stmt::WriteChannel(channel, value))
     }
@@ -2452,8 +2469,9 @@ impl Parser {
             self.need(">")?;
         }
         let subject = self.at;
+        let reported = self.cover_binding(head);
         let target = self.expr(0, 0)?;
-        self.cover_match(head, subject);
+        self.cover_match(reported, subject);
         let statement = self.match_arms(target, depth)?;
         self.cover_close();
         Ok(statement)

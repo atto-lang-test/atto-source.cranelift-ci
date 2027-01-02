@@ -49,8 +49,8 @@ fn shared(row: &str) -> String {
     }
 }
 
-/// What a loop variable and the names of a match arm come from, and the names of a
-/// `catch` and a `defer`. atto-source.rs has no record for that.
+/// What a loop variable, the names of a match arm and a local with the value of a
+/// `match` come from, and the names of a `catch` and a `defer`. atto-source.rs has no record for that.
 const ONLY_HERE: &[&str] = &[
     r#""kind":"flow","fn":"main/0","dst":"main/0#v@0","src":"main/0#a@0","rel":"DERIVED_FROM","line":9,"col":16,"guard":"main/0/g0""#,
     r#""kind":"flow","fn":"look/1","dst":"look/1#v@0","src":"look/1#o@0","rel":"DERIVED_FROM","line":3,"col":5,"guard":"look/1/g0""#,
@@ -59,6 +59,10 @@ const ONLY_HERE: &[&str] = &[
     r#""kind":"flow","fn":"h/1","dst":"h/1#v@1","src":"h/1#o@0","rel":"DERIVED_FROM","line":4,"col":5,"guard":"h/1/g0""#,
     r#""kind":"flow","fn":"h/1","dst":"h/1#v@0","src":"h/1#o@0","rel":"DERIVED_FROM","line":13,"col":5,"guard":"h/1/g0""#,
     r#""kind":"flow","fn":"h/1","dst":"h/1#v@1","src":"h/1#o@0","rel":"DERIVED_FROM","line":14,"col":5,"guard":"h/1/g0""#,
+    r#""kind":"flow","fn":"size/2","dst":"size/2#v@0","src":"size/2#o@0","rel":"DERIVED_FROM","line":3,"col":5,"guard":"size/2/g0""#,
+    r#""kind":"flow","fn":"size/2","dst":"size/2#x@0","src":"size/2#k@0","rel":"DERIVED_FROM","line":2,"col":3,"guard":null"#,
+    r#""kind":"flow","fn":"size/2","dst":"size/2#x@0","src":"size/2#o@0","rel":"DERIVED_FROM","line":2,"col":3,"guard":null"#,
+    r#""kind":"flow","fn":"size/2","dst":"size/2#x@0","src":"size/2#v@0","rel":"DERIVED_FROM","line":2,"col":3,"guard":null"#,
     r#""kind":"binding","id":"one/1#e@0","fn":"one/1","name":"e","type":"Error","mutable":false,"role":"local","param_index":null,"line":6,"col":43"#,
     r#""kind":"binding","id":"both/1#e@0","fn":"both/1","name":"e","type":"Error","mutable":false,"role":"local","param_index":null,"line":12,"col":18"#,
     r#""kind":"binding","id":"nested/1#e@0","fn":"nested/1","name":"e","type":"Error","mutable":false,"role":"local","param_index":null,"line":30,"col":18"#,
@@ -106,7 +110,7 @@ fn functions_guards_and_sites_are_those_of_the_reference_compiler() {
     for entry in folders.map(|name| fs::read_dir(base.join(name)).unwrap()) {
         compared += compare(entry);
     }
-    assert_eq!(compared, 17);
+    assert_eq!(compared, 19);
 }
 fn compare(entries: fs::ReadDir) -> usize {
     let mut compared = 0;
@@ -431,9 +435,11 @@ pub fnc main(): int {
 fn unsupported_and_wrong_programs_give_no_facts() {
     for (name, source, expected) in [
         (
-            "channel",
-            "fnc f(Channel<int> c): int { return 0; }
-pub fnc main(): int { return 0; }",
+            "module",
+            "define module m as
+  pub fnc one(): int { return 1; }
+end
+pub fnc main(): int { return m.one(); }",
             "E_INDEX_UNSUPPORTED",
         ),
         (
@@ -1225,4 +1231,103 @@ pub susp fnc main(): int {
     let waiting = "main/0 builtin:ActorRef.get_done EXACT 7:10 null";
     assert!(calls.iter().any(|call| call == waiting), "{calls:?}");
     assert_eq!(gaps_of(&facts, "main/0"), "[]");
+}
+
+/// A lambda keeps what it reads from outside. What it is called with and what it
+/// returns is a gap, and never goes into the local that holds it.
+#[test]
+fn lambdas_keep_the_locals_that_they_read() {
+    let facts = facts(
+        "lambdas",
+        "fnc one(int n): int { return n; }
+fnc make(int base, int other): int {
+  val add = |int x|: int -> {
+    val y = one(x) + base;
+    return y;
+  };
+  val sum = other;
+  return sum;
+}
+pub fnc main(): int { return make(1, 2); }
+",
+    );
+    assert_eq!(
+        named(&facts, "make/2"),
+        [
+            "base@0 int param false",
+            "other@0 int param false",
+            "x@0 int local false",
+            "y@0 int local false",
+            "add@0 fnc(int)=>int local false",
+            "sum@0 int local false",
+            "read x@0 4:17 null",
+            "read base@0 4:22 null",
+            "write y@0 4:5 null",
+            "read y@0 5:12 null",
+            "write add@0 3:3 null",
+            "read other@0 7:13 null",
+            "write sum@0 7:3 null",
+            "read sum@0 8:10 null",
+            "y@0 <- x@0 DERIVED_FROM 4:5 null",
+            "y@0 <- base@0 DERIVED_FROM 4:5 null",
+            "y@0 <- one/1#return DERIVED_FROM 4:5 null",
+            "add@0 <- base@0 DERIVED_FROM 3:3 null",
+            "sum@0 <- other@0 COPIED_FROM 7:3 null",
+            "return <- sum@0 COPIED_FROM 8:3 null",
+            "one/1#param0 <- x@0 PASSED_AS 4:13 null",
+        ]
+    );
+    assert_eq!(
+        calls(&facts),
+        [
+            "make/2 one/1 EXACT 4:13 null",
+            "main/0 make/2 EXACT 10:30 null"
+        ]
+    );
+    assert_eq!(
+        gaps_of(&facts, "make/2"),
+        "[\"parameters-and-results-of-lambdas-not-exported\"]"
+    );
+}
+
+/// A channel holds what was written to it.
+#[test]
+fn values_go_into_a_channel_and_out_of_it() {
+    let facts = facts(
+        "channels",
+        "susp fnc pass(int a, int b): int {
+  val line = Channel<int>.bounded(2);
+  writech line, a + b;
+  val n = readch line;
+  writech line, n;
+  return await select<int> over
+    when readch line: int m -> m
+  end;
+}
+pub susp fnc main(): int { return await pass(1, 2); }
+",
+    );
+    let flows: Vec<_> = named(&facts, "pass/2")
+        .into_iter()
+        .filter(|row| row.contains(" <- ") || row.starts_with("write line"))
+        .collect();
+    assert_eq!(
+        flows,
+        [
+            "write line@0 2:3 null",
+            "write line@0 3:11 null",
+            "write line@0 5:11 null",
+            "line@0 <- a@0 DERIVED_FROM 3:11 null",
+            "line@0 <- b@0 DERIVED_FROM 3:11 null",
+            "n@0 <- line@0 DERIVED_FROM 4:3 null",
+            "line@0 <- n@0 DERIVED_FROM 5:11 null",
+            "m@0 <- line@0 DERIVED_FROM 7:27 null",
+            "return <- line@0 DERIVED_FROM 6:3 null",
+            "return <- m@0 DERIVED_FROM 6:3 null",
+        ]
+    );
+    assert_eq!(
+        gaps_of(&facts, "pass/2"),
+        "[\"select arms are not guard-indexed\"]"
+    );
 }
