@@ -9,12 +9,12 @@ susp fnc show(String url): int {
       val body = await page.text();
       do match trap! await page.text() over
         on Ok(again) -> { return 1; }
-        on Err(error) -> { console.log(error.message); }
+        on Err(error) -> { stdio.println(error.message); }
       end
       return body.length;
     }
     on Err(error) -> {
-      console.log(error.message);
+      stdio.println(error.message);
       return 2;
     }
   end

@@ -17,6 +17,6 @@ pub susp fnc main(): int {
   val first = await page.text();
   let String second = "";
   try { set second <- await page.text(); } catch (Error e) { set second <- e.message; }
-  console.log(first + ", then " + second);
+  stdio.println(first + ", then " + second);
   return 40 + page.reads;
 }

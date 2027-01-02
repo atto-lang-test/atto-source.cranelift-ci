@@ -228,8 +228,12 @@ fn native_programs_cannot_get_web_pages_yet() {
 
 /// The servers of HTTP actors have a response type of the same name, which needs no import.
 #[test]
-fn the_class_of_the_library_is_the_response_that_programs_import() {
+fn programs_name_the_response_of_the_library_through_the_module() {
     accepts(
-        "import class HttpResponse from std.http;\nimport fnc get from std.http;\nsusp fnc page(): HttpResponse { return await get(\"https://example.com/\"); }\npub susp fnc main(): int {\n  val response = await page();\n  return response.status;\n}\n",
+        "import namespace http from std.http;\nsusp fnc page(): http.HttpResponse { return await http.get(\"https://example.com/\"); }\npub susp fnc main(): int {\n  val response = await page();\n  return response.status;\n}\n",
+    );
+    refuses(
+        "import class HttpResponse from std.http;\npub fnc main(): int { return 42; }\n",
+        "E_DUPLICATE_NAME",
     );
 }
