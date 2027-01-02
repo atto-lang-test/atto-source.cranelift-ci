@@ -6822,6 +6822,8 @@ struct Checker<'a> {
     uses_durable_calls: bool,
     uses_env: bool,
     tail_initial_reads: usize,
+    /// Waits for a channel, a stream or a select. A loop that has one runs for as
+    /// long as there is input, so its rounds free what they made if they can.
     channel_reads: usize,
     tasks: Vec<TaskSignature>,
     lambdas: Vec<function::Lambda>,
