@@ -628,3 +628,34 @@ fn a_refused_arm_shows_the_loans_of_that_arm() {
         assert_eq!(ended < moved, before, "{record}");
     }
 }
+
+#[test]
+fn a_for_goes_from_its_body_to_its_step() {
+    let body = |inside: &str| {
+        format!(
+            "let a = new Box(); let int n = 0; \
+             for (let int i = 0; i < 3; set i <- i + show(a)) {{ {inside} }} return n;"
+        )
+    };
+    let sources = [
+        body("set n <- n + 1;"),
+        body("if n > 1 { continue; } set n <- n + 1;"),
+        body("if n > 1 { eat(take! a); break; } set n <- n + 1;"),
+        body("if n > 1 { eat(take! a); continue; } set n <- n + 1;"),
+    ];
+    let records = records(&sources.each_ref().map(String::as_str));
+    for record in &records[..3] {
+        assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+    }
+    assert!(
+        records[3].contains("\"code\":\"E_MOVED\""),
+        "{}",
+        records[3]
+    );
+    for record in &records[..3] {
+        // One step, which every way through the body reaches.
+        let operations = operations(record).concat();
+        let steps = operations.iter().filter(|op| **op == "Shared").count();
+        assert_eq!(steps, 1, "{record}");
+    }
+}
