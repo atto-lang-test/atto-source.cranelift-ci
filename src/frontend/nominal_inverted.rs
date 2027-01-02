@@ -799,13 +799,14 @@ impl Checker<'_> {
     }
     /// `for (const row of rows)`: the name is a row place, so the body is
     /// ordinary object code over the columns. The loan of the store lasts for
-    /// the whole loop, so its size cannot change.
+    /// the whole loop, so its size cannot change. The store may be a field of
+    /// a local: then only that field is lent.
     pub(super) fn row_statement(
         &mut self,
         scope: &mut Scope,
         name: &str,
         exclusive: bool,
-        store: TypedValue,
+        (store, lent_field): (TypedValue, Option<usize>),
         class: usize,
         body: &[Stmt],
     ) -> Result<Instruction, String> {
@@ -828,6 +829,9 @@ impl Checker<'_> {
             flavor,
             store.root,
         )?;
+        if let Some(row) = loop_scope.get_mut(name) {
+            row.loan_field = lent_field;
+        }
         self.bind_row_index(class, bound)?;
         self.enter_loop_edges();
         let (body, terminates) = self.arm(&mut loop_scope, body)?;
