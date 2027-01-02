@@ -6,7 +6,7 @@ use crate::functional_pipelines::{
 };
 use crate::{index_declarations_v1::logical_unit, linked_native, nominal_frontend, nominal_native};
 use orescranelift::sha256::hex_digest;
-use std::fmt::Write;
+use std::{collections::BTreeSet, fmt::Write};
 
 /// Visit every probe; `keep` renumbers it, or removes it by returning `None`.
 fn probes(value: &mut Raw, keep: &mut impl FnMut(u32) -> Option<u32>) {
@@ -151,7 +151,7 @@ fn instrument_nominal(
 /// function, in the order of the map (atto-profiler CALL_COUNTS_V1).
 pub(crate) fn emit_calls(source: &str, unit: &str) -> Result<(Vec<u8>, String), String> {
     let (program, inventory) = instrument_nominal(source, unit)?;
-    let sites = inventory.sites;
+    let (sites, signatures) = (inventory.sites, inventory.signatures);
     // The hooks of an actor are tasks and its members have no function.
     if program.uses_cli || program.root_suspends || !program.tasks.is_empty() {
         return Err("E_PROFILE_UNSUPPORTED: actors and other hosted programs".into());
@@ -174,10 +174,15 @@ pub(crate) fn emit_calls(source: &str, unit: &str) -> Result<(Vec<u8>, String), 
         row_of[site] = Some(row as u32);
     }
     let rows: Vec<Option<u32>> = entries.iter().map(|e| e.and_then(|e| row_of[e])).collect();
-    // A function without counters would read as "never called".
-    let mut placed: Vec<u32> = rows.iter().flatten().copied().collect();
-    placed.sort_unstable();
-    if !placed.iter().copied().eq(0..order.len() as u32) {
+    // A function without counters reads as "never called". That is so for a
+    // generic one without a copy, and for no other.
+    let placed: BTreeSet<u32> = rows.iter().flatten().copied().collect();
+    let unused = |key: &str| {
+        let mut named = signatures.iter().filter(|one| one.function == key);
+        named.any(|one| one.generic)
+    };
+    let mut all = order.iter().enumerate();
+    if all.any(|(row, &site)| !placed.contains(&(row as u32)) && !unused(&sites[site].key)) {
         return Err("E_PROFILE_INVENTORY: a function has no counters (compiler bug)".into());
     }
     let object = nominal_native::emit_profiled(&program, &rows)?;
