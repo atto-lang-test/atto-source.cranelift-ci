@@ -168,3 +168,10 @@ fn unknown_files_and_names_are_refused() {
         "missing",
     );
 }
+
+#[test]
+fn programs_that_read_and_write_files_compile() {
+    let copy = include_str!("fixtures/files-v1/pass/copy.atto");
+    assert!(copy.contains("from std.fs;"));
+    accepts(copy);
+}
