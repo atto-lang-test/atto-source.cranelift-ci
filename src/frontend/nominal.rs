@@ -10523,6 +10523,10 @@ impl<'d> Checker<'d> {
                             .ok_or_else(|| error(format!("unbound name {name}")))?
                             .clone();
                         arrow::refuse_self_move(name, value)?;
+                        // To the catch of a `try` around this, the old value has moved.
+                        for seen in &mut self.caught {
+                            seen.remove(name);
+                        }
                         if binding.flavor.rebinds()
                             && binding.access == Access::Own
                             && let Some(schema) = self.declarations.byte_option_schema(binding.ty)
