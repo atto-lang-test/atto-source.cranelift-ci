@@ -130,6 +130,7 @@ fn scan_statement(statement: &Stmt, name: &str, ways: Ways) -> Scan {
         Stmt::Let(_, _, value, _)
         | Stmt::TupleLet(_, value, _)
         | Stmt::InitField(_, value)
+        | Stmt::Give(value)
         | Stmt::Eval(value) => when(uses(value), true),
         Stmt::Set(place, value) | Stmt::WriteChannel(place, value) => {
             when(uses(place) || uses(value), true)
@@ -253,6 +254,7 @@ fn names(value: &Expr, name: &str) -> bool {
         }
         Expr::Task(_, body) => body_names(body, name),
         Expr::Arm(before, value) => body_names(before, name) || inside(value),
+        Expr::Try(attempt) => body_names(attempt, name),
         Expr::Function(lambda) => body_names(&lambda.body, name),
         Expr::SelectStatic(_, arms) => arms
             .iter()
@@ -283,6 +285,7 @@ fn statement_names(statement: &Stmt, name: &str) -> bool {
         | Stmt::Panic(value)
         | Stmt::Throw(value)
         | Stmt::Raise(value)
+        | Stmt::Give(value)
         | Stmt::Eval(value) => inside(value),
         Stmt::Set(place, value) | Stmt::WriteChannel(place, value) => {
             inside(place) || inside(value)
@@ -437,9 +440,9 @@ fn stored_for_next_round<'s>(body: &'s [Stmt], step: &'s [Stmt], name: &str) -> 
     stores.block(step, end).0.into_iter().flatten().collect()
 }
 
-/// Whether the value is an `if` or `match`, of which one arm runs.
+/// Whether the value is an `if`, `match` or `try`, of which one arm gives it.
 fn chooses(value: &Expr) -> bool {
-    matches!(value, Expr::Choose(..) | Expr::Match(..))
+    matches!(value, Expr::Choose(..) | Expr::Match(..) | Expr::Try(..))
 }
 impl Binding {
     fn open_loan(&self) -> bool {
@@ -493,6 +496,7 @@ impl Checker<'_> {
             Stmt::Let(_, _, value, _)
             | Stmt::Set(Expr::Name(_), value)
             | Stmt::Eval(value)
+            | Stmt::Give(value)
             | Stmt::Return(Some(value))
                 if chooses(value) =>
             {
@@ -505,7 +509,7 @@ impl Checker<'_> {
             _ => None,
         };
         self.arm_needs = arms;
-        self.needs = nested;
+        self.around_value = std::mem::replace(&mut self.needs, nested);
     }
     /// Check an arm of an `if` or `match` that gives a value. If that value is
     /// all that the statement has left to do, `after` is what the code after it
@@ -534,7 +538,7 @@ impl Checker<'_> {
     fn may_lend<'s>(scope: &'s Scope, statement: &'s Stmt) -> impl Iterator<Item = &'s String> {
         let blocks = !matches!(
             statement,
-            Stmt::Let(..) | Stmt::Set(..) | Stmt::Eval(..) | Stmt::Return(..)
+            Stmt::Let(..) | Stmt::Set(..) | Stmt::Eval(..) | Stmt::Give(..) | Stmt::Return(..)
         );
         scope
             .iter()
@@ -697,7 +701,48 @@ impl Checker<'_> {
         });
         let used = scope.keys().chain(bound).filter(|name| names(value, name));
         needs.after.extend(used.cloned());
-        Ok(self.block(scope, before, needs)?.0)
+        Ok(self.argument_block(scope, before, needs)?.0)
+    }
+    /// The statement of a `try` value. If that value is all that the statement
+    /// around it has left to do, only the code after it needs loans.
+    pub(super) fn nested_statements(
+        &mut self,
+        scope: &mut Scope,
+        body: &[Stmt],
+    ) -> Result<(Vec<Instruction>, bool), String> {
+        let needs = match self.value_needs.take() {
+            Some(after) => Needs {
+                after,
+                ..self.around_value.clone()
+            },
+            None => self.needs.clone(),
+        };
+        self.argument_block(scope, body, needs)
+    }
+    /// Statements inside an expression. The loans of the calls around them stay.
+    fn argument_block(
+        &mut self,
+        scope: &mut Scope,
+        body: &[Stmt],
+        needs: Needs,
+    ) -> Result<(Vec<Instruction>, bool), String> {
+        let loans = (
+            self.temporary_loans.clone(),
+            self.temporary_field_loans.clone(),
+            self.temporary_exclusive.clone(),
+        );
+        let outer = std::mem::replace(&mut self.enclosing_loans, loans);
+        let checked = self.block(scope, body, needs);
+        self.end_call_loans();
+        self.enclosing_loans = outer;
+        checked
+    }
+    /// Ends the loans of the calls in one statement.
+    pub(super) fn end_call_loans(&mut self) {
+        let (reads, fields, writes) = &self.enclosing_loans;
+        self.temporary_loans.clone_from(reads);
+        self.temporary_field_loans.clone_from(fields);
+        self.temporary_exclusive.clone_from(writes);
     }
     fn block(
         &mut self,

@@ -147,10 +147,23 @@ impl Parser {
     /// The catch clauses of `guarded`: `catch {` and `catch (e) {` take
     /// everything thrown, `catch (Type e) {` what is a Type. The first clause
     /// that matches runs; an error that none matches is thrown on, unchanged.
-    pub(super) fn catches(&mut self, guarded: Vec<Stmt>, depth: usize) -> Result<Stmt, String> {
+    pub(super) fn catches(
+        &mut self,
+        guarded: Vec<Stmt>,
+        form: attempts::Form,
+        depth: usize,
+    ) -> Result<Stmt, String> {
         let hidden = format!("$failure{}", self.at);
         let mut clauses = Vec::new();
         while self.eat("catch") {
+            if form != attempts::Form::Braces {
+                if !clauses.is_empty() {
+                    return Err(error("a try that closes with 'end' has one catch"));
+                }
+                if self.peek() != "(" {
+                    self.need("(")?;
+                }
+            }
             if matches!(clauses.last(), Some((None, _, _))) {
                 return Err(error(
                     "E_CATCH_UNREACHABLE: an earlier catch takes everything",
@@ -159,19 +172,20 @@ impl Parser {
             let mut ty = None;
             let mut name = hidden.clone();
             if self.eat("(") {
-                if self
-                    .tokens
-                    .get(self.at + 1)
-                    .is_none_or(|token| token != ")")
-                {
-                    ty = Some(self.ty(0)?);
+                // `catch ()` names nothing.
+                if form == attempts::Form::Braces || self.peek() != ")" {
+                    if self
+                        .tokens
+                        .get(self.at + 1)
+                        .is_none_or(|token| token != ")")
+                    {
+                        ty = Some(self.ty(0)?);
+                    }
+                    name = self.name()?;
                 }
-                name = self.name()?;
                 self.need(")")?;
             }
-            self.need("{")?;
-            let body = self.statements(&["}"], depth + 1)?;
-            self.need("}")?;
+            let body = self.try_body(form, &["catch", "finally", "end"], depth)?;
             clauses.push((ty, name, body));
         }
         if let [(None, _, _)] = clauses.as_slice() {

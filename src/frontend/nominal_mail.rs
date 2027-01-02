@@ -400,6 +400,9 @@ impl FirstValues<'_> {
         mut set: Assigned,
     ) -> Result<Option<Assigned>, String> {
         for statement in body {
+            if let Some(state) = state {
+                attempts::refuse_first_values(statement, state, self.open)?;
+            }
             let ends: Vec<Option<Assigned>> = match statement {
                 Stmt::Eval(Expr::StateGuard(true, binding, body, _))
                 | Stmt::Let(_, _, Expr::StateGuard(true, binding, body, _), _) => {
