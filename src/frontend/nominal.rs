@@ -768,6 +768,11 @@ fn signature_operator(token: &str, next: Option<&str>) -> Option<(&'static str, 
         _ => return None,
     })
 }
+/// `on Ok(Some(v))` is read as an arm of an ordinary match.
+fn nested_arm() -> String {
+    error("an immediate write outcome holds no pattern")
+}
+
 impl Parser {
     fn new(source: &str, imports: &[LinkedUnit]) -> Result<Self, String> {
         Self::with_modules(source, imports, std::iter::empty())
@@ -2434,6 +2439,9 @@ impl Parser {
             self.at += 1;
             let binding = if tag != 1 {
                 self.need("(")?;
+                if self.at_nested_pattern() {
+                    return Err(nested_arm());
+                }
                 let name = self.name()?;
                 self.need(")")?;
                 Some(name)
@@ -2534,7 +2542,7 @@ impl Parser {
                     self.cover_rewind(mark);
                     match self.enum_arms(depth) {
                         Ok(arms) => Ok(Stmt::EnumMatch(target, arms)),
-                        Err(_) if outcome => Err(failure),
+                        Err(_) if outcome && failure != nested_arm() => Err(failure),
                         Err(other) => Err(other),
                     }
                 }
