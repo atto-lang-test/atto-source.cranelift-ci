@@ -114,6 +114,75 @@ fn loops_and_classes_count_as_in_the_reference_compiler() {
 }
 
 #[test]
+fn failures_and_cleanups_count_as_in_the_reference_compiler() {
+    ["try", "defer"].into_iter().for_each(check);
+}
+
+/// The keys and hits are those of atto-source.rs.
+#[test]
+fn a_deferred_block_with_values_of_its_own_counts_once_per_exit() {
+    let source = "fnc note(int a): int { return a; }
+fnc given(int a): int {
+  let mut n = 1;
+  defer (|int x| -> || -> { note(x); })(a + 1);
+  set n <- a;
+  return n;
+}
+pub fnc main(): int { return given(4) + given(5); }
+";
+    let counts = counted("given", source);
+    let given: Vec<_> = counts
+        .lines()
+        .filter(|row| row.starts_with("given/1"))
+        .collect();
+    assert_eq!(
+        given,
+        [
+            "given/1 function 2:5 2",
+            "given/1/coverage/4 cleanup 4:3 2",
+            "given/1/site/0 region 3:3 2",
+            "given/1/site/1 region 4:3 2",
+            "given/1/site/2 region 4:29 2",
+            "given/1/site/3 region 5:3 2",
+            "given/1/site/4 region 6:3 2",
+        ]
+    );
+}
+
+/// Each clause counts on its own. atto-source.rs has no second clause.
+#[test]
+fn every_catch_clause_has_a_counter() {
+    let source = "define class Missing extends Error as pub val int id; end
+fnc find(int a): int {
+  if a == 1 { throw new Missing(\"no\", 5); }
+  if a == 2 { throw new Error(\"bad\"); }
+  return a;
+}
+fnc f(int a): int {
+  try { return find(a); }
+  catch (Missing e) { return e.id; }
+  catch (e) { return 7; }
+}
+pub fnc main(): int { return f(1) + f(2) + f(2) + f(3); }
+";
+    let counts = counted("clauses", source);
+    let errors: Vec<_> = counts
+        .lines()
+        .filter(|row| row.contains(" error "))
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "f/1/coverage/4 error 9:3 1",
+            "f/1/coverage/6 error 10:3 2",
+            "find/1/site/1 error 3:15 1",
+            "find/1/site/3 error 4:15 2",
+        ]
+    );
+    assert!(counts.starts_with("22\n"), "{counts}");
+}
+
+#[test]
 fn matches_count_as_in_the_reference_compiler() {
     [
         "option-match",
@@ -187,11 +256,7 @@ pub fnc main(): int { return f(1); }
 fn programs_without_a_counter_lowering_are_refused() {
     let main = "pub fnc main(): int { return 0; }";
     for (name, source) in [
-        (
-            "try",
-            "fnc f(int a): int { try { return a; } catch (e) { return 7; } }",
-        ),
-        ("generic", "fnc first<T>(T a, T b): T { return a; }"),
+        ("channel", "fnc f(Channel<int> c): int { return 0; }"),
         (
             "value-match",
             "fnc f(Option<int> o): int { val int x = match o over on Some(v) -> v, on None -> 1, end; return x; }",
@@ -215,4 +280,47 @@ fn programs_without_a_counter_lowering_are_refused() {
         );
         assert!(!dir.0.join("map.json").exists(), "{name}");
     }
+}
+
+/// A generic function or class is one declaration, so the hits of its copies are
+/// added up. One that is never used has no copy and no hits.
+#[test]
+fn the_copies_of_a_generic_declaration_count_together() {
+    let source = "define class Pair<T> as
+  pub val T left;
+  pub val T right;
+  pub pick(bool first): T {
+    if first { return self.left; }
+    return self.right;
+  }
+end
+fnc choose<T>(bool first, T a, T b): T {
+  return new Pair<T>(a, b).pick(first);
+}
+fnc never<T>(T a): T { return a; }
+pub fnc main(): int {
+  val s = choose<String>(false, \"a\", \"bcd\");
+  return choose<int>(true, 1, 2) + choose(false, 4, 5) + s.length;
+}
+";
+    let counts = counted("copies", source);
+    assert_eq!(
+        counts.lines().collect::<Vec<_>>(),
+        [
+            "9",
+            "Pair.pick/1 function 4:7 3",
+            "Pair.pick/1/coverage/4 branch 5:5 2",
+            "Pair.pick/1/g0 branch 5:8 1",
+            "Pair.pick/1/site/0 region 5:5 3",
+            "Pair.pick/1/site/1 region 5:16 1",
+            "Pair.pick/1/site/2 region 6:5 2",
+            "choose/3 function 9:5 3",
+            "choose/3/site/0 region 10:3 3",
+            "main/0 function 13:9 1",
+            "main/0/site/0 region 14:3 1",
+            "main/0/site/1 region 15:3 1",
+            "never/1 function 12:5 0",
+            "never/1/site/0 region 12:24 0",
+        ]
+    );
 }
