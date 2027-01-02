@@ -15,6 +15,10 @@ pub(super) enum Provider {
     Flow,
 }
 impl Provider {
+    /// Whether its unit is a file of the library, and the compiler only adds to it.
+    pub(super) fn has_source(self) -> bool {
+        self == Self::Fs
+    }
     pub(super) fn ty(self, name: &str) -> Option<Ty> {
         match (self, name) {
             (Self::Fs, "TextTail") => Some(Ty::TextTail),
@@ -607,6 +611,7 @@ impl Checker<'_> {
                         let (ty, schema) = self.result(Ty::SqliteConnection, Ty::DbError);
                         (ty, CliOp::SqliteOpen(schema), &[Ty::Text])
                     }
+                    _ if provider.has_source() => return Ok(None),
                     _ => return Err(error("unknown imported provider operation")),
                 };
                 let args = self.cli_args(scope, args, params)?;
@@ -713,7 +718,7 @@ pub(super) fn rebinds_outer_text(
             rebinds_outer_text(yes, local_start, local_types)
                 || rebinds_outer_text(no, local_start, local_types)
         }
-        Instruction::Protect(body, _, _, cleanup) => {
+        Instruction::Protect(body, _, _, cleanup, _) => {
             rebinds_outer_text(body, local_start, local_types)
                 || rebinds_outer_text(cleanup, local_start, local_types)
         }
