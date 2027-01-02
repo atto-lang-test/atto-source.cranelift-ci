@@ -3,7 +3,7 @@
 //! These typed events are recorded by the real source checker, before
 //! publication. A rejected function can contribute its checked counterexample
 //! prefix, but unsupported operations must produce an unavailable report.
-use super::{Access, Binding, BorrowReport, Scope, Ty};
+use super::{Access, Binding, BorrowReport, Declarations, Loan, Scope, Signature, Ty};
 #[path = "nominal_borrow_cells.rs"]
 mod cells;
 #[path = "nominal_borrow_cleanup.rs"]
@@ -79,11 +79,14 @@ pub(super) struct Audit {
     next_loan: u32,
     aliases: HashMap<usize, Alias>,
     handles: HashSet<u32>,
+    /// Locals that hold plain data, which `take!` can end all the same.
+    plain: HashSet<u32>,
     /// The loan of each cell, and the owner that the cell is.
     cells: HashMap<u32, u32>,
     task_results: HashMap<usize, u32>,
     pending_moves: Vec<(usize, u32)>,
     call_loans: Vec<CallLoan>,
+    receiver: Option<usize>,
     /// Loans of names. Each ends after its last use, which `end_loans` finds.
     named_loans: HashSet<u32>,
     stopped: bool,
@@ -108,10 +111,12 @@ impl Audit {
             next_loan: 1,
             aliases: HashMap::new(),
             handles: HashSet::new(),
+            plain: HashSet::new(),
             cells: HashMap::new(),
             task_results: HashMap::new(),
             pending_moves: Vec::new(),
             call_loans: Vec::new(),
+            receiver: None,
             named_loans: HashSet::new(),
             stopped: false,
             next_bind_from: None,
@@ -166,13 +171,26 @@ impl Audit {
         rebinds: bool,
     ) {
         let source = self.next_bind_from.take();
+        if ty == Ty::MailToken {
+            // The message in it has an owner of its own.
+            return;
+        }
         if !ty.owner() {
+            self.plain.insert(Self::owner(index));
+            self.push(Op::Init(Self::owner(index)));
             return;
         }
         self.source_node();
         if !matches!(
             ty,
-            Ty::Class(_) | Ty::TaskFuture(_) | Ty::Error | Ty::ErrorClass(_)
+            Ty::Class(_)
+                | Ty::TaskFuture(_)
+                | Ty::Error
+                | Ty::ErrorClass(_)
+                | Ty::Array(_)
+                | Ty::Option(_)
+                | Ty::Result(_)
+                | Ty::Owning(_)
         ) {
             self.unsupported("owner type outside nominal borrow observation profile");
         }
@@ -325,6 +343,9 @@ impl Audit {
     }
     pub(super) fn read(&mut self, binding: &Binding) {
         if !binding.ty.owner() {
+            if binding.moved {
+                self.push(Op::Read(Self::owner(binding.index)));
+            }
             return;
         }
         if let Some(alias) = self.aliases.get(&binding.index) {
@@ -339,6 +360,12 @@ impl Audit {
         } else {
             self.push(Op::Read(Self::owner(binding.index)));
         }
+    }
+    /// `set` gives a local that holds plain data a value, also after `take!`.
+    pub(super) fn set_plain(&mut self, binding: &Binding) {
+        let owner = Self::owner(binding.index);
+        self.push(Op::Drop(owner));
+        self.push(Op::Init(owner));
     }
     pub(super) fn take(&mut self, binding: &Binding) {
         let owner = if self.is_cell(binding.index) {
@@ -397,6 +424,15 @@ impl Audit {
             temporary: false,
             through,
         });
+    }
+    /// Lend the object that a method is called on, until the arguments are there.
+    pub(super) fn lend_receiver(&mut self, local: Option<usize>, root: usize, mutable: bool) {
+        self.receiver = Some(self.call_begin());
+        self.call_borrow(local, root, mutable);
+    }
+    /// Where the loans of the call that `lend_receiver` began start.
+    pub(super) fn receiver_lent(&mut self) -> Option<usize> {
+        self.receiver.take()
     }
     /// `name.field = value`, `borrow! mut name` or a changing method on
     /// `name`: nothing else may use it at this moment.
@@ -537,7 +573,10 @@ impl Audit {
             .collect::<Vec<_>>();
         locals.sort_by_key(|binding| std::cmp::Reverse(binding.index));
         for binding in locals.into_iter().filter(|_| drop) {
-            if let Some(alias) = self.aliases.get(&binding.index).filter(|alias| !alias.cell) {
+            if !binding.ty.owner() {
+                self.push(Op::Drop(Self::owner(binding.index)));
+            } else if let Some(alias) = self.aliases.get(&binding.index).filter(|alias| !alias.cell)
+            {
                 if let Some(handle) = alias.handle {
                     self.push(Op::Drop(handle));
                 }
@@ -806,9 +845,21 @@ impl Audit {
                 _ => None,
             })
             .collect();
+        // Plain data is copied. It has a place in the graph only if `take!` ends
+        // its use somewhere.
+        let taken: HashSet<u32> = self
+            .blocks
+            .iter()
+            .flat_map(|block| &block.nodes)
+            .filter_map(|node| match node.op {
+                Op::Move(owner, _) => Some(owner),
+                _ => None,
+            })
+            .collect();
         let shown = |op: &Op| match op {
             Op::Init(owner) | Op::Read(owner) | Op::Drop(owner) => {
-                !self.handles.contains(owner) || borrowed.contains(owner)
+                (!self.handles.contains(owner) || borrowed.contains(owner))
+                    && (!self.plain.contains(owner) || taken.contains(owner))
             }
             Op::Hold(_) => false,
             _ => true,
@@ -1028,6 +1079,23 @@ impl Audit {
         }
         output.push('}');
         output
+    }
+}
+impl Declarations {
+    /// Why no graph can show what this function does, if its signature says so.
+    pub(super) fn without_graph(&self, signature: &Signature) -> Option<&'static str> {
+        if signature.routine {
+            return Some("routine outside bounded ownership observation");
+        }
+        let actor = signature.actor;
+        if actor.is_some_and(|actor| !self.records_actor(actor)) {
+            return Some("actor outside bounded ownership observation");
+        }
+        let mut lent = signature.params.iter().filter(|p| p.loan != Loan::Take);
+        if signature.suspends && lent.any(|formal| formal.ty.owner()) {
+            return Some("pinned formal suspend proof unavailable");
+        }
+        None
     }
 }
 /// The record of a source that failed before any function was checked.

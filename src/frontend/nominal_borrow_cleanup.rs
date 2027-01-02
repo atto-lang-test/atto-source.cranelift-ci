@@ -172,8 +172,10 @@ impl Audit {
             .collect::<HashMap<_, _>>();
         let owner = |owner: u32| owners.get(&owner).copied().unwrap_or(owner);
         for (old, new) in &owners {
-            if self.handles.contains(old) {
-                self.handles.insert(*new);
+            for kind in [&mut self.handles, &mut self.plain] {
+                if kind.contains(old) {
+                    kind.insert(*new);
+                }
             }
         }
         let loans = loans
