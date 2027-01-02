@@ -5802,7 +5802,8 @@ impl Declarations {
         visiting: &mut HashSet<usize>,
         verified: &mut HashSet<usize>,
     ) -> Result<(), String> {
-        if verified.contains(&class_id) {
+        // An empty InvertedArray holds no object, so nothing else is constructed with it.
+        if verified.contains(&class_id) || self.classes[class_id].rows.is_some() {
             return Ok(());
         }
         if self.files() != 1 || visiting.len() >= MAX_DEPTH || !visiting.insert(class_id) {
