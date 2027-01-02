@@ -47,8 +47,8 @@ jobs:
         env:
           # Commits of atto-common-source and atto-source.llvm. Move COMMON_COMMIT when
           # contracts/stdlib-guests-v1/results/cranelift.tsv is recorded again.
-          COMMON_COMMIT: 967e030f37d881b569a9276b15203401e5cc9522
-          RUNTIME_COMMIT: 04ec7d85514f9d7cffc09c35f24886f1a54be0ff
+          COMMON_COMMIT: be0f6e31d132021a67ba3d6eae97d14e6c137a06
+          RUNTIME_COMMIT: c98b72bac4c831ab94f4eb9c42ae024741efc94e
         run: |
           set -euo pipefail
           fetch() {
@@ -59,7 +59,10 @@ jobs:
           fetch common atto-common-source "$COMMON_COMMIT"
           git -C "$RUNNER_TEMP/common" checkout -q FETCH_HEAD
           fetch native atto-source.llvm "$RUNTIME_COMMIT"
-          git -C "$RUNNER_TEMP/native" checkout -q FETCH_HEAD -- src/main/cpp/oreslang/runtime
+          git -C "$RUNNER_TEMP/native" checkout -q FETCH_HEAD
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libsqlite3-dev
+          export ATTO_RUNTIME_OBJECTS="$RUNNER_TEMP/objects"
           cargo build --locked --bin orescranelift
           compiler="env ATTO_NATIVE_RUNTIME=$RUNNER_TEMP/native/src/main/cpp/oreslang/runtime sh $PWD/scripts/compile-nominal-aot.sh $PWD/target/debug/orescranelift"
           cd "$RUNNER_TEMP/common"
