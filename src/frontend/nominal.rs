@@ -4746,6 +4746,8 @@ struct Declarations {
     union_types: RefCell<Vec<Vec<Ty>>>,
     channel_types: RefCell<Vec<Ty>>,
     thread_entries: RefCell<Vec<ThreadEntry>>,
+    /// Some actor has an array of text in its state.
+    text_in_state: Cell<bool>,
     actors: Vec<ActorSignature>,
     actor_names: HashMap<(usize, String), usize>,
     mail_actors: HashSet<usize>,
@@ -5917,6 +5919,7 @@ impl Declarations {
             union_types: RefCell::new(Vec::new()),
             channel_types: RefCell::new(Vec::new()),
             thread_entries: RefCell::new(Vec::new()),
+            text_in_state: Cell::new(false),
             actors: Vec::new(),
             actor_names: HashMap::new(),
             mail_actors: HashSet::new(),

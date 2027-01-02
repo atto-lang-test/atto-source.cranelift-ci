@@ -94,7 +94,7 @@ int64_t ores_string_literal(const char* at, int64_t size) { (void)at; (void)size
 #define UNUSED(name) int64_t name(void) { abort(); }
 UNUSED(ores_string_concat) UNUSED(ores_string_contains_literal) UNUSED(ores_string_equal)
 UNUSED(ores_string_from_bool) UNUSED(ores_string_from_i64) UNUSED(ores_string_replace_literal)
-UNUSED(ores_string_scalar_length) UNUSED(ores_string_starts_with)
+UNUSED(ores_string_scalar_length) UNUSED(ores_string_starts_with) UNUSED(ores_string_region_view)
 extern int32_t oreslang_nominal_entry_v1(int64_t*);
 int main(void) {
     int64_t value = -1;
