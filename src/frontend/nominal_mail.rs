@@ -1484,6 +1484,7 @@ impl Checker<'_> {
             root: Some(root),
             place: Some(root),
             writable: mutable && write,
+            temporary: false,
         })
     }
     /// The statements before a loan, which name the arrays and objects that it
