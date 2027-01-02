@@ -6683,6 +6683,8 @@ struct Binding {
     /// The binding is then its own `loan_root`, so that a further loan keeps
     /// it from being set.
     lenders: BTreeSet<usize>,
+    /// The loan covers only this field of `loan_root`: a loop over `x.field`.
+    loan_field: Option<usize>,
     loan_expired: bool,
     /// It borrows by a declaration or `set`, so its loan ends at its last use.
     named_loan: bool,
@@ -7377,6 +7379,7 @@ impl<'d> Checker<'d> {
                 flavor,
                 loan_root,
                 lenders: BTreeSet::new(),
+                loan_field: None,
                 loan_expired: false,
                 named_loan: false,
                 loan_ended: false,
@@ -7896,8 +7899,19 @@ impl<'d> Checker<'d> {
     fn acquire_write(
         &mut self,
         scope: &Scope,
+        value: TypedValue,
+        previous_reads: &HashSet<usize>,
+    ) -> Result<TypedValue, String> {
+        self.acquire_field_write(scope, value, previous_reads, None)
+    }
+    /// The same for a store into one `field` of the root, or into any part of
+    /// it if that is `None`. Loans of its other fields do not matter.
+    fn acquire_field_write(
+        &mut self,
+        scope: &Scope,
         mut value: TypedValue,
         previous_reads: &HashSet<usize>,
+        field: Option<usize>,
     ) -> Result<TypedValue, String> {
         if !value.writable || !value.ty.owner() || matches!(value.ty, Ty::Shared(_)) {
             // A borrowing formal or view cannot be upgraded to a writable
@@ -7929,7 +7943,10 @@ impl<'d> Checker<'d> {
                 || self.temporary_exclusive.contains(&root)
                 || scope
                     .values()
-                    .any(|other| other.borrows(root) && Some(other.index) != value.place)
+                    .filter(|other| other.borrows(root) && Some(other.index) != value.place)
+                    .any(|other| {
+                        field.is_none() || other.loan_field.is_none_or(|lent| Some(lent) == field)
+                    })
             {
                 return Err(error("E_BORROW: conflicting rooted mutable loan"));
             }
@@ -7943,6 +7960,28 @@ impl<'d> Checker<'d> {
         }
         value.access = Access::Write;
         Ok(value)
+    }
+    /// The local that `place` names, if that is an object and not a loan of a
+    /// part of another one.
+    fn whole_local(scope: &Scope, place: &Expr) -> Option<usize> {
+        let Expr::Name(name) = Self::first_value(place).0 else {
+            return None;
+        };
+        let binding = scope.get(name)?;
+        (matches!(binding.ty, Ty::Class(_)) && !binding.lends()).then_some(binding.index)
+    }
+    /// The local and the field of `local.field`.
+    fn field_of_local(&self, scope: &Scope, place: &Expr) -> Option<(usize, usize)> {
+        let Expr::Member(object, name) = Self::first_value(place).0 else {
+            return None;
+        };
+        let root = Self::whole_local(scope, object)?;
+        let Ty::Class(class) = self.local_types[root] else {
+            return None;
+        };
+        let fields = &self.declarations.classes[class].fields;
+        let field = fields.iter().position(|field| field.name == *name)?;
+        Some((root, field))
     }
     /// Values that a plain store can move. Handles with their own retirement
     /// rules (sockets, bytes, channels) are not.
@@ -10348,6 +10387,15 @@ impl<'d> Checker<'d> {
                             _ => None,
                         };
                         if let Some(success) = success {
+                            // A value without a name ends here, with what it holds.
+                            if receiver.access == Access::Own
+                                && receiver.place.is_none()
+                                && let Some(unused) = self.declarations.must_use(receiver.ty)
+                            {
+                                return Err(error(format!(
+                                    "{unused}; {name} only looks at it, so give it a name first"
+                                )));
+                            }
                             return Ok(TypedValue::plain(
                                 Ty::Bool,
                                 Value::SumTest(
@@ -11744,7 +11792,26 @@ impl<'d> Checker<'d> {
                                 ),
                             }
                         }
-                        let receiver = self.acquire_write(scope, receiver, &before)?;
+                        let whole = match Self::first_value(target).0 {
+                            Expr::Member(place, _) => Self::whole_local(scope, place),
+                            _ => None,
+                        };
+                        let stored = whole
+                            .filter(|root| receiver.root == Some(*root))
+                            .map(|_| index);
+                        if let Some(audit) = &mut self.audit
+                            && let Some(root) = receiver.root
+                            && stored.is_some()
+                            && scope
+                                .values()
+                                .any(|other| other.borrows(root) && other.loan_field.is_some())
+                        {
+                            audit.unsupported(
+                                "write beside a lent field outside bounded ownership observation",
+                            );
+                        }
+                        let receiver =
+                            self.acquire_field_write(scope, receiver, &before, stored)?;
                         result.push(Instruction::SetField(
                             class,
                             index,
@@ -11864,7 +11931,11 @@ impl<'d> Checker<'d> {
                 Stmt::ForEach(name, exclusive, array, body) => {
                     self.loan_control_depth += 1;
                     let before = self.temporary_loans.clone();
+                    let lent_field = self.field_of_local(scope, array);
                     let mut array = self.expression(scope, array)?;
+                    let lent_field = lent_field
+                        .filter(|(root, _)| !*exclusive && array.root == Some(*root))
+                        .map(|(_, field)| field);
                     if *exclusive {
                         array = self.acquire_write(scope, array, &before)?;
                     }
@@ -11941,6 +12012,11 @@ impl<'d> Checker<'d> {
                         },
                         if element.owner() { Some(root) } else { None },
                     )?;
+                    for binding in loop_scope.values_mut() {
+                        if [array_index, element_index].contains(&binding.index) {
+                            binding.loan_field = lent_field;
+                        }
+                    }
                     self.enter_loop_edges();
                     let (body, body_terminates) = self.arm(&mut loop_scope, body)?;
                     if let Some(audit) = &mut self.audit {
@@ -14461,6 +14537,73 @@ pub susp fnc main() -> int {
             );
         }
     }
+    /// A loop lends the field that it reads, and no other one.
+    #[test]
+    fn a_loop_over_a_field_leaves_the_other_fields_free() {
+        let program = |run: &str, main: &str| {
+            format!(
+                "define class C as pub let mut int x = 1; end
+                 define class Bag as
+                   pub let mut Array<C> items;
+                   pub let mut Array<C> others;
+                   pub let mut int total = 0;
+                   pub let mut C last;
+                   constructor() {{ self.items = [new C()]; self.others = [new C()]; self.last = new C(); }}
+                   pub grow(mut self)(): void {{ self.items.add(new C()); }}
+                   pub run(mut self)(): void {{ {run} }}
+                 end
+                 define class Box as
+                   pub let mut int total = 0;
+                   pub let mut Bag bag;
+                   constructor() {{ self.bag = new Bag(); }}
+                 end
+                 pub fnc main(): int {{ {main} }}"
+            )
+        };
+        let bag = "let mut Bag b = new Bag();";
+        for run in [
+            "for (const v of self.items) { self.total = self.total + v.x; }",
+            "for (const v of self.items) { self.last = new C(); self.total = v.x; }",
+            "for (const v of self.items) { for (const w of self.others) { self.total = v.x + w.x; } }",
+            "for (const v of self.items) { self.total = v.x; } self.items = [new C()];",
+        ] {
+            let source = program(run, &format!("{bag} b.run(); return b.total;"));
+            assert!(
+                check(&source, &[]).is_ok(),
+                "{run}: {:?}",
+                check(&source, &[])
+            );
+        }
+        for run in [
+            "for (const v of self.items) { self.items = [new C()]; }",
+            "for (const v of self.items) { self.grow(); }",
+            "for (const v of self.items) { self.items.add(new C()); }",
+            "for (const v of self.items) { for (const w of self.others) { self.items = [new C()]; } }",
+            "for (const v of self.items) { for (const w of self.others) { self.others = [new C()]; } }",
+        ] {
+            let source = program(run, &format!("{bag} b.run(); return b.total;"));
+            let error = check(&source, &[]).expect_err(run);
+            assert!(error.contains("E_BORROW"), "{run}: {error}");
+        }
+        for (main, accepted) in [
+            ("for (const v of b.items) { b.total = v.x; }", true),
+            ("for (const v of b.items) { b.items = [new C()]; }", false),
+            // A loan of a part: its fields are not those of the lender.
+            (
+                "let mut Box o = new Box(); val p = borrow! mut o.bag; for (const v of p.items) { o.bag = new Bag(); }",
+                false,
+            ),
+            (
+                "let mut Box o = new Box(); for (const v of o.bag.items) { o.bag = new Bag(); }",
+                false,
+            ),
+        ] {
+            let source = program("", &format!("{bag} {main} return b.total;"));
+            let result = check(&source, &[]);
+            assert_eq!(result.is_ok(), accepted, "{main}: {result:?}");
+        }
+    }
+
     #[test]
     fn explicit_shared_val_loans_keep_rooted_read_only_permission() {
         let declarations = "define class Meter as pub let int reading = 21; end";
