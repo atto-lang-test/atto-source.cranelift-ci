@@ -392,7 +392,9 @@ struct RawFunction {
 }
 
 /// Loans of an expression around a call: of objects, of fields, and exclusive.
-type EnclosingLoans = (HashSet<usize>, HashSet<(usize, usize)>, HashSet<usize>);
+type EnclosingLoans = (HashSet<usize>, HashSet<(usize, usize)>, ExclusiveLoans);
+/// Objects lent for writing: all of one, or only the field with this index.
+type ExclusiveLoans = HashSet<(usize, Option<usize>)>;
 
 #[derive(Clone)]
 struct RawActor {
@@ -768,6 +770,11 @@ fn signature_operator(token: &str, next: Option<&str>) -> Option<(&'static str, 
         _ => return None,
     })
 }
+/// `on Ok(Some(v))` is read as an arm of an ordinary match.
+fn nested_arm() -> String {
+    error("an immediate write outcome holds no pattern")
+}
+
 impl Parser {
     fn new(source: &str, imports: &[LinkedUnit]) -> Result<Self, String> {
         Self::with_modules(source, imports, std::iter::empty())
@@ -2434,6 +2441,9 @@ impl Parser {
             self.at += 1;
             let binding = if tag != 1 {
                 self.need("(")?;
+                if self.at_nested_pattern() {
+                    return Err(nested_arm());
+                }
                 let name = self.name()?;
                 self.need(")")?;
                 Some(name)
@@ -2534,7 +2544,7 @@ impl Parser {
                     self.cover_rewind(mark);
                     match self.enum_arms(depth) {
                         Ok(arms) => Ok(Stmt::EnumMatch(target, arms)),
-                        Err(_) if outcome => Err(failure),
+                        Err(_) if outcome && failure != nested_arm() => Err(failure),
                         Err(other) => Err(other),
                     }
                 }
@@ -4652,6 +4662,12 @@ struct GenericBorrowDispatch {
     first_type_argument: usize,
     instances: HashMap<usize, usize>,
 }
+/// A record behind a value whose type does not name its class: a function value or a kept call.
+struct Record {
+    of: Ty,
+    class: usize,
+    fields: Vec<Ty>,
+}
 struct Declarations {
     units: Vec<RawUnit>,
     classes: Vec<Class>,
@@ -4676,6 +4692,8 @@ struct Declarations {
     product_types: RefCell<Vec<(Ty, usize)>>,
     option_types: RefCell<Vec<Ty>>,
     function_types: RefCell<Vec<function::FunctionType>>,
+    /// Known once all code is checked.
+    records: RefCell<Vec<Record>>,
     /// Empty unless the index asks.
     local_types: RefCell<names::LocalTypes>,
     builtin_calls: RefCell<names::BuiltinCalls>,
@@ -5818,6 +5836,7 @@ impl Declarations {
             product_types: RefCell::new(Vec::new()),
             option_types: RefCell::new(Vec::new()),
             function_types: RefCell::new(Vec::new()),
+            records: RefCell::default(),
             local_types: RefCell::default(),
             builtin_calls: RefCell::default(),
             function_values: RefCell::default(),
@@ -6809,7 +6828,7 @@ struct Checker<'a> {
     moves_controls: bool,
     temporary_loans: HashSet<usize>,
     temporary_field_loans: HashSet<(usize, usize)>,
-    temporary_exclusive: HashSet<usize>,
+    temporary_exclusive: ExclusiveLoans,
     suspension_count: usize,
     audit: Option<Audit>,
     /// Store locals whose next local is an index known to exist.
@@ -6828,7 +6847,7 @@ struct Checker<'a> {
 }
 /// The loans of the calls that are being written: reads, reads of fields and
 /// exclusive ones.
-type CallLoans = (HashSet<usize>, HashSet<(usize, usize)>, HashSet<usize>);
+type CallLoans = EnclosingLoans;
 /// Only one arm of a value runs, so a loan that one makes cannot be in the way
 /// of another arm.
 struct ArmLoans {
@@ -7111,8 +7130,9 @@ impl<'d> Checker<'d> {
             && op == "borrow!"
         {
             let previous_reads = self.temporary_loans.clone();
+            let fields = self.temporary_field_loans.clone();
             let inner = self.expression_expected(scope, operand, Some(expected))?;
-            return self.acquire_write(scope, inner, &previous_reads);
+            return self.lend_place(scope, inner, operand, &previous_reads, &fields);
         }
         self.expression_expected(scope, arg, Some(expected))
     }
@@ -7863,7 +7883,7 @@ impl<'d> Checker<'d> {
                 .temporary_field_loans
                 .iter()
                 .any(|(root, _)| *root == binding.index)
-            || self.temporary_exclusive.contains(&binding.index)
+            || self.lent_for_writing(binding.index, None)
             || scope.values().any(|other| other.borrows(binding.index))
         {
             return Err(error(
@@ -7944,7 +7964,7 @@ impl<'d> Checker<'d> {
         }
         if binding.access != Access::Own
             || self.temporary_loans.contains(&binding.index)
-            || self.temporary_exclusive.contains(&binding.index)
+            || self.lent_for_writing(binding.index, None)
             || self.temporary_field_loans.contains(&(binding.index, index))
             || scope.values().any(|other| other.borrows(binding.index))
         {
@@ -7976,6 +7996,66 @@ impl<'d> Checker<'d> {
         {
             audit.write(binding);
         }
+    }
+    /// Whether a call that is being written has `root` for writing, or a part
+    /// of it that overlaps `field`.
+    pub(super) fn lent_for_writing(&self, root: usize, field: Option<usize>) -> bool {
+        self.temporary_exclusive.iter().any(|(owner, lent)| {
+            *owner == root && (field.is_none() || lent.is_none() || *lent == field)
+        })
+    }
+    /// The field of the local `root` that `place` is, or is inside of.
+    fn part_of(&self, scope: &Scope, root: Option<usize>, place: &Expr) -> Option<usize> {
+        let mut part = Self::first_value(place).0;
+        while let Expr::Member(object, _) | Expr::Index(object, _) = part {
+            if let Expr::Name(name) = object.as_ref() {
+                if let Some((local, field)) = self.field_of_local(scope, part) {
+                    return (root == Some(local)).then_some(field);
+                }
+                return Self::field_behind(scope, root, name);
+            }
+            part = object;
+        }
+        match part {
+            Expr::Name(name) => Self::field_behind(scope, root, name),
+            _ => None,
+        }
+    }
+    /// The name of a loop over a field is a loan of that field.
+    fn field_behind(scope: &Scope, root: Option<usize>, name: &str) -> Option<usize> {
+        scope
+            .get(name)
+            .filter(|binding| root.is_some() && binding.loan_root == root)?
+            .loan_field
+    }
+    /// Lends `place` for writing until the call ends. Of `local.field`, and of
+    /// anything inside it, that is only the field. `fields` and
+    /// `previous_reads` are the loans from before `place` was read.
+    fn lend_place(
+        &mut self,
+        scope: &Scope,
+        value: TypedValue,
+        place: &Expr,
+        previous_reads: &HashSet<usize>,
+        fields: &HashSet<(usize, usize)>,
+    ) -> Result<TypedValue, String> {
+        let field = self.part_of(scope, value.root, place);
+        if let Some(index) = field {
+            self.temporary_field_loans.clone_from(fields);
+            if let Some(audit) = &mut self.audit
+                && let Some(root) = value.root
+                && (fields
+                    .iter()
+                    .any(|(owner, lent)| *owner == root && *lent != index)
+                    || scope
+                        .values()
+                        .any(|other| other.borrows(root) && other.loan_field.is_some()))
+            {
+                audit
+                    .unsupported("write beside a lent field outside bounded ownership observation");
+            }
+        }
+        self.acquire_field_write(scope, value, previous_reads, field)
     }
     fn acquire_write(
         &mut self,
@@ -8020,8 +8100,8 @@ impl<'d> Checker<'d> {
                 || self
                     .temporary_field_loans
                     .iter()
-                    .any(|(owner, _)| *owner == root)
-                || self.temporary_exclusive.contains(&root)
+                    .any(|(owner, lent)| *owner == root && field.is_none_or(|field| field == *lent))
+                || self.lent_for_writing(root, field)
                 || scope
                     .values()
                     .filter(|other| other.borrows(root) && Some(other.index) != value.place)
@@ -8032,7 +8112,7 @@ impl<'d> Checker<'d> {
                 return Err(error("E_BORROW: conflicting rooted mutable loan"));
             }
             self.temporary_loans.remove(&root);
-            self.temporary_exclusive.insert(root);
+            self.temporary_exclusive.insert((root, field));
         }
         if value.root == Some(RECEIVER)
             && let Some(effects) = &mut self.receiver_effects
@@ -8066,22 +8146,36 @@ impl<'d> Checker<'d> {
     }
     /// `object`, if all that is lent for writing of it are fields other than
     /// `name`. Every other use of it is refused then, so nothing else can change
-    /// that field meanwhile: a loop over `object.rows` may read and set it.
+    /// that field meanwhile: a loop over `object.rows` may read and set it, and
+    /// so may an argument of `object.rows.put(..)`. The second part is the loan
+    /// that a read of the field makes, if it holds an object.
     fn beside_lent_fields(
         &mut self,
         scope: &Scope,
         object: &Expr,
         name: &str,
-    ) -> Option<TypedValue> {
+    ) -> Option<(TypedValue, Option<(usize, usize)>)> {
         let place = Expr::Member(Box::new(object.clone()), name.to_string());
         let (root, field) = self.field_of_local(scope, &place)?;
-        let mut lent = scope
+        let bound = scope
             .values()
             .filter(|other| other.borrows(root) && other.access == Access::Write)
+            .map(|other| other.loan_field);
+        let called = self.temporary_exclusive.iter();
+        let mut lent = called
+            .filter_map(|(owner, lent)| (*owner == root).then_some(*lent))
+            .chain(bound)
             .peekable();
         lent.peek()?;
-        if !lent.all(|other| other.loan_field.is_some_and(|lent| lent != field)) {
+        if !lent.all(|lent| lent.is_some_and(|lent| lent != field)) {
             return None;
+        }
+        let owned = matches!(self.local_types[root], Ty::Class(class)
+            if self.declarations.classes[class].fields[field].ty.owner());
+        if !self.temporary_exclusive.is_empty()
+            && let Some(audit) = &mut self.audit
+        {
+            audit.unsupported("read beside a lent field outside bounded ownership observation");
         }
         let owner = scope.values().find(|binding| binding.index == root)?;
         if self.capture_limit.is_some_and(|limit| root < limit) {
@@ -8092,7 +8186,7 @@ impl<'d> Checker<'d> {
         value.place = Some(root);
         value.writable = owner.access == Access::Write
             || (owner.access == Access::Own && owner.flavor.writable());
-        Some(value)
+        Some((value, owned.then_some((root, field))))
     }
     /// Values that a plain store can move. Handles with their own retirement
     /// rules (sockets, bytes, channels) are not.
@@ -8846,7 +8940,24 @@ impl<'d> Checker<'d> {
         )))
     }
     fn expression(&mut self, scope: &mut Scope, expr: &Expr) -> Result<TypedValue, String> {
-        self.expression_context(scope, expr, false)
+        if !matches!(expr, Expr::Member(..) | Expr::Index(..)) {
+            return self.expression_context(scope, expr, false);
+        }
+        let reads = self.temporary_loans.clone();
+        let fields = self.temporary_field_loans.clone();
+        let value = self.expression_context(scope, expr, false)?;
+        if value.access == Access::Copy
+            && matches!(
+                value.ty,
+                Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_)
+            )
+        {
+            // The value was read. Nothing holds the objects that it came from, so
+            // `c.x + c.grow()` may change `c`.
+            self.temporary_loans = reads;
+            self.temporary_field_loans = fields;
+        }
+        Ok(value)
     }
 
     /// Does the ownership graph show this call of a member in full? A method of a
@@ -9089,7 +9200,7 @@ impl<'d> Checker<'d> {
                 let mut value = TypedValue::borrowed(local.ty, place);
                 if local.ty.owner() {
                     let root = local.loan_root.unwrap_or(local.index);
-                    if self.temporary_exclusive.contains(&root)
+                    if self.lent_for_writing(root, local.loan_field)
                         || scope.values().any(|other| {
                             other.borrows(root)
                                 && other.access == Access::Write
@@ -9193,14 +9304,16 @@ impl<'d> Checker<'d> {
                 } else {
                     None
                 };
-                let receiver = if let Some(object) = self.beside_lent_fields(scope, receiver, name)
+                let receiver = if let Some((object, lent)) =
+                    self.beside_lent_fields(scope, receiver, name)
                 {
+                    self.temporary_field_loans.extend(lent);
                     object
                 } else if let Some(binding) = &direct
                     && !binding.moved_fields.is_empty()
                 {
                     let root = binding.loan_root.unwrap_or(binding.index);
-                    if self.temporary_exclusive.contains(&root)
+                    if self.lent_for_writing(root, None)
                         || scope.values().any(|other| {
                             other.borrows(root)
                                 && other.access == Access::Write
@@ -9619,9 +9732,10 @@ impl<'d> Checker<'d> {
                 }
                 "borrow! mut" | "mut" => {
                     let before = self.temporary_loans.clone();
+                    let fields = self.temporary_field_loans.clone();
                     let inner = self.expression(scope, operand)?;
                     self.audit_write(scope, operand);
-                    self.acquire_write(scope, inner, &before)?
+                    self.lend_place(scope, inner, operand, &before, &fields)?
                 }
                 "copy!" => {
                     let inner = self.expression(scope, operand)?;
@@ -10766,7 +10880,16 @@ impl<'d> Checker<'d> {
                         if let Expr::Member(source, _) = callee {
                             self.audit_write(scope, source);
                         }
-                        receiver = self.acquire_write(scope, receiver, &previous_reads)?;
+                        let Expr::Member(source, _) = callee else {
+                            unreachable!("a method is called on a member")
+                        };
+                        receiver = self.lend_place(
+                            scope,
+                            receiver,
+                            source,
+                            &previous_reads,
+                            &enclosing_fields,
+                        )?;
                     } else if receiver.root == Some(RECEIVER)
                         && self.declarations.functions[index].implicit_receiver
                         && let Some(effects) = &mut self.receiver_effects
@@ -11864,7 +11987,7 @@ impl<'d> Checker<'d> {
                             std::mem::take(&mut binding.moved_fields)
                         });
                         let receiver = match self.beside_lent_fields(scope, receiver, name) {
-                            Some(object) => object,
+                            Some((object, _)) => object,
                             None => self.expression(scope, receiver)?,
                         };
                         if let (Some((local, _)), Some(moved)) = (&empty, moved) {
@@ -11899,7 +12022,8 @@ impl<'d> Checker<'d> {
                         };
                         let stored = whole
                             .filter(|root| receiver.root == Some(*root))
-                            .map(|_| index);
+                            .map(|_| index)
+                            .or_else(|| self.part_of(scope, receiver.root, target));
                         if let Some(audit) = &mut self.audit
                             && let Some(root) = receiver.root
                             && stored.is_some()
@@ -13070,6 +13194,12 @@ fn checked_units(
     }
     let mail_actors = declarations.mail_programs(&mail_tasks);
     let actor_interfaces = declarations.actor_interfaces()?;
+    for index in &kept.held {
+        let callee = &functions[*index];
+        let of = declarations.future_type(callee.result);
+        let record = held::record(*index, callee, of);
+        declarations.records.borrow_mut().push(record);
+    }
     let local_layouts = declarations.local_layouts(&functions, &tasks);
     let error_layouts = declarations.error_layouts();
     let (widths, widths_with_errors) = (declarations.widths(false), declarations.widths(true));
@@ -13236,6 +13366,59 @@ mod library_checks {
         assert_eq!(kinds, [1, 3]);
         // A future stays on its host.
         assert!(of(program.entry).iter().any(Option::is_none));
+    }
+
+    #[test]
+    fn a_waiting_function_knows_which_records_its_values_can_be() {
+        let source = r#"
+            define interface Source as susp next(): int; end
+            define class One implements Source as pub val int n; pub susp fnc next(): int { await process.sleep_async(1); return self.n; } end
+            define class Two implements Source as pub val String s; pub susp fnc next(): int { return self.s.length; } end
+            susp fnc later(String s, int n): int { await process.sleep_async(1); return n; }
+            susp fnc uses(Source source, (susp fnc(int) => int) call, rebind Future<int> kept): int {
+              return await source.next() + await call(1) + await take! kept;
+            }
+            pub susp fnc main(): int {
+              val bool yes = true;
+              val text = "a";
+              val Source other = new Two("b");
+              return await uses(new One(1), susp |int n| : int -> yes ? n : text.length, later("c", 2)) + await other.next();
+            }"#;
+        let program = match parse(source, &[]) {
+            Ok(program) => program,
+            Err(error) => panic!("{error}"),
+        };
+        let uses = (program.functions.iter())
+            .position(|function| function.suspends && function.parameters == 3)
+            .unwrap();
+        // For each parameter, the kinds of the fields of each record that it can be.
+        let records: Vec<Vec<Vec<u32>>> = (program.local_layouts[uses][..3].iter())
+            .map(|layout| {
+                let layout = layout.as_ref().expect("a layout");
+                let below = |at: u64| {
+                    let node = &layout.nodes[at as usize];
+                    layout.edges[node.child_begin as usize..][..node.child_count as usize].to_vec()
+                };
+                assert_eq!(layout.nodes[layout.root as usize].kind, 12);
+                let fields = |record: &u64| {
+                    let fields = below(*record);
+                    fields
+                        .iter()
+                        .map(|at| layout.nodes[*at as usize].kind)
+                        .collect()
+                };
+                below(layout.root).iter().map(fields).collect()
+            })
+            .collect();
+        let (int, bool, text) = (1, 2, 3);
+        assert_eq!(
+            records,
+            [
+                vec![vec![int], vec![text]],
+                vec![vec![text, bool]],
+                vec![vec![text, int]]
+            ]
+        );
     }
 
     #[test]
