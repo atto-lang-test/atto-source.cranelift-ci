@@ -811,7 +811,7 @@ impl Parser {
             || self.at > 0 && self.tokens[self.at - 1] == ".";
         if !allowed && crate::module_names::reserved(value) {
             return Err(error(format!(
-                "E_RESERVED: expected identifier, and {value} is a reserved word"
+                "E_RESERVED: expected identifier, found {value}, which is a reserved word"
             )));
         }
         if !value.as_bytes().first().is_some_and(|c| {
