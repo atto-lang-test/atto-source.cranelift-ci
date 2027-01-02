@@ -206,7 +206,7 @@ pub fnc main(): int { val w = spawn Worker(); w.send(1); return 0; }
     );
 }
 
-/// Call counters do not reach into actors yet, and say so.
+/// Call counters have the functions that the index has.
 #[test]
 fn suspending_and_failing_actors_have_facts() {
     let source = "define actor Worker as
@@ -241,9 +241,12 @@ pub fnc main(): int { val w = spawn Worker(); w.send(false); return 0; }
     let args = ["emit-profile-nominal-object-v1", "p.atto", "p.atto", "m"];
     let out = compiler(&dir, &args);
     let error = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && out.stdout.is_empty());
-    assert!(error.contains("E_PROFILE_UNSUPPORTED"), "{error}");
-    assert!(!dir.0.join("m").exists());
+    assert!(out.status.success(), "{error}");
+    let map = fs::read_to_string(dir.0.join("m")).unwrap();
+    assert_eq!(map.matches("\"kind\":\"function\"").count(), 3, "{map}");
+    for key in ["Worker.on_start/0", "Worker.receive/1", "main/0"] {
+        assert!(map.contains(&format!("\"p.atto::{key}\"")), "{map}");
+    }
 }
 
 /// A `for ... of` loop takes a guard number (atto.tool-hooks.v1), and coverage
