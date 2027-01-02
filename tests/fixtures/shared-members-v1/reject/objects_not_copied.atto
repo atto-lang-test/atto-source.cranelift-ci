@@ -1,7 +1,7 @@
 // E_BORROW
 define class Box as
   pub val int size;
-  pub constructor(int size) { self.size = size; }
+  constructor(int size) { self.size = size; }
 end
 pub fnc main(): int {
   val Array<Box> boxes = [new Box(3)];
