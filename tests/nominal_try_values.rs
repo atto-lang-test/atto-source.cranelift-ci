@@ -152,12 +152,12 @@ fn earlier_operands_keep_their_value_and_their_loans() {
         "let int a = 3; return a + try set a <- 9; risky(n) catch (e) 10 end;",
     );
     refused(
-        "E_",
+        "read conflicts with exclusive",
         "val c = new C(); return both(borrow! mut c, try c.grow() catch (e) 1 end);",
     );
     refused(
-        "E_",
-        "val c = new C(); return both(borrow! mut c, if n > 1 then c.grow(); 2 else 3 fi);",
+        "read conflicts with exclusive",
+        "val c = new C(); return both(borrow! mut c, if n > 1 then val k = 1; c.x + k else 3 fi);",
     );
 }
 
