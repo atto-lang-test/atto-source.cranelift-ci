@@ -745,7 +745,7 @@ fn covered(
         .ok_or_else(|| error("main is missing"))?;
     let plan = numbered.or(kept).expect("the plan stays until here");
     require_all(&program, &plan.sites, own)?;
-    found_names.resolve(&program.local_types, &program.builtin_calls);
+    found_names.resolve(&program);
     let inventory = Inventory {
         declarations,
         own,
@@ -881,6 +881,19 @@ pub(crate) struct Called {
     pub(crate) functions: Option<CallTarget>,
     /// It is this built-in, unless `functions` has a file of the project.
     pub(crate) builtin: Option<names::Builtin>,
+}
+
+/// The function that each function value is, by file and key.
+pub(crate) fn named_values(
+    program: &Program,
+    inventory: &Inventory,
+) -> Vec<Option<(Option<PathBuf>, String)>> {
+    let entries = entry_sites(program, &inventory.sites);
+    let values = inventory.names.values.iter().map(|value| {
+        let site = (*entries.get(value.target)?)?;
+        Some((inventory.file(site), inventory.sites[site].function.clone()))
+    });
+    values.collect()
 }
 
 /// What each written call reaches, or nothing for a call that cannot be told apart. The

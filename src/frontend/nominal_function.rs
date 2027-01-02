@@ -569,6 +569,7 @@ impl Checker<'_> {
                 "E_FUNCTION_TYPE: {name} may wait, and a function value cannot yet"
             )));
         }
+        let index = *index;
         let matches = target.named_lifetime.is_none()
             && target.result == result
             && target
@@ -581,6 +582,7 @@ impl Checker<'_> {
                 "E_FUNCTION_TYPE: the parameters or the result of {name} do not match the function type"
             )));
         }
+        self.note_function_value(callee, index);
         let names: Vec<_> = (0..params.len()).map(|n| format!("${n}")).collect();
         let call = Expr::Call(
             Box::new(callee.clone()),

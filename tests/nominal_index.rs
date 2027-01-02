@@ -836,7 +836,7 @@ pub fnc main(): int { val w = spawn Worker(); w.send(4); return 0; }
     );
 }
 
-/// A constant has no record, and the function says so.
+/// A constant of the file is read as a field without an owner.
 #[test]
 fn nested_matches_and_constants() {
     let facts = facts("const", "define const int STEP = 2;
@@ -860,16 +860,19 @@ pub fnc main(): int { return g(Some(Some(4))); }
             "read w@0 4:50 g1",
             "read w@0 4:71 g1",
             "read w@1 4:103 g1",
+            "read field:STEP 4:54 g1",
+            "read field:STEP 4:128 g1",
             "v@0 <- o@0 DERIVED_FROM 4:5 g0",
             "w@0 <- v@0 DERIVED_FROM 4:34 g1",
             "return <- w@0 COPIED_FROM 4:64 g1",
             "w@1 <- v@0 DERIVED_FROM 4:76 g1",
             "return <- w@1 DERIVED_FROM 4:92 g1",
+            "return <- field:STEP DERIVED_FROM 4:121 g1",
         ]
     );
     assert_eq!(
         gaps_of(&facts, "g/1"),
-        r#"["constants-and-function-names-not-exported","match arms are guarded by the subject only"]"#
+        r#"["match arms are guarded by the subject only"]"#
     );
 }
 
@@ -955,4 +958,40 @@ pub fnc main(): int {
     for function in ["Bag.put/1", "Bag.get/1", "Bag.size/0", "fill/2", "half/1"] {
         assert_eq!(gaps_of(&facts, function), "[]", "{function}");
     }
+}
+
+/// A constant is a field without an owner, and a function that is not called
+/// where it is named is a `value`.
+#[test]
+fn constants_and_functions_as_values() {
+    let facts = facts(
+        "values",
+        "define const int STEP = 2;
+define enum Color { Red, Blue }
+fnc twice(int n): int { return n * STEP; }
+fnc apply(fnc(int)=>int f, int n): int { return f(n); }
+fnc shade(Color c): int { if (c == Color.Red) { return 1; } return STEP; }
+fnc local(int n): int { const int STEPS = STEP; return STEPS + n; }
+pub fnc main(): int { return apply(twice, 3) + shade(Color.Blue) + local(1); }
+",
+    );
+    for (function, row) in [
+        ("twice/1", "read field:STEP 3:36 null"),
+        ("twice/1", "return <- field:STEP DERIVED_FROM 3:25 null"),
+        ("shade/1", "return <- field:STEP DERIVED_FROM 5:61 null"),
+        ("local/1", "STEPS@0 <- field:STEP DERIVED_FROM 6:25 null"),
+    ] {
+        let named = named(&facts, function);
+        assert!(named.iter().any(|one| one == row), "{row}: {named:#?}");
+    }
+    let calls = call_kinds(&facts);
+    assert!(calls.contains(&"main/0 value twice/1 MAY".to_owned()));
+    for function in ["twice/1", "shade/1", "local/1", "main/0"] {
+        assert_eq!(gaps_of(&facts, function), "[]", "{function}");
+    }
+    // What `f` is can only be known where it comes from.
+    assert_eq!(
+        gaps_of(&facts, "apply/2"),
+        r#"["unresolved-calls-not-exported"]"#
+    );
 }

@@ -72,12 +72,14 @@ struct Constants {
     homes: HashMap<Key, Key>,
     /// The same for `module.name`, by unit, module and name; `None` is private.
     members: HashMap<(usize, String, String), Option<Key>>,
+    used: HashSet<String>,
 }
 
-/// Replaces every use of a constant by its value.
-pub(super) fn expand(units: &mut [RawUnit]) -> Result<(), String> {
+/// Replaces every use of a constant by its value. Returns the uses as they are
+/// written.
+pub(super) fn expand(units: &mut [RawUnit]) -> Result<HashSet<String>, String> {
     if units.iter().all(|unit| unit.consts.is_empty()) {
-        return Ok(());
+        return Ok(HashSet::new());
     }
     let mut constants = Constants::of(units)?;
     let mut keys: Vec<_> = constants.states.keys().cloned().collect();
@@ -108,7 +110,7 @@ pub(super) fn expand(units: &mut [RawUnit]) -> Result<(), String> {
             Ok(())
         })?;
     }
-    Ok(())
+    Ok(constants.used)
 }
 
 impl Constants {
@@ -170,6 +172,7 @@ impl Constants {
             states,
             homes,
             members,
+            used: HashSet::new(),
         })
     }
     fn named(&self, unit: usize, name: &str, bound: &[Option<String>]) -> Option<&Key> {
@@ -220,6 +223,7 @@ impl Constants {
             return Err(error(format!("E_CONST: {name} is not a function")));
         }
         if let Some(key) = self.target(unit, expr, bound)? {
+            self.used.extend(names::written(expr));
             *expr = self.value(&key)?;
         }
         Ok(())

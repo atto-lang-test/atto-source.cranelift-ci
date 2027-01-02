@@ -53,6 +53,43 @@ pub(crate) struct Builtin {
 /// arguments. `None` if one of them is not, or is another one.
 pub(super) type BuiltinCalls = BTreeMap<(u32, String), Option<Builtin>>;
 
+/// The functions that are used as values, by statement and written name.
+pub(super) type FunctionValues = BTreeMap<(u32, String), Option<usize>>;
+
+/// A name that no local has: a constant, a function, a type or a module.
+struct Free {
+    function: String,
+    site: Option<usize>,
+    module: Option<String>,
+    /// `name` or `owner.name`.
+    written: String,
+    token: usize,
+    line: usize,
+    column: usize,
+    guard: Option<usize>,
+}
+/// A function that is not called where it is named, but used as a value.
+pub(crate) struct FunctionValue {
+    pub(crate) function: String,
+    /// An index of the functions of the program.
+    pub(crate) target: usize,
+    pub(crate) line: usize,
+    pub(crate) column: usize,
+    pub(crate) guard: Option<usize>,
+}
+
+/// `name` or `owner.name`.
+pub(super) fn written(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Name(name) => Some(name.clone()),
+        Expr::Member(owner, name) => match owner.as_ref() {
+            Expr::Name(owner) => Some(format!("{owner}.{name}")),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// What the checker finds out about one call before the call ends.
 #[derive(Default)]
 pub(super) struct Calling {
@@ -133,6 +170,10 @@ pub(crate) struct Names {
     /// What is read from an object without a name: the function, the statement
     /// and the member. Only the checker knows if it is a field.
     members: Vec<(String, Option<usize>, String)>,
+    free: Vec<Free>,
+    /// The constants that the source declares, with their module.
+    constants: HashSet<String>,
+    pub(crate) values: Vec<FunctionValue>,
     /// The declared fields, as `Owner.field`.
     pub(crate) fields: HashSet<String>,
     scope: Vec<(String, Bound)>,
@@ -149,7 +190,7 @@ pub(crate) struct Names {
 }
 
 /// What to put back when the parser reads the same tokens again.
-pub(super) struct NamesMark([usize; 8]);
+pub(super) struct NamesMark([usize; 9]);
 
 impl Names {
     pub(super) fn mark(&self) -> NamesMark {
@@ -162,6 +203,7 @@ impl Names {
             self.inner,
             self.inside.len(),
             self.members.len(),
+            self.free.len(),
         ])
     }
     pub(super) fn rewind(&mut self, NamesMark(mark): &NamesMark) {
@@ -173,6 +215,7 @@ impl Names {
         self.inner = mark[5];
         self.inside.truncate(mark[6]);
         self.members.truncate(mark[7]);
+        self.free.truncate(mark[8]);
     }
     pub(super) fn leave(&mut self) {
         self.scope.clear();
@@ -272,9 +315,49 @@ impl Names {
             _ => None,
         }
     }
+    /// What the names are that no local has.
+    fn resolve_free(&mut self, program: &Program) {
+        for free in std::mem::take(&mut self.free) {
+            let constant = match &free.module {
+                Some(module) => format!("{module}.{}", free.written),
+                None => free.written.clone(),
+            };
+            let site = free.site.and_then(|site| u32::try_from(site).ok());
+            let value = site.and_then(|site| {
+                let values = &program.function_values;
+                values.get(&(site, free.written.clone())).copied()
+            });
+            if self.constants.contains(&constant) {
+                self.uses.push(Use {
+                    function: free.function,
+                    place: Place::Own(constant),
+                    write: false,
+                    token: free.token,
+                    site: free.site,
+                    line: free.line,
+                    column: free.column,
+                    guard: free.guard,
+                });
+            } else if let Some(Some(target)) = value {
+                self.values.push(FunctionValue {
+                    function: free.function,
+                    target,
+                    line: free.line,
+                    column: free.column,
+                    guard: free.guard,
+                });
+            } else if value.is_some()
+                || !free.written.contains('.')
+                || program.other_constants.contains(&free.written)
+            {
+                self.missing.push((free.function, CONSTANTS));
+            }
+        }
+    }
     /// Adds the types that the checker found. Those of parameters are known.
-    /// `builtins` has the members that no class of the sources has, too.
-    pub(super) fn resolve(&mut self, found: &LocalTypes, builtins: &BuiltinCalls) {
+    pub(super) fn resolve(&mut self, program: &Program) {
+        self.resolve_free(program);
+        let (found, builtins) = (&program.local_types, &program.builtin_calls);
         for local in &mut self.locals {
             local.found = local.site.and_then(|site| {
                 let key = (u32::try_from(site).ok()?, local.name.clone());
@@ -314,7 +397,7 @@ impl Names {
 const UNTYPED: &str = "locals-of-unnamed-types-not-exported";
 const FIELDS: &str = "fields-of-other-objects-not-exported";
 pub(crate) const WRITES: &str = "writes-into-objects-not-exported";
-const CONSTANTS: &str = "constants-and-function-names-not-exported";
+pub(crate) const CONSTANTS: &str = "constants-and-function-names-not-exported";
 const ARMS: &str = "ternary arms are not guard-indexed";
 
 /// `Owner.field`, named as the functions of the owner are.
@@ -349,6 +432,21 @@ impl Plan {
             write,
             token,
             site: self.current,
+            line,
+            column,
+            guard,
+        });
+    }
+    /// A name at `token` that no local has.
+    fn free(&mut self, written: String, token: usize, at: usize) {
+        let (line, column) = self.place_of(at);
+        let guard = self.innermost();
+        self.names.free.push(Free {
+            function: self.function.clone(),
+            site: self.current,
+            module: self.module.clone(),
+            written,
+            token,
             line,
             column,
             guard,
@@ -479,6 +577,16 @@ impl Parser {
             plan.names.fields.insert(field);
         }
     }
+    /// The source declares a constant.
+    pub(super) fn names_constant(&mut self, name: &str) {
+        if let Some(plan) = self.cover.as_mut() {
+            let name = match &plan.module {
+                Some(module) => format!("{module}.{name}"),
+                None => name.to_owned(),
+            };
+            plan.names.constants.insert(name);
+        }
+    }
     /// A name was read as an operand.
     pub(super) fn names_read(&mut self) {
         let token = self.at - 1;
@@ -491,7 +599,7 @@ impl Parser {
             Some(Bound::Local(local)) => plan.used(Place::Local(local), false, token, token),
             Some(Bound::State) => {}
             None if name == "None" || matches!(next.as_str(), "(" | "." | "{" | "<") => {}
-            None => plan.noted(CONSTANTS),
+            None => plan.free(name, token, token),
         }
     }
     /// `.member` was read after `object`. `dot` is the token of the dot.
@@ -513,6 +621,7 @@ impl Parser {
             Some(Bound::Local(local)) if !plan.names.locals[local].mail => {
                 Some(Place::Through(local, member.to_owned()))
             }
+            None => return plan.free(format!("{name}.{member}"), dot, dot - 1),
             _ => None,
         };
         if let Some(place) = place {
@@ -805,6 +914,16 @@ impl Checker<'_> {
         });
         self.declarations
             .note_called(site, format!(".{name}"), found);
+    }
+    /// `named` is the function `target`, as a value.
+    pub(super) fn note_function_value(&self, named: &Expr, target: usize) {
+        if let (Some(site), Some(written)) = (self.site, written(named)) {
+            let mut known = self.declarations.function_values.borrow_mut();
+            let kept = known.entry((site, written)).or_insert(Some(target));
+            if *kept != Some(target) {
+                *kept = None;
+            }
+        }
     }
     /// As `note_call`, for a built-in that is not checked as a call.
     pub(super) fn note_builtin(&self, written: &str, name: &str) {

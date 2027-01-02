@@ -64,7 +64,8 @@ pub(crate) fn emit(source: &str, unit: &str) -> Result<String, String> {
         files,
         reads,
     };
-    facts(&header, &inventory, &calls)
+    let values = nominal::named_values(&program, &inventory);
+    facts(&header, &inventory, &calls, &values)
 }
 
 fn admit(source: &str, unit: &str) -> Result<(), String> {
@@ -165,7 +166,8 @@ pub(crate) fn check(
         let (program, inventory) =
             nominal::parse_linked(body, source, imports, accepted.library).map_err(unsupported)?;
         let calls = nominal::resolved_calls(&program, &inventory, imports);
-        facts(&header, &inventory, &calls)
+        let values = nominal::named_values(&program, &inventory);
+        facts(&header, &inventory, &calls, &values)
     });
     let why = match found {
         Ok(facts) => return Ok((facts, None)),
@@ -204,13 +206,16 @@ fn unit_record(header: &Header<'_>, outcome: &str, diagnostic: &str) -> String {
         false => format!(r#","dependencies":[{}]"#, files.join(",")),
     };
     format!(
-        r#"{{"kind":"unit","schema":"atto-index-facts-v1","unit":{},"source_sha256":"{}","compiler":"atto-source.cranelift","compiler_version":"cranelift-nominal-sites-v4","compiler_git_sha":{},"outcome":"{outcome}","diagnostic":{diagnostic},"precision":"start-pos","lines":{}{dependencies}}}"#,
+        r#"{{"kind":"unit","schema":"atto-index-facts-v1","unit":{},"source_sha256":"{}","compiler":"atto-source.cranelift","compiler_version":"cranelift-nominal-sites-v5","compiler_git_sha":{},"outcome":"{outcome}","diagnostic":{diagnostic},"precision":"start-pos","lines":{}{dependencies}}}"#,
         quoted(header.unit),
         hex_digest(header.source.as_bytes()),
         header.revision.map_or_else(|| "null".into(), quoted),
         header.source.lines().count(),
     )
 }
+
+/// A function: the imported file that declares it, and its key there.
+type Function = (Option<PathBuf>, String);
 
 /// What the source says about the names in one function.
 #[derive(Default)]
@@ -219,6 +224,8 @@ struct Lists<'a> {
     uses: Vec<&'a nominal::Use>,
     flows: Vec<&'a nominal::Flow>,
     missing: BTreeSet<&'static str>,
+    /// The functions that are used as values, by their key in the index.
+    values: Vec<(&'a nominal::FunctionValue, String)>,
 }
 
 /// The key of a function, after the unit of the file that declares it.
@@ -233,7 +240,7 @@ enum Passed {
     Part,
 }
 
-fn callee(header: &Header<'_>, (file, key): &(Option<PathBuf>, String)) -> String {
+fn callee(header: &Header<'_>, (file, key): &Function) -> String {
     match file {
         Some(file) => format!("{}::{key}", header.files[file]),
         None => key.clone(),
@@ -241,11 +248,7 @@ fn callee(header: &Header<'_>, (file, key): &(Option<PathBuf>, String)) -> Strin
 }
 
 /// The position of a parameter of a function of this source.
-fn parameter(
-    inventory: &nominal::Inventory,
-    (file, key): &(Option<PathBuf>, String),
-    name: &str,
-) -> Option<usize> {
+fn parameter(inventory: &nominal::Inventory, (file, key): &Function, name: &str) -> Option<usize> {
     let mut functions = inventory.signatures.iter();
     let function = functions.find(|one| file.is_none() && one.function == *key)?;
     (function.params.iter()).position(|(known, _)| known == name)
@@ -255,6 +258,7 @@ fn facts(
     header: &Header<'_>,
     inventory: &nominal::Inventory,
     reached: &[nominal::Called],
+    values: &[Option<Function>],
 ) -> Result<String, String> {
     let mut sites: BTreeMap<&str, Vec<&nominal::CoverSite>> = BTreeMap::new();
     for site in &inventory.sites[..inventory.own] {
@@ -277,6 +281,19 @@ fn facts(
     }
     for (function, what) in &names.missing {
         lists.entry(function).or_default().missing.insert(what);
+    }
+    for (value, target) in names.values.iter().zip(values) {
+        let list = lists.entry(&value.function).or_default();
+        let Some(target) = target else {
+            list.missing.insert(nominal::CONSTANTS);
+            continue;
+        };
+        let library = (target.0.as_ref()).is_some_and(|file| !header.files.contains_key(file));
+        let key = match library {
+            true => format!("builtin:{}", target.1.split('/').next().unwrap_or_default()),
+            false => callee(header, target),
+        };
+        list.values.push((value, key));
     }
     // A local without a type has no record, so nothing may name it.
     let local_key = |at: usize| {
@@ -642,6 +659,16 @@ fn facts(
                     guard_key(id, call.guard),
                 );
             }
+        }
+        for (value, target) in &lists.values {
+            record!(
+                r#"{{"kind":"call","fn":{},"callee":{},"call_kind":"value","certainty":"MAY","line":{},"col":{},"guard":{},"args":[]}}"#,
+                quoted(id),
+                quoted(target),
+                value.line,
+                value.column,
+                guard_key(id, value.guard),
+            );
         }
         for site in statements {
             record!(

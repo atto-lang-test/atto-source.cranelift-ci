@@ -98,7 +98,9 @@ fn calls(facts: &str) -> Vec<String> {
     let mut calls: Vec<_> = rows(facts, "call")
         .into_iter()
         .map(|row| {
-            assert_eq!(field(row, "certainty"), "EXACT", "{row}");
+            let value = field(row, "call_kind") == "value";
+            let certainty = if value { "MAY" } else { "EXACT" };
+            assert_eq!(field(row, "certainty"), certainty, "{row}");
             let place = ["line", "col"].map(|name| field(row, name).parse::<u32>().unwrap());
             let [from, kind, to] = ["fn", "call_kind", "callee"].map(|name| field(row, name));
             (
@@ -204,6 +206,51 @@ fn an_uncertain_call_has_no_record() {
     assert!(calls(&facts).is_empty(), "{facts}");
     let main = rows(&facts, "function")[1];
     assert!(main.contains("unresolved-calls-not-exported"), "{main}");
+}
+
+/// A constant of another file is not listed, and the function says so.
+#[test]
+fn constants_and_function_values_of_other_files() {
+    let tree = Tree::new(&[
+        (
+            "a.atto",
+            "import const LIMIT from \"./b.atto\";
+import twice from \"./b.atto\";
+define module text as
+  define pub const int WIDTH = 8;
+  pub fnc half(): int { return WIDTH - 4; }
+end
+fnc apply(fnc(int)=>int f, int n): int { return f(n); }
+fnc cap(): int { return LIMIT; }
+pub fnc main(): int { return apply(twice, text.WIDTH) + cap() + text.half(); }
+",
+        ),
+        (
+            "b.atto",
+            "define pub const int LIMIT = 3;\npub fnc twice(int x): int { return x + x; }\n",
+        ),
+    ]);
+    let facts = tree.accepted("a.atto");
+    assert!(
+        calls(&facts).contains(&"main/0 value b.atto::twice/1 9:36".to_owned()),
+        "{facts}"
+    );
+    let gaps = |id: &str| {
+        let all = rows(&facts, "function");
+        let id = format!("\"id\":\"{id}\"");
+        let row = all.into_iter().find(|row| row.contains(&id)).unwrap();
+        row.contains("constants-and-function-names-not-exported")
+    };
+    assert!(gaps("cap/0") && !gaps("main/0") && !gaps("text.half/0"));
+    let fields: Vec<_> = rows(&facts, "field_ref");
+    let of = |function: &str| {
+        let function = format!("\"fn\":\"{function}\"");
+        let fields = fields.iter().filter(|row| row.contains(&function));
+        fields
+            .filter(|row| row.contains("field:text.WIDTH"))
+            .count()
+    };
+    assert_eq!((of("text.half/0"), of("main/0")), (1, 1), "{facts}");
 }
 
 #[test]

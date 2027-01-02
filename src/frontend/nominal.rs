@@ -20,7 +20,7 @@ mod cli;
 mod coverage;
 pub(crate) use coverage::{
     CallTarget, Called, CoverCall, CoverGuard, CoverSite, Inventory, actor_sites, entry_sites,
-    parse_covered, parse_linked, resolved_calls,
+    named_values, parse_covered, parse_linked, resolved_calls,
 };
 pub(crate) use double::DoubleOp;
 #[path = "nominal_nio.rs"]
@@ -78,7 +78,7 @@ mod migration;
 mod names;
 #[path = "nominal_namespace.rs"]
 mod namespace;
-pub(crate) use names::{Flow, Place, Range, Use, WRITES};
+pub(crate) use names::{CONSTANTS, Flow, FunctionValue, Place, Range, Use, WRITES};
 pub(crate) use namespace::{published_names, shared_names};
 #[path = "nominal_pair.rs"]
 mod pair;
@@ -3104,7 +3104,9 @@ impl Parser {
                 } else if self.eat("type") {
                     aliases.push(self.type_alias("as", public)?);
                 } else if self.eat("const") {
-                    consts.push(self.constant(public)?);
+                    let constant = self.constant(public)?;
+                    self.names_constant(&constant.name);
+                    consts.push(constant);
                 } else if self.eat("enum") {
                     enums.push(self.enumeration(public)?);
                 } else if self.eat("interface") {
@@ -4046,6 +4048,8 @@ pub(crate) struct Program {
     /// The types of the locals, by statement. Empty in an ordinary build.
     local_types: names::LocalTypes,
     builtin_calls: names::BuiltinCalls,
+    function_values: names::FunctionValues,
+    other_constants: HashSet<String>,
     pub(crate) functions: Vec<Function>,
     pub(crate) array_free: ArrayFreeTypes,
     pub(crate) entry: usize,
@@ -4360,6 +4364,9 @@ struct Declarations {
     /// Empty unless the index asks.
     local_types: RefCell<names::LocalTypes>,
     builtin_calls: RefCell<names::BuiltinCalls>,
+    function_values: RefCell<names::FunctionValues>,
+    /// The constants that are used, as they are written.
+    constants: HashSet<String>,
     result_types: RefCell<Vec<(Ty, Ty)>>,
     future_types: RefCell<Vec<Ty>>,
     union_types: RefCell<Vec<Vec<Ty>>>,
@@ -5452,7 +5459,7 @@ impl Declarations {
         found: Rc<RefCell<inference::Answers>>,
     ) -> Result<Self, String> {
         alias::expand(&mut units)?;
-        constant::expand(&mut units)?;
+        let constants = constant::expand(&mut units)?;
         let templates = generics::expand(&mut units, answers)?;
         targets::add_builder_classes(&mut units);
         inverted::add_store_classes(&mut units);
@@ -5478,6 +5485,8 @@ impl Declarations {
             function_types: RefCell::new(Vec::new()),
             local_types: RefCell::default(),
             builtin_calls: RefCell::default(),
+            function_values: RefCell::default(),
+            constants,
             result_types: RefCell::new(Vec::new()),
             future_types: RefCell::new(Vec::new()),
             union_types: RefCell::new(Vec::new()),
@@ -11851,7 +11860,7 @@ fn checked_units(
     if let Some(report) = &mut report {
         report.rows.clear();
     }
-    let declarations = Declarations::build(units, answers, found)?;
+    let mut declarations = Declarations::build(units, answers, found)?;
     // Reading bodies for their loans also reads methods that nothing calls.
     declarations.found.borrow_mut().clear();
     let entry = if library_module {
@@ -12072,6 +12081,8 @@ fn checked_units(
     Ok(entry.map(|entry| Program {
         local_types: declarations.local_types.take(),
         builtin_calls: declarations.builtin_calls.take(),
+        function_values: declarations.function_values.take(),
+        other_constants: std::mem::take(&mut declarations.constants),
         mail_actors,
         actor_interfaces,
         local_layouts,
