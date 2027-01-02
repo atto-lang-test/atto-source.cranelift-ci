@@ -6948,8 +6948,8 @@ impl<'d> Checker<'d> {
         ) {
             return Err(error("prelude name cannot be shadowed"));
         }
-        // `name()` also reads the receiver and the type `void`.
-        if name == "void" || name == "self" && self.signature.owner.is_none() {
+        // `name()` also reads the type `void` and the receiver, which is a parameter.
+        if name == "void" || name == "self" && self.locals >= self.signature.params.len() {
             return Err(error(format!("E_RESERVED: {name} is a reserved word")));
         }
         if self.locals >= MAX_LOCALS
