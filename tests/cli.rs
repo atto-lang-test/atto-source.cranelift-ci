@@ -1861,7 +1861,7 @@ fn scalar_cast_and_ownership_features_fail_closed_before_jit_lowering() {
         "pub fnc main(): int { return 42 as? int; }",
         "pub fnc main(): int { const x = true; return 42; }",
         "pub fnc main(): int { const x = 42 as bool; return 42; }",
-        "pub fnc main(): int { let x = 41; set x <- 42; return x; }",
+        "pub fnc main(): int { let x = 41; x = 42; return x; }",
         "pub fnc main(): int { return rt borrow 42; }",
         "pub fnc main(): int { return match 42 over on 42 { 42; } end; }",
         "pub async fnc main(): int { return 42; }",
