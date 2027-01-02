@@ -34,7 +34,7 @@ mod cli;
 use cli::CliImports;
 #[path = "nominal_nio_native.rs"]
 mod nio;
-use nio::{EnvImports, FileImports, NioImports};
+use nio::{DurableCallImports, EnvImports, FileImports, NioImports};
 #[path = "nominal_actor_native.rs"]
 mod generic_actor;
 #[path = "nominal_thread_native.rs"]
@@ -42,7 +42,7 @@ mod thread;
 use generic_actor::{GenericActorImports, TaskImports};
 #[path = "nominal_actor_v2_native.rs"]
 mod actor_v2;
-use crate::nominal_frontend::ActorValueLayout;
+use crate::nominal_frontend::{ActorValueLayout, Says};
 #[path = "nominal_control_native.rs"]
 mod control;
 use control::{Control, Reason};
@@ -57,7 +57,9 @@ mod mail;
 mod mail_schema;
 #[path = "nominal_module.rs"]
 mod object;
-use actor_v2::{AccessIds, ChannelProbeImports, LayoutData, PipeImports, V2Imports};
+use actor_v2::{
+    AccessIds, ChannelProbeImports, ChannelStartImports, LayoutData, PipeImports, V2Imports,
+};
 use mail::MailImports;
 use object::ObjectModule;
 
@@ -240,8 +242,10 @@ struct Imports<T> {
     hand_over: Option<T>,
     pipe: Option<PipeImports<T>>,
     channel_probe: Option<ChannelProbeImports<T>>,
+    channel_start: Option<ChannelStartImports<T>>,
     nio: Option<NioImports<T>>,
     files: Option<FileImports<T>>,
+    durable_calls: Option<DurableCallImports<T>>,
     env: Option<EnvImports<T>>,
     mail: Option<MailImports<T>>,
 }
@@ -350,6 +354,10 @@ impl Imports<FuncId> {
             .uses_channel_probe
             .then(|| ChannelProbeImports::declare(module))
             .transpose()?;
+        let channel_start = program
+            .starts_channels
+            .then(|| ChannelStartImports::declare(module))
+            .transpose()?;
         let nio = program
             .uses_nio
             .then(|| NioImports::declare(module))
@@ -358,6 +366,10 @@ impl Imports<FuncId> {
             .uses_files
             .then(|| FileImports::declare(module))
             .transpose()?;
+        let durable_calls = program
+            .uses_durable_calls
+            .then(|| DurableCallImports::declare(module))
+            .transpose()?;
         let env = program
             .uses_env
             .then(|| EnvImports::declare(module))
@@ -365,7 +377,7 @@ impl Imports<FuncId> {
         let mail = (!program.mail_actors.is_empty())
             .then(|| MailImports::declare(module, program))
             .transpose()?;
-        let task = (!program.tasks.is_empty())
+        let task = (!program.tasks.is_empty() || program.starts_channels)
             .then(|| TaskImports::declare(module))
             .transpose()?;
         let mut import = |name, count, ty| declare(module, name, Linkage::Import, count, &[ty]);
@@ -496,8 +508,10 @@ impl Imports<FuncId> {
             hand_over,
             pipe,
             channel_probe,
+            channel_start,
             nio,
             files,
+            durable_calls,
             env,
             mail,
         })
@@ -527,6 +541,13 @@ impl Imports<FuncId> {
             .files
             .as_ref()
             .map(|files| files.references(module, ctx));
+        let durable_calls = self
+            .durable_calls
+            .as_ref()
+            .map(|calls| calls.references(module, ctx));
+        let channel_start = self
+            .channel_start
+            .map(|start| start.references(module, ctx));
         let env = self.env.as_ref().map(|env| env.references(module, ctx));
         let mail = self.mail.map(|mail| mail.references(module, ctx));
         let mut reference = |id| module.declare_func_in_func(id, &mut ctx.func);
@@ -539,8 +560,10 @@ impl Imports<FuncId> {
             hand_over,
             pipe,
             channel_probe,
+            channel_start,
             nio,
             files,
+            durable_calls,
             env,
             mail,
             begin: reference(self.begin),
@@ -687,8 +710,9 @@ impl<'a> FunctionGraph<'a> {
     ) -> Counters<'a, cranelift_codegen::ir::GlobalValue> {
         match self.counters {
             Counters::Skipped => Counters::Skipped,
-            Counters::Sites(list, rows) => {
-                Counters::Sites(module.declare_data_in_func(list, &mut ctx.func), rows)
+            Counters::Sites(list, rows, says) => {
+                let list = module.declare_data_in_func(list, &mut ctx.func);
+                Counters::Sites(list, rows, says)
             }
             Counters::At(data, order) => {
                 Counters::At(module.declare_data_in_func(data, &mut ctx.func), order)
@@ -813,8 +837,17 @@ enum Counters<'a, T> {
     /// function only sees its own row.
     Calls(T, &'a [Option<u32>]),
     /// No counters: spawns, sends and failures name their statement. The digest
-    /// of the list of statements, and the row of each site in it.
-    Sites(T, &'a [Option<u32>]),
+    /// of the list of statements, and what each site is.
+    Sites(T, &'a [SiteRow], Says),
+}
+/// What a site is in an object for debugging.
+#[derive(Clone, Copy)]
+pub(crate) enum SiteRow {
+    None,
+    /// This row of the list of statements.
+    Statement(u32),
+    /// The start of a `catch`, which belongs to the statement around it.
+    Catch,
 }
 /// One past the largest count of a profiler row, so that it means "more".
 const CALLS_MAX: i64 = 1 << 32;
@@ -2165,11 +2198,11 @@ impl Lower<'_, '_> {
         match self.counters {
             Counters::Refused => return Err("E_COVERAGE_UNSUPPORTED".into()),
             Counters::Skipped | Counters::Calls(..) => {}
-            Counters::Sites(_, rows) => {
-                if let Some(row) = rows[site as usize] {
-                    self.begin_statement(row)?;
-                }
-            }
+            Counters::Sites(_, rows, _) => match rows[site as usize] {
+                SiteRow::Statement(row) => self.begin_statement(row)?,
+                SiteRow::Catch => self.caught(),
+                SiteRow::None => {}
+            },
             Counters::At(block, order) => {
                 let base = self.builder.ins().symbol_value(I64, block);
                 let counter = order[site as usize];
@@ -3157,12 +3190,13 @@ pub(crate) fn emit_profiled(program: &Program, rows: &[Option<u32>]) -> Result<V
 }
 
 /// The object of a program from `parse_covered` whose spawns, sends and failures
-/// tell the runtime their statement: row `rows[i]` of the list named `digest` for site `i`.
+/// tell the runtime their statement: site `i` is `rows[i]` in the list named `digest`.
 #[allow(dead_code)] // used by the CLI, not the library build
 pub(crate) fn emit_actor_sites(
     program: &Program,
     digest: [u8; 32],
-    rows: &[Option<u32>],
+    rows: &[SiteRow],
+    says: Says,
 ) -> Result<Vec<u8>, String> {
     emit_with(program, |module| {
         let name = "atto_source_mail_sites_v1";
@@ -3172,7 +3206,7 @@ pub(crate) fn emit_actor_sites(
         let mut data = DataDescription::new();
         data.define(digest.into());
         module.define_data(list, &data).map_err(|e| e.to_string())?;
-        Ok(Counters::Sites(list, rows))
+        Ok(Counters::Sites(list, rows, says))
     })
 }
 
@@ -3348,8 +3382,8 @@ fn build<'a>(
     let handles = array_lifetime::ArrayLifetimes::new(program, array_lifetime::Kind::Handles);
     let rounds = handles.tables(program);
     let mut imports = Imports::declare(&mut module, program, operations.as_ref(), rounds)?;
-    if let (Counters::Sites(..), Some(mail)) = (counters, &mut imports.mail) {
-        mail.declare_sites(&mut module)?;
+    if let (Counters::Sites(_, _, says), Some(mail)) = (counters, &mut imports.mail) {
+        mail.declare_sites(&mut module, says)?;
     }
     let mut texts = BTreeMap::new();
     for (index, (text, ())) in literals.into_iter().enumerate() {
