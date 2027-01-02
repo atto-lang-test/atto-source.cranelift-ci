@@ -5024,7 +5024,7 @@ impl Declarations {
         }
         if !ty.args.is_empty() {
             return Err(error(format!(
-                "E_TYPE: the compiler cannot build {} with type arguments here",
+                "E_TYPE: {} is not a generic type that the compiler can build here",
                 ty.name.join(".")
             )));
         }
