@@ -10,7 +10,7 @@ define class Once<T> implements Feed<T> as
   pub susp fnc add(T item): void { writech self.queue, item; }
   pub fnc close(): void { self.queue.close(); }
   pub susp fnc next(): Result<Option<T>, int> {
-    try { return Ok(Some(readch self.queue)); } catch (e) { return Ok(None); }
+    try { val T item = readch self.queue; return Ok(Some(take! item)); } catch (e) { return Ok(None); }
   }
 end
 
