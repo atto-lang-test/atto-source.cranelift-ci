@@ -13,6 +13,8 @@ end
 define enum Shape { Empty, Count { n: int } }
 fnc show(Box b): int { return b.value; }
 fnc eat(rebind Box b): int { return b.value; }
+fnc count(rebind Array<int> a): int { return a.size; }
+fnc make(int n): Array<int> { return [1, n]; }
 "#;
 
 /// The record of `main` for each body.
@@ -160,8 +162,11 @@ fn a_refused_write_is_in_the_graph() {
 #[test]
 fn what_the_recorder_does_not_know_has_no_graph() {
     let records = records(&[
-        "let mut a = new Box(); let int n = a.add(2); return n;",
-        "let a = new Box(); let int n = 0; try { set n <- show(a); } finally { set n <- n + 1; } return n;",
+        "let t = (1, 2); return t[0];",
+        &format!(
+            "let a = new Box(); let int n = 0; {} return n;",
+            cleanups_in_cleanups(10)
+        ),
     ]);
     // `b` is set while `w` borrows it, in a loop.
     let round = "let mut a = new Box(); let mut b = new Box(); val w = borrow! mut b; let int n = 0; \
@@ -352,6 +357,77 @@ fn a_throw_can_leave_a_try_between_any_two_statements() {
             .unwrap_or_else(|| panic!("no move: {record}"))
             .1;
         assert_eq!(edges.len(), 2, "{record}");
+    }
+}
+
+/// A `finally` in a `finally`, and so on. Each doubles the copies, or more.
+fn cleanups_in_cleanups(depth: usize) -> String {
+    (0..depth).fold("set n <- show(a);".to_owned(), |inner, _| {
+        format!("try {{ set n <- n + 1; }} finally {{ {inner} }}")
+    })
+}
+
+#[test]
+fn each_way_out_has_a_cleanup_of_its_own() {
+    let start =
+        "let mut a = new Box(); let int n = 0; while n < 9 do n = n + 1; try { set n <- show(a);";
+    let end =
+        "} finally { val w = borrow! mut a; set n <- w.grow(); } set n <- show(a); done return n;";
+    // A failure and the end of the body are ways out of every one.
+    let bodies = [
+        ("", 2),
+        ("if n > 4 { return n; }", 3),
+        ("if n > 4 { break; }", 3),
+        ("if n > 4 { continue; }", 3),
+        (
+            "if n > 4 { return n; } if n > 3 { continue; } if n > 2 { break; }",
+            5,
+        ),
+    ];
+    let sources = bodies.map(|(leave, _)| format!("{start} {leave} {end}"));
+    let records = records(&sources.each_ref().map(String::as_str));
+    for (record, (leave, ways)) in records.iter().zip(bodies) {
+        assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+        let operations = operations(record).concat();
+        let writes = operations.iter().filter(|op| **op == "Mutable").count();
+        // The loan that `w` gets, `w`, and the call through it.
+        assert_eq!(writes, 3 * ways, "{leave}: {record}");
+        let loans = record
+            .split("\"op\":{\"op\":\"Borrow\"")
+            .skip(1)
+            .map(|node| between(node, "\"loan\":", ","))
+            .collect::<Vec<_>>();
+        let different = loans.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(loans.len(), different.len(), "{leave}: {record}");
+    }
+}
+
+#[test]
+fn a_cleanup_sees_what_every_way_out_did() {
+    let body = |leave: &str, cleanup: &str, after: &str| {
+        format!(
+            "let a = new Box(); let int n = 0; while n < 3 do n = n + 1; \
+             try {{ if n > 1 {{ {leave} }} }} finally {{ {cleanup} }} {after} done return n;"
+        )
+    };
+    let count = "set n <- n + 1;";
+    let sources = [
+        // Only the way that leaves the loop moves, so the code after it still has `a`.
+        body("eat(take! a); break;", count, "set n <- show(a);"),
+        body("eat(take! a); return n;", count, "set n <- show(a);"),
+        body("eat(take! a); break;", "set n <- show(a);", ""),
+        body("eat(take! a); return n;", "set n <- show(a);", ""),
+        body("eat(take! a); continue;", count, ""),
+        "let a = new Box(); let int n = 0; defer { set n <- show(a); }; set n <- eat(take! a); return n;".to_owned(),
+    ];
+    let records = records(&sources.each_ref().map(String::as_str));
+    for (at, record) in records.iter().enumerate() {
+        let expected = match at < 2 {
+            true => "\"verdict\":\"accept\"",
+            false => "\"code\":\"E_MOVED\"",
+        };
+        assert!(record.contains(expected), "{record}");
+        assert!(operations(record).concat().contains(&"Move"), "{record}");
     }
 }
 
@@ -584,4 +660,163 @@ fn a_try_value_has_a_graph() {
     ]) {
         assert!(record.contains("\"code\":\"E_BORROW\""), "{record}");
     }
+}
+
+#[test]
+fn a_for_goes_from_its_body_to_its_step() {
+    let body = |inside: &str| {
+        format!(
+            "let a = new Box(); let int n = 0; \
+             for (let int i = 0; i < 3; set i <- i + show(a)) {{ {inside} }} return n;"
+        )
+    };
+    let sources = [
+        body("set n <- n + 1;"),
+        body("if n > 1 { continue; } set n <- n + 1;"),
+        body("if n > 1 { eat(take! a); break; } set n <- n + 1;"),
+        body("if n > 1 { eat(take! a); continue; } set n <- n + 1;"),
+    ];
+    let records = records(&sources.each_ref().map(String::as_str));
+    for record in &records[..3] {
+        assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+    }
+    assert!(
+        records[3].contains("\"code\":\"E_MOVED\""),
+        "{}",
+        records[3]
+    );
+    for record in &records[..3] {
+        // One step, which every way through the body reaches.
+        let operations = operations(record).concat();
+        let steps = operations.iter().filter(|op| **op == "Shared").count();
+        assert_eq!(steps, 1, "{record}");
+    }
+}
+
+#[test]
+fn taken_plain_data_is_in_the_graph() {
+    let records = records(&[
+        "let string s = \"a\"; let string t = s; return s.length + t.length;",
+        "let string s = \"a\"; let string t = take! s; return t.length;",
+        "let string s = \"a\"; let string t = take! s; set s <- \"b\"; return s.length + t.length;",
+        "let string s = \"a\"; let string t = take! s; return s.length + t.length;",
+        "let string s = \"a\"; let int n = 0; \
+         while n < 2 do let string t = take! s; set n <- n + t.length; done return n;",
+    ]);
+    for record in &records[..3] {
+        assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+    }
+    for record in &records[3..] {
+        assert!(record.contains("\"code\":\"E_MOVED\""), "{record}");
+    }
+    // Plain data that nothing takes is copied, and is no owner.
+    assert!(!operations(&records[0]).concat().contains(&"Init"));
+    for record in &records[1..] {
+        assert!(operations(record).concat().contains(&"Move"), "{record}");
+    }
+    // The refused use reads what was moved.
+    for record in &records[3..] {
+        assert!(record.contains("\"op\":\"Read\""), "{record}");
+    }
+}
+
+#[test]
+fn a_method_may_have_arguments() {
+    let records = records(&[
+        "let mut a = new Box(); let int n = a.add(2); return n;",
+        // The receiver is lent while the argument is computed.
+        "let mut a = new Box(); let b = new Box(); return a.add(show(b));",
+        "let mut a = new Box(); return a.add(eat(take! a));",
+        "let a = new Box(); stdio.println(\"n = \" + to_string(show(a))); return 1;",
+    ]);
+    for (record, accepted) in records.iter().zip([true, true, false, true]) {
+        let verdict = if accepted { "accept" } else { "reject" };
+        assert!(
+            record.contains(&format!("\"verdict\":\"{verdict}\"")),
+            "{record}"
+        );
+        assert!(record.contains("\"mir\":"), "{record}");
+    }
+}
+
+#[test]
+fn an_array_is_replaced_once_in_each_round() {
+    let record = &records(&["let Array<int> xs = [1]; let int n = 0; \
+         while n < 3 do set xs <- [1, n]; set n <- n + 1; done return xs.size;"])[0];
+    assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+    // The array has one owner. The one that the new array is built in is no
+    // local of the program.
+    let operations = operations(record).concat();
+    let count = |wanted: &str| operations.iter().filter(|op| **op == wanted).count();
+    assert_eq!(count("Init"), 2, "{record}");
+    assert_eq!(count("DropIfOwned"), 1, "{record}");
+}
+
+#[test]
+fn arrays_are_lent_changed_and_walked_over() {
+    let array = "let mut Array<Box> xs = [new Box()]; let int n = 0;";
+    let good = [
+        "let a = new Box(); xs.add(take! a); set n <- show(xs[1]);",
+        "val v = borrow! xs[0]; set n <- show(v); xs.add(new Box());",
+        "for (const x of xs) { set n <- n + show(x); } xs.add(new Box());",
+        "let a = new Box(); for (const x of xs) { set n <- eat(take! a); break; }",
+        "for (borrow! mut x of xs) { set n <- n + x.grow(); } set n <- n + show(xs[0]);",
+        // The array of the inner loop has no name, and there is one in each round.
+        "while n < 9 do for (const x of make(n)) { set n <- n + x; if n > 4 { break; } } done",
+        "while n < 9 do try { for (const x of make(n)) { set n <- n + x; \
+         if n > 4 { throw! new Error(\"e\"); } } } catch (e) { set n <- n + 1; } done",
+    ];
+    let bad = [
+        (
+            "E_MOVED",
+            "let a = new Box(); xs.add(take! a); set n <- show(a);",
+        ),
+        (
+            "E_BORROW",
+            "val v = borrow! xs[0]; xs.add(new Box()); set n <- show(v);",
+        ),
+        ("E_BORROW", "for (const x of xs) { xs.add(new Box()); }"),
+        (
+            "E_BORROW",
+            "let mut Array<int> ys = [1]; ys.add(count(take! ys));",
+        ),
+        (
+            "E_MOVED",
+            "let a = new Box(); for (const x of xs) { set n <- n + eat(take! a); }",
+        ),
+    ];
+    let sources = good
+        .into_iter()
+        .chain(bad.map(|(_, body)| body))
+        .map(|body| format!("{array} {body} return n;"))
+        .collect::<Vec<_>>();
+    let records = records(&sources.iter().map(String::as_str).collect::<Vec<_>>());
+    for record in &records {
+        assert!(record.contains("\"mir\":"), "{record}");
+    }
+    for record in &records[..good.len()] {
+        assert!(record.contains("\"verdict\":\"accept\""), "{record}");
+    }
+    for (record, (code, _)) in records[good.len()..].iter().zip(bad) {
+        assert!(record.contains(&format!("\"code\":\"{code}\"")), "{record}");
+    }
+}
+
+#[test]
+fn a_loan_that_one_path_ended_is_still_shown_on_the_other() {
+    // The handler throws again for other failures, and that path needs `w` no more.
+    let records = records(&[
+        "let mut a = new Box(); val w = borrow! mut a; let int n = 0; \
+         try { n = 2; } catch (Error e) { } finally { set a <- new Box(); } \
+         return n + w.grow();",
+    ]);
+    assert!(
+        records[0].contains("\"code\":\"E_BORROW\""),
+        "{}",
+        records[0]
+    );
+    // The write at the end is a conflict only if the loan is still there.
+    let last = blocks(&records[0]).last().unwrap();
+    let (write, end) = (last.find("\"DropIfOwned\""), last.find("\"EndBorrow\""));
+    assert!(write.is_some() && write < end, "{}", records[0]);
 }
