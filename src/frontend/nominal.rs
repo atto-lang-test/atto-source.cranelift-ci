@@ -3583,6 +3583,7 @@ impl ModuleGraph {
             }
             let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(true, false)?;
             parsed.provider = match unit.exported_name.as_str() {
+                // Only tests of the proxy client alone give it without the library file.
                 "http" => Some(cli::Provider::HttpClient),
                 "sqlite" => Some(cli::Provider::Sqlite),
                 "stream" => Some(cli::Provider::Stream),
@@ -3638,9 +3639,11 @@ impl ModuleGraph {
         parsed.reach.package.clone_from(&unit.package);
         // A file of a package always has an absolute path.
         parsed.library = (!path.is_absolute()).then(|| path.display().to_string());
-        if parsed.library.as_deref() == Some("atto.std/fs") {
-            parsed.provider = Some(cli::Provider::Fs);
-        }
+        parsed.provider = match parsed.library.as_deref() {
+            Some("atto.std/fs") => Some(cli::Provider::Fs),
+            Some("atto.std/http") => Some(cli::Provider::HttpClient),
+            _ => parsed.provider,
+        };
         for mut inner in std::mem::take(&mut parsed.file_modules) {
             inner.namespace.clone_from(&parsed.namespace);
             let Some((name, _)) = inner.module.clone() else {
@@ -4346,6 +4349,9 @@ pub(crate) struct Program {
     pub(crate) starts_channels: bool,
     pub(crate) uses_nio: bool,
     pub(crate) uses_files: bool,
+    /// Something in it gets web pages. Only a host of tenants needs to know.
+    #[allow(dead_code)]
+    pub(crate) uses_http_get: bool,
     pub(crate) uses_durable_calls: bool,
     pub(crate) uses_env: bool,
     pub(crate) uses_cleanup: bool,
@@ -5021,6 +5027,8 @@ impl Declarations {
                             Ty::SendError
                         })
                     }
+                    // The library's own class, or one that the program declares.
+                    "HttpResponse" if self.class_names.contains_key(&(unit, name.clone())) => None,
                     name => primitive_type(name),
                 };
                 if let Some(ty) = primitive {
@@ -6728,6 +6736,7 @@ struct Checker<'a> {
     starts_channels: bool,
     uses_nio: bool,
     uses_files: bool,
+    uses_http_get: bool,
     uses_durable_calls: bool,
     uses_env: bool,
     tail_initial_reads: usize,
@@ -6871,6 +6880,7 @@ impl<'d> Checker<'d> {
             starts_channels: false,
             uses_nio: false,
             uses_files: false,
+            uses_http_get: false,
             uses_durable_calls: false,
             uses_env: false,
             tail_initial_reads: 0,
@@ -10153,7 +10163,8 @@ impl<'d> Checker<'d> {
                     self.uses_text |= ty == Ty::Text;
                     return Ok(TypedValue::plain(ty, Value::Process(op)));
                 }
-                if matches!(receiver.as_ref(), Expr::Name(alias) if self.declarations.units[unit].imports.get(alias).is_some_and(|id|self.declarations.units[*id].provider == Some(cli::Provider::HttpClient)))
+                if matches!(name.as_str(), "configure_pool" | "request" | "forward")
+                    && matches!(receiver.as_ref(), Expr::Name(alias) if self.declarations.units[unit].imports.get(alias).is_some_and(|id|self.declarations.units[*id].provider == Some(cli::Provider::HttpClient)))
                 {
                     return self.http_client_global(scope, name, args);
                 }
@@ -10175,7 +10186,10 @@ impl<'d> Checker<'d> {
                         Value::Binary(op, Box::new(left), Box::new(right)),
                     ));
                 }
-                if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "http") {
+                if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "http")
+                    && (http::SERVER_OPERATIONS.contains(&name.as_str())
+                        || !self.declarations.units[unit].imports.contains_key("http"))
+                {
                     return self.http_global(scope, name, args);
                 }
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "self")
@@ -10815,7 +10829,9 @@ impl<'d> Checker<'d> {
             // This bounded frontend does not prove exclusive loans remain
             // pinned and nonescaping throughout a suspending call frame
             // or a blocking routine's implicit park.
-            if signature.suspends {
+            if signature.suspends
+                && !(immediately_awaited && waiting::never_waits(self.declarations, signature))
+            {
                 return Err(error(waiting::CHANGING_LOAN));
             }
             if signature.routine {
@@ -12878,6 +12894,7 @@ fn checked_units(
     let mut starts_channels = false;
     let mut uses_nio = false;
     let mut uses_files = false;
+    let mut uses_http_get = false;
     let mut uses_durable_calls = false;
     let mut uses_env = false;
     let mut uses_cleanup = false;
@@ -12955,6 +12972,7 @@ fn checked_units(
         starts_channels |= checker.starts_channels;
         uses_nio |= checker.uses_nio;
         uses_files |= checker.uses_files;
+        uses_http_get |= checker.uses_http_get;
         uses_durable_calls |= checker.uses_durable_calls;
         uses_env |= checker.uses_env;
         uses_cleanup |= checker.uses_cleanup;
@@ -13068,6 +13086,7 @@ fn checked_units(
         starts_channels,
         uses_nio,
         uses_files,
+        uses_http_get,
         uses_durable_calls,
         uses_env,
         uses_cleanup,
