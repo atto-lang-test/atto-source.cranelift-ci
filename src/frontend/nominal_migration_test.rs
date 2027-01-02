@@ -193,6 +193,10 @@ fn an_object_moves_with_the_cells_of_its_fields() {
     // `total` is cell 2; `at` was in cells 1 and 2 and goes to 0 and 1.
     assert_eq!(all, [(2, Some(0)), (0, Some(1)), (1, Some(2))]);
     accepted(
+        held,
+        "upgrade from (Spot place) as |old, s| -> { s.at = old.place; }",
+    );
+    accepted(
         "let int total = 0;",
         "upgrade from (Spot at) as |old, s| -> { s.total = old.at.x + old.at.x; }",
     );
