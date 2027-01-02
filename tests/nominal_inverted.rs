@@ -2,7 +2,7 @@
 //! (atto-spec chapter 27).
 #[path = "support/nominal_guest.rs"]
 mod nominal_guest;
-use nominal_guest::{compile, run};
+use nominal_guest::{compile, run, run_package};
 
 const PARTICLE: &str = "define inverted class Particle as
   pub let int x;
@@ -485,6 +485,20 @@ fn a_struct_has_type_parameters() {
             message,
         );
     }
+}
+
+#[test]
+fn a_struct_with_type_parameters_is_imported() {
+    let shapes = "use namespace shapes;
+        define pub inverted struct Duo<A, B> as pub let A a; pub let B b; end";
+    let source = "import struct Duo from \"./shapes.atto\";
+        pub fnc main(): int {
+          const mut ds = new InvertedArray<Duo<int, String>>();
+          ds.push(Duo<int, String> { a: 2, b: \"x\" });
+          const d = Duo<bool, int> { a: true, b: 4 };
+          return ds[0].a * 10 + d.b;
+        }";
+    assert_eq!(run_package(source, &[("shapes.atto", shapes)]), Some(24));
 }
 
 #[test]
