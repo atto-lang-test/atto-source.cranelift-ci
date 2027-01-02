@@ -83,7 +83,7 @@ jobs:
       - name: Run the programs with threads, tasks and isolated actors
         env:
           # A commit of atto-source.llvm, which holds the runtime.
-          RUNTIME_COMMIT: c98b72bac4c831ab94f4eb9c42ae024741efc94e
+          RUNTIME_COMMIT: 39fd27697c3737753e8974b2fe3b5047ab64af31
           SANITIZE: ${{ matrix.sanitize }}
         run: |
           set -euo pipefail
@@ -137,7 +137,7 @@ jobs:
       - name: Compare what ended actors release with the recorded results
         env:
           # A commit of atto-source.llvm, which holds the runtime, the test and the results.
-          RUNTIME_COMMIT: 04ec7d85514f9d7cffc09c35f24886f1a54be0ff
+          RUNTIME_COMMIT: 8f5a11ec3806db3273c7d558b1284ff3c5ca5967
         run: |
           set -euo pipefail
           git init -q "$RUNNER_TEMP/native"
@@ -167,7 +167,7 @@ jobs:
       - name: Run loops that make more text and objects than one call may hold
         env:
           # The test and the runtime are in atto-source.llvm.
-          RUNTIME_COMMIT: 04ec7d85514f9d7cffc09c35f24886f1a54be0ff
+          RUNTIME_COMMIT: 8f5a11ec3806db3273c7d558b1284ff3c5ca5967
           SANITIZE: ${{ matrix.sanitize }}
         run: |
           set -euo pipefail
@@ -190,7 +190,7 @@ jobs:
       - name: Replace the code of live actors, also with the atto-deploy command
         env:
           # Commits of atto-source.llvm, which holds the tests and the runtime, and of atto-deploy.rs.
-          RUNTIME_COMMIT: 04ec7d85514f9d7cffc09c35f24886f1a54be0ff
+          RUNTIME_COMMIT: 8f5a11ec3806db3273c7d558b1284ff3c5ca5967
           DEPLOY_COMMIT: 956821a4dd594d230001462f5848f9e359135c19
         run: |
           set -euo pipefail
