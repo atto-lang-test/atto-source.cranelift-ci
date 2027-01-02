@@ -635,6 +635,12 @@ fn load_bounded(path: &Path, max: u64) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "E_LINK_INVALID_UTF8".into())
 }
 
+/// A source file as it is written, also if it has an event-sourced actor.
+#[allow(dead_code)] // For compilers that also run the actor.
+pub(crate) fn load_source(path: &Path) -> Result<String, String> {
+    load_bounded(path, MAX_NOMINAL_MODULE_BYTES)
+}
+
 /// A source file as the files that import it see it.
 fn load_module(path: &Path, max: u64) -> Result<String, String> {
     let source = load_bounded(path, max)?;

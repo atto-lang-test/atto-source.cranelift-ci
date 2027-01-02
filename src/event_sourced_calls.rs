@@ -33,6 +33,11 @@ pub(crate) fn callable(source: &str, words: &[&str]) -> Result<Option<String>, S
 fn class(actor: &Actor, public: bool, words: &[&str]) -> Result<String, String> {
     let name = &actor.name;
     let command = &actor.types[actor.command];
+    if actor.effects.is_some() {
+        return Err(format!(
+            "E_EVENT_SOURCED_CALL: {name} publishes messages, and only a host program can send those so far"
+        ));
+    }
     let visible = if public { "pub " } else { "" };
     let mut commands = String::new();
     let (takes, arms) = match &command.shape {
