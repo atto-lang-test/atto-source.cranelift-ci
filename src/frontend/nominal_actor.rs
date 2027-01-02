@@ -860,6 +860,7 @@ impl Checker<'_> {
             in_cleanup: false,
             loan_control_depth: 0,
             task_blocks: 0,
+            moves_controls: false,
             temporary_loans: HashSet::new(),
             temporary_field_loans: HashSet::new(),
             temporary_exclusive: HashSet::new(),
