@@ -4023,6 +4023,8 @@ impl ArrayFreeTypes {
             Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Void | Ty::Enum(_) => true,
             // The fields of an error are an int, a bool or a String.
             Ty::Error | Ty::ErrorClass(_) => true,
+            // Numbers: which actor, and what became of a send.
+            Ty::ActorRef(_) | Ty::SendAck | Ty::SendError => true,
             Ty::Class(class) => self.class(class),
             Ty::Option(index) => self.options.get(index).is_some_and(|free| *free),
             Ty::Result(index) => self.results.get(index).is_some_and(|free| *free),
