@@ -397,3 +397,35 @@ fnc now(): int { return 1; }
         .collect();
     assert_eq!(suspends, ["true", "true", "false"]);
 }
+
+#[test]
+fn a_type_has_one_spelling() {
+    let shapes = "define module shapes as
+  define pub class Square as
+    pub let int side = 2;
+  end
+  pub fnc square(): Square { return new Square(); }
+end
+";
+    let main = "import module shapes from \"./shapes.atto\";
+fnc wider(shapes.Square given, Array<int> by): Option<shapes.Square> {
+  val kept = shapes.square();
+  return Some(take! kept);
+}
+pub fnc main(): int { return wider(shapes.square(), [1]).is_some() ? 42 : 1; }
+";
+    let tree = Tree::new(&[("shapes.atto", shapes), ("main.atto", main)]);
+    let facts = tree.accepted("main.atto");
+    let types: Vec<_> = (rows(&facts, "binding").iter())
+        .map(|row| (field(row, "name"), field(row, "type")))
+        .collect();
+    assert_eq!(
+        types,
+        [
+            ("given", "Square"),
+            ("by", "Array<int>"),
+            ("kept", "Square")
+        ]
+    );
+    assert_eq!(field(rows(&facts, "function")[0], "ret"), "Option<Square>");
+}
