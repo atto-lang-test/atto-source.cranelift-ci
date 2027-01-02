@@ -1056,8 +1056,41 @@ mod tests {
             .iter()
             .map(|function| views(&function.body));
         assert_eq!(made.sum::<usize>(), 1, "main passes its view to both");
-        let source = "pub fnc main(): int { const mut xs = new Array<String>(); return xs.size; }";
-        assert!(!parse(source, &[]).unwrap().uses_array_view);
+    }
+
+    #[test]
+    fn text_is_read_in_place_unless_an_actor_keeps_some() {
+        let view = |source: &str| parse(source, &[]).unwrap().uses_array_view;
+        let text = "fnc first(Array<String> xs): bool { return xs[0] == \"a\"; }";
+        assert!(view(&format!(
+            "{text} pub fnc main(): int {{
+               const mut xs = new Array<String>(); xs.add(\"a\");
+               if (first(xs)) {{ return xs.size; }} return 0;
+             }}"
+        )));
+        let actor = |ty: &str| {
+            format!(
+                "{text}
+                 define actor Keeper receives int as
+                   state {{ let Array<{ty}> kept = new Array<{ty}>(); }}
+                   receive(ActorMail<int> mail): void using state.write {{
+                     self.handle_state(critical-write |s| -> {{ s.kept.pop(); }});
+                   }}
+                 end
+                 pub susp fnc main(): int {{
+                   const mut xs = new Array<String>(); xs.add(\"a\");
+                   val keeper = spawn Keeper(); keeper.send(1); stop! keeper;
+                   if (first(xs)) {{ return 42; }} return 0;
+                 }}"
+            )
+        };
+        assert!(view(&actor("int")));
+        assert!(!view(&actor("String")));
+        // Objects are no plain values.
+        assert!(!view(
+            "define class P as pub let int x; end
+             pub fnc main(): int { const mut xs = new Array<P>(); return xs.size; }"
+        ));
     }
 
     #[test]
