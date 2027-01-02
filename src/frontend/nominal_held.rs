@@ -75,7 +75,6 @@ fn parts(value: &mut Value) -> (Option<&mut Vec<Instruction>>, Vec<&mut Value>) 
         | Value::ToText(_, a)
         | Value::ChannelNew(_, a)
         | Value::Await(_, a)
-        | Value::HeldAwait(a, _, _)
         | Value::TrapAwait(_, a)
         | Value::TrapCall(_, _, a)
         | Value::TrapFlat(_, a) => vec![&mut **a],
@@ -109,6 +108,9 @@ fn parts(value: &mut Value) -> (Option<&mut Vec<Instruction>>, Vec<&mut Value>) 
         Value::InterfaceCall(_, receiver, all) => {
             std::iter::once(&mut **receiver).chain(all).collect()
         }
+        Value::HeldAwait(from, _, calls) => std::iter::once(&mut **from)
+            .chain(calls.iter_mut().flat_map(|(_, _, all)| all))
+            .collect(),
         Value::Sum(_, _, payload) => payload.iter_mut().map(|a| &mut **a).collect(),
         Value::CliStaticSelect(_, _, all, arms) => all
             .iter_mut()
@@ -240,6 +242,13 @@ impl Origins {
             }
             Value::Await(_, call) => match &**call {
                 Value::SuspCall(function, _) => self.results[*function].clone(),
+                Value::HeldAwait(_, _, calls) => {
+                    let mut all = Origin::default();
+                    for (_, function, _) in calls {
+                        all.add(&self.results[*function]);
+                    }
+                    all
+                }
                 _ => unknown,
             },
             Value::InterfaceCall(targets, _, _) => {
@@ -310,6 +319,13 @@ impl Origins {
                     .collect::<Vec<_>>();
                 for (_, function) in targets.list() {
                     changed |= self.pass(body, function, &all);
+                }
+            }
+            // A call of an interface method that waits; this pass adds the others.
+            Value::HeldAwait(_, _, calls) => {
+                for (_, function, all) in calls {
+                    let all = all.iter().enumerate().collect::<Vec<_>>();
+                    changed |= self.pass(body, *function, &all);
                 }
             }
             Value::New(_, _, all) => {

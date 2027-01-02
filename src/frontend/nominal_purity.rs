@@ -342,6 +342,9 @@ impl<'a> Effects<'a> {
             Value::TrapCall(_, _, value) | Value::TrapFlat(_, value) => self.value(value),
             Value::HeldAwait(future, _, calls) => {
                 self.mark("await");
+                if calls.is_empty() {
+                    self.mark("unresolved interface dispatch");
+                }
                 self.calls
                     .extend(calls.iter().map(|(_, function, _)| *function));
                 self.value(future);

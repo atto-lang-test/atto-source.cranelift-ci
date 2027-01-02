@@ -88,6 +88,8 @@ mod protocol;
 mod stream;
 #[path = "nominal_targets.rs"]
 mod targets;
+#[path = "nominal_waiting.rs"]
+mod waiting;
 pub(crate) use errors::ERROR_HAS_FIELDS;
 pub(crate) use generic_actor::{
     ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA,
@@ -346,6 +348,7 @@ struct RawInterface {
 #[derive(Clone)]
 struct RawInterfaceMethod {
     name: String,
+    suspends: bool,
     receiver_mut: bool,
     params: Vec<Parameter>,
     result: TypeSyntax,
@@ -2625,7 +2628,13 @@ impl Parser {
         let mut methods = Vec::new();
         while !self.eat("end") {
             self.eat("pub");
-            self.method_keyword();
+            let suspends = self.eat("susp") || self.eat("suspends");
+            if self.peek() == "fnc" && self.tokens.get(self.at + 1).is_some_and(|next| next != "(")
+            {
+                self.at += 1;
+            } else {
+                self.method_keyword();
+            }
             let name = self.name()?;
             if self.peek() == "<" {
                 return Err(error(generics::INTERFACE_METHOD));
@@ -2638,6 +2647,7 @@ impl Parser {
             self.need(";")?;
             methods.push(RawInterfaceMethod {
                 name,
+                suspends,
                 receiver_mut: receiver.mode == ReceiverMode::Write,
                 params,
                 result,
@@ -4195,6 +4205,7 @@ struct Interface {
 }
 #[derive(Clone)]
 struct InterfaceMethod {
+    suspends: bool,
     receiver_mut: bool,
     params: Vec<Formal>,
     result: Ty,
@@ -4202,7 +4213,8 @@ struct InterfaceMethod {
 impl InterfaceMethod {
     /// Parameter names are not part of the contract.
     fn same_contract(&self, other: &Self) -> bool {
-        self.receiver_mut == other.receiver_mut
+        self.suspends == other.suspends
+            && self.receiver_mut == other.receiver_mut
             && self.result == other.result
             && self
                 .params
@@ -5607,6 +5619,7 @@ impl Declarations {
                         .insert(
                             (method.name, params.len()),
                             InterfaceMethod {
+                                suspends: method.suspends,
                                 receiver_mut: method.receiver_mut,
                                 params,
                                 result: return_type,
@@ -6284,6 +6297,13 @@ impl Declarations {
                     .get(&(class, name.clone(), *arity))
                     .ok_or_else(|| error(format!("missing interface implementation {name}")))?;
                 let implementation = &self.functions[function];
+                if implementation.suspends != contract.suspends {
+                    return Err(error(waiting::differs(
+                        &self.classes[class].name,
+                        name,
+                        contract.suspends,
+                    )));
+                }
                 let receiver = if contract.receiver_mut {
                     Loan::BorrowMut
                 } else {
@@ -9571,11 +9591,20 @@ impl<'d> Checker<'d> {
                             .get(&(name.clone(), args.len()))
                             .cloned()
                             .ok_or_else(|| error(format!("unknown interface method {name}")))?;
+                        if contract.suspends {
+                            self.may_wait(name, &contract, args, immediately_awaited)?;
+                        }
                         if contract.receiver_mut {
                             receiver = self.acquire_write(scope, receiver, &previous_reads)?;
                         }
-                        let arguments =
-                            self.call_arguments(scope, args, &contract.params, true, None, true)?;
+                        let arguments = self.call_arguments(
+                            scope,
+                            args,
+                            &contract.params,
+                            true,
+                            None,
+                            !contract.suspends,
+                        )?;
                         Self::no_rows(&arguments)?;
                         let mut targets = self
                             .declarations
@@ -9597,6 +9626,14 @@ impl<'d> Checker<'d> {
                         targets.sort_unstable();
                         self.uses_dispatch |= targets.len() > 1;
                         let ty = contract.result;
+                        if contract.suspends {
+                            return self.waiting_call(
+                                ty,
+                                receiver,
+                                (&contract.params, arguments),
+                                &targets,
+                            );
+                        }
                         let value = Value::InterfaceCall(
                             Targets::of(targets),
                             Box::new(receiver.value),
@@ -10005,7 +10042,7 @@ impl<'d> Checker<'d> {
             // pinned and nonescaping throughout a suspending call frame
             // or a blocking routine's implicit park.
             if signature.suspends {
-                return Err(error("exclusive call loan cannot cross suspension"));
+                return Err(error(waiting::CHANGING_LOAN));
             }
             if signature.routine {
                 return Err(error(
