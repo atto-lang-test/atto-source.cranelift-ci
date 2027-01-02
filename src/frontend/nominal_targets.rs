@@ -20,6 +20,21 @@ fn wraps(expr: &Expr) -> bool {
         if matches!(callee.as_ref(), Expr::Name(name) if matches!(name.as_str(), "Some" | "Ok" | "Err")))
 }
 
+/// The type of the named object that this argument or receiver lends.
+fn lent_name(scope: &Scope, expr: &Expr) -> Option<Ty> {
+    match expr {
+        Expr::Name(name) => scope
+            .get(name)
+            .map(|binding| binding.ty)
+            .filter(|ty| ty.owner()),
+        Expr::NamedArg(_, value) => lent_name(scope, value),
+        Expr::Prefix(op, value) if matches!(op.as_str(), "borrow!" | "borrow! mut" | "mut") => {
+            lent_name(scope, value)
+        }
+        _ => None,
+    }
+}
+
 /// Whether evaluating this waits, apart from the bodies of functions in it.
 fn waits(expr: &mut Expr) -> bool {
     let (mut found, mut depth) = (false, 0usize);
@@ -44,6 +59,8 @@ struct Steps {
     moved: bool,
     /// Something before this part had an effect, or read what can change.
     effects: bool,
+    /// An object with a name is lent to the call that this is an argument of.
+    lent: bool,
     /// Inside an operator that has to see a wait itself.
     held: bool,
     /// At the expression of the statement, which may wait as it is.
@@ -812,6 +829,10 @@ impl Checker<'_> {
     ) -> Result<(), String> {
         // The statement itself may wait, and so may the operand of its `?`.
         let whole = std::mem::take(&mut steps.whole);
+        let passes = matches!(
+            expr,
+            Expr::Call(..) | Expr::New(..) | Expr::Spawn(..) | Expr::Variant(..)
+        );
         let mut children: Vec<&mut Expr> = match expr {
             Expr::Early(operand) => {
                 if steps.effects {
@@ -836,7 +857,7 @@ impl Checker<'_> {
             Expr::Prefix(op, operand)
                 if matches!(op.as_str(), "await" | "readch") && !whole && !steps.held =>
             {
-                let first = !steps.effects;
+                let first = !steps.effects && !steps.lent;
                 self.hoist_early(scope, operand, code, steps)?;
                 steps.effects = true;
                 if first {
@@ -854,6 +875,15 @@ impl Checker<'_> {
                 vec![receiver]
             }
             Expr::Call(callee, args) => {
+                // A loan cannot cross a wait, so an object whose method is
+                // called cannot be lent before an argument waits.
+                steps.lent |= matches!(
+                    callee.as_ref(),
+                    Expr::Member(receiver, _) if matches!(
+                        lent_name(scope, receiver),
+                        Some(Ty::Class(_) | Ty::Interface(_))
+                    )
+                ) && args.iter_mut().any(waits);
                 let mut children = Vec::new();
                 // `builder.build()?` reads its receiver when it is called.
                 match callee.as_mut() {
@@ -904,7 +934,11 @@ impl Checker<'_> {
         let last_wait = children.iter_mut().rposition(|child| waits(child));
         for (position, child) in children.into_iter().enumerate() {
             self.hoist_early(scope, child, code, steps)?;
-            if steps.effects && !steps.held && last_wait.is_some_and(|last| position < last) {
+            if last_wait.is_none_or(|last| position >= last) || steps.held {
+                continue;
+            }
+            steps.lent |= passes && lent_name(scope, child).is_some();
+            if steps.effects && !steps.lent {
                 steps.effects = !self.settle(scope, child, code, steps)?;
             }
         }
