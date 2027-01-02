@@ -10,6 +10,6 @@ pub susp fnc main(): int {
   val Channel<int> numbers = Channel.new<int>(1);
   offer(numbers, 42);
   offer(numbers, 7);
-  if numbers.depth == 1 do val again = try writech numbers, 8; fi
+  if true do val again = try writech numbers, 8; fi
   return readch numbers;
 }

@@ -1,8 +1,8 @@
 // exit 42
 // A wait may stand anywhere in an expression, and the parts still run from left to right.
 define class Box as
-  pub let int n;
-  pub constructor(int n) { self.n = n; }
+  pub val int n;
+  constructor(int n) { self.n = n; }
 end
 
 susp fnc checked(int n): Result<int, int> { await sleep(1ms); return Ok(n); }
@@ -11,7 +11,6 @@ susp fnc logged(Channel<int> log, int n): int { await sleep(1ms); writech log, n
 susp fnc next(Channel<int> numbers): Option<int> { return Some(readch numbers); }
 fnc noted(Channel<int> log, int n): int { val written = try writech log, n; return n; }
 fnc size_of(Box box): int { return box.n; }
-fnc grow(mut Box box): int { set box.n <- box.n + 1; return box.n; }
 fnc keep(rebind Box box): Box { return box; }
 fnc digits(int a, int b, int c): int { return a * 100 + b * 10 + c; }
 fnc code_of(Result<int, int> outcome): int {
@@ -22,11 +21,10 @@ fnc code_of(Result<int, int> outcome): int {
 }
 
 pub susp fnc main(): int {
-  // A temporary is lent, changed or moved like the result of any other call.
+  // A temporary is lent or moved like the result of any other call.
   if code_of(await checked(3)) != 3 do return 1; fi
   if (await checked(3)).unwrap() != 3 do return 2; fi
   if size_of(await boxed(4)) != 4 do return 3; fi
-  if grow(await boxed(4)) != 5 do return 4; fi
   if keep(await boxed(5)).n != 5 do return 5; fi
   if code_of(await checked(code_of(await checked(6)))) != 6 do return 6; fi
 

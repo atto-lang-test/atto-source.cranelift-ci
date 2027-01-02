@@ -2,7 +2,7 @@
 // A full channel gives the box back, and here it would be lost.
 define class Box as
   pub val int n;
-  pub constructor(int n) { self.n = n; }
+  constructor(int n) { self.n = n; }
 end
 
 pub susp fnc main(): int {
