@@ -99,10 +99,7 @@ impl Audit {
         let exits = EXITS
             .into_iter()
             .zip(body.exits)
-            .filter(|(_, block)| {
-                let mut all = self.blocks.iter();
-                all.any(|from| from.successors.contains(block))
-            })
+            .filter(|(_, block)| self.has_way_to(*block))
             .collect::<Vec<_>>();
         let first = self.block();
         // If the checker stops in the cleanup, every way out leads to that place.

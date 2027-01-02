@@ -41,6 +41,9 @@ struct Block {
 }
 struct LoopEdge {
     header: usize,
+    /// Where `continue` and the end of the body go: the step of a `for`, or
+    /// the header.
+    next: usize,
     exit: usize,
     entry: Scope,
     /// How many of the calls around a statement of the loop are around the loop.
@@ -643,6 +646,7 @@ impl Audit {
         self.enter(header);
         self.loops.push(LoopEdge {
             header,
+            next: header,
             exit,
             entry: scope.clone(),
             calls: self.call_loans.len(),
@@ -654,7 +658,7 @@ impl Audit {
             return;
         };
         let (exit, block) = match continuing {
-            true => (Exit::Continue, edge.header),
+            true => (Exit::Continue, edge.next),
             false => (Exit::Break, edge.exit),
         };
         let target = self.cleanup_before(exit).unwrap_or_else(|| Target {
@@ -664,16 +668,38 @@ impl Audit {
         });
         self.leave_to(&target, scope);
     }
+    /// The condition of a `for` is done. It leads to the end, or to the body.
+    pub(super) fn loop_test(&mut self) {
+        let (body, end) = self.split();
+        let step = self.block();
+        let edge = self.loops.last_mut().expect("audited loop");
+        edge.next = step;
+        let exit = edge.exit;
+        self.enter(end);
+        self.jump(exit);
+        self.enter(body);
+    }
+    /// The body of a `for` is done, and its step follows.
+    pub(super) fn loop_step(&mut self, scope: &Scope) {
+        if self.current.is_some() {
+            self.loop_edge(scope, true);
+        }
+        let edge = self.loops.last_mut().expect("audited loop");
+        let step = std::mem::replace(&mut edge.next, edge.header);
+        if self.has_way_to(step) {
+            self.enter(step);
+        }
+    }
+    fn has_way_to(&self, block: usize) -> bool {
+        let mut blocks = self.blocks.iter();
+        blocks.any(|from| from.successors.contains(&block))
+    }
     pub(super) fn loop_exit(&mut self, scope: &Scope) {
         if self.current.is_some() {
             self.loop_edge(scope, true);
         }
         let edge = self.loops.pop().expect("audited loop");
-        if self
-            .blocks
-            .iter()
-            .any(|block| block.successors.contains(&edge.exit))
-        {
+        if self.has_way_to(edge.exit) {
             self.enter(edge.exit);
         } else {
             self.current = None;
@@ -732,11 +758,7 @@ impl Audit {
         self.may_throw(scope);
         let handler = self.handlers.pop().expect("audited try");
         let normal = self.leave_branch(scope, &handler.entry);
-        if !self
-            .blocks
-            .iter()
-            .any(|block| block.successors.contains(&handler.block))
-        {
+        if !self.has_way_to(handler.block) {
             self.unsupported("handler has no observed exceptional edge");
         }
         self.enter(handler.block);

@@ -10667,6 +10667,7 @@ impl<'d> Checker<'d> {
                         | Stmt::If(..)
                         | Stmt::Return(..)
                         | Stmt::Loop(..)
+                        | Stmt::For(..)
                         | Stmt::Break
                         | Stmt::Continue
                         | Stmt::Try(..)
@@ -10993,16 +10994,25 @@ impl<'d> Checker<'d> {
                     Self::merge_moves(scope, &loop_scope);
                     self.end_call_loans();
                     let before = loop_scope.clone();
+                    if let Some(audit) = &mut self.audit {
+                        audit.loop_enter(&before);
+                    }
                     let condition = self
                         .expression(&mut loop_scope, condition)?
                         .expect(Ty::Bool, false)?;
                     self.check_loop_backedge(&before, &loop_scope)?;
+                    if let Some(audit) = &mut self.audit {
+                        audit.loop_test();
+                    }
                     let mut body_scope = loop_scope.clone();
                     let reads_before = self.tail_initial_reads;
                     let channel_reads_before = self.channel_reads;
                     let body_local_start = self.locals;
                     self.enter_loop_edges();
                     let (body, body_terminates) = self.arm(&mut body_scope, body)?;
+                    if let Some(audit) = &mut self.audit {
+                        audit.loop_step(&body_scope);
+                    }
                     let edges = self.leave_loop_edges(body_terminates)?;
                     if !body_terminates {
                         self.check_loop_backedge(&before, &body_scope)?;
@@ -11035,11 +11045,20 @@ impl<'d> Checker<'d> {
                             "tail snapshot iteration cannot retain transient text in outer local",
                         ));
                     }
-                    let (step, _) = self.statements(&mut loop_scope, step)?;
+                    // The step starts with what the end of the body or a
+                    // `continue` left.
+                    let body_end = (!body_terminates).then_some(body_scope);
+                    let mut step_scope = loop_scope;
+                    Self::join_arms(&mut step_scope, body_end.into_iter().chain(edges.continues));
+                    let (step, _) = self.statements(&mut step_scope, step)?;
                     self.loan_control_depth -= 1;
                     // A backedge must preserve live outer owners. A break
                     // may consume one, so its state is joined at loop exit.
-                    self.check_loop_backedge(&before, &loop_scope)?;
+                    self.check_loop_backedge(&before, &step_scope)?;
+                    if let Some(audit) = &mut self.audit {
+                        audit.loop_exit(&step_scope);
+                        audit.leave_scope(&before, scope);
+                    }
                     if let Some(breaking) = &edges.breaks {
                         self.check_request_join(scope, scope, breaking)?;
                         Self::merge_moves(scope, breaking);
