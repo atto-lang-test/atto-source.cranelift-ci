@@ -1148,6 +1148,9 @@ impl Checker<'_> {
         self.exclusive_arms(scope, vec![], lowered, false, None)
     }
     /// `do match result over on Ok(v) -> {...} on Err(e) -> {...} end`.
+    /// A named result is lent to its arms, and `match take! result` gives it to
+    /// them. One with a payload that has to be used, such as a thread handle, is
+    /// still taken by its name alone.
     pub(super) fn result_match(
         &mut self,
         scope: &mut Scope,
@@ -1160,6 +1163,7 @@ impl Checker<'_> {
                     binding.access == Access::Read
                         || matches!(binding.ty, Ty::Owning(_))
                         || self.declarations.copy_sum(binding.ty)
+                        || self.declarations.enum_owns(binding.ty)
                 }) =>
             {
                 self.consume(scope, name)?
