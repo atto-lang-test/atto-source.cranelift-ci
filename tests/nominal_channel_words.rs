@@ -4,7 +4,7 @@
 //! scripts/test-native-programs.sh.
 #[path = "support/nominal_guest.rs"]
 mod nominal_guest;
-use nominal_guest::{compile, run};
+use nominal_guest::compile;
 use std::{fs, path::Path};
 
 fn fixtures(kind: &str) -> Vec<(String, String)> {
@@ -64,8 +64,7 @@ fn both_spellings_give_the_same_object() {
     assert_eq!(old, new);
 }
 #[test]
-fn nb_stays_a_name_elsewhere() {
-    let source = "pub fnc main(): int { let int nb = 2; if nb != 2 do return 1; fi \
-                  set nb <- nb * 3; return nb; }";
-    assert_eq!(run(source), Some(6));
+fn nb_is_a_reserved_word() {
+    let error = compile("pub fnc main(): int { let int nb = 2; return nb; }").unwrap_err();
+    assert!(error.contains("E_RESERVED"), "{error}");
 }
