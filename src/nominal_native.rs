@@ -246,6 +246,8 @@ struct Imports<T> {
     pipe: Option<PipeImports<T>>,
     channel_probe: Option<ChannelProbeImports<T>>,
     channel_start: Option<ChannelStartImports<T>>,
+    /// `watch`, `state`, `end_cancelled` and `is_closed` of a channel.
+    futures: Option<[T; 4]>,
     nio: Option<NioImports<T>>,
     files: Option<FileImports<T>>,
     durable_calls: Option<DurableCallImports<T>>,
@@ -383,6 +385,19 @@ impl Imports<FuncId> {
             .uses_channel_probe
             .then(|| ChannelProbeImports::declare(module))
             .transpose()?;
+        let futures = program
+            .uses_futures
+            .then(|| {
+                let mut import =
+                    |name, count| declare(module, name, Linkage::Import, count, &[I32]);
+                Ok::<_, String>([
+                    import("atto_source_future_watch_v1", 3)?,
+                    import("atto_source_future_state_v1", 2)?,
+                    import("atto_source_task_end_cancelled_v1", 0)?,
+                    import("atto_source_channel_is_closed_v1", 2)?,
+                ])
+            })
+            .transpose()?;
         let channel_start = program
             .starts_channels
             .then(|| ChannelStartImports::declare(module))
@@ -406,7 +421,7 @@ impl Imports<FuncId> {
         let mail = (!program.mail_actors.is_empty())
             .then(|| MailImports::declare(module, program))
             .transpose()?;
-        let task = (!program.tasks.is_empty() || program.starts_channels)
+        let task = (!program.tasks.is_empty() || program.starts_channels || program.uses_futures)
             .then(|| TaskImports::declare(module))
             .transpose()?;
         let mut import = |name, count, ty| declare(module, name, Linkage::Import, count, &[ty]);
@@ -540,6 +555,7 @@ impl Imports<FuncId> {
             pipe,
             channel_probe,
             channel_start,
+            futures,
             nio,
             files,
             durable_calls,
@@ -582,6 +598,9 @@ impl Imports<FuncId> {
             .durable_calls
             .as_ref()
             .map(|calls| calls.references(module, ctx));
+        let futures = self
+            .futures
+            .map(|all| all.map(|id| module.declare_func_in_func(id, &mut ctx.func)));
         let channel_start = self
             .channel_start
             .map(|start| start.references(module, ctx));
@@ -600,6 +619,7 @@ impl Imports<FuncId> {
             pipe,
             channel_probe,
             channel_start,
+            futures,
             nio,
             files,
             durable_calls,

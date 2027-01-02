@@ -429,6 +429,33 @@ impl Lower<'_, '_> {
         };
         Ok(self.http_out(function, args))
     }
+    pub(super) fn future_operation(
+        &mut self,
+        op: CliOp,
+        mut args: Vec<Value>,
+    ) -> Result<Value, String> {
+        let [watch, state, end, is_closed] = self.imports.futures.ok_or("E_FUTURE_RUNTIME")?;
+        Ok(match op {
+            CliOp::FutureWatch(many) => {
+                let access = match many {
+                    true => self.value_access()?,
+                    false => constant(self.builder, 0),
+                };
+                args.insert(0, access);
+                self.http_out(watch, args)
+            }
+            CliOp::FutureState => self.http_out(state, args),
+            CliOp::ChannelIsClosed => self.http_out(is_closed, args),
+            _ => {
+                let status = call(self.builder, end, &[]);
+                self.http_status(status);
+                // The task is over: it leaves as one that failed, and ends cancelled.
+                let leave = self.builder.ins().iconst(I32, 1);
+                self.http_status(leave);
+                constant(self.builder, 0)
+            }
+        })
+    }
     pub(super) fn channel_probe_operation(
         &mut self,
         op: CliOp,
@@ -754,7 +781,7 @@ impl Lower<'_, '_> {
                 let function = self.imports.v2.as_ref().ok_or("E_V2_RUNTIME")?.scope_open;
                 Ok(self.http_out(function, args))
             }
-            CliOp::TaskCancel => {
+            CliOp::TaskCancel(_) => {
                 let function = self.imports.v2.as_ref().ok_or("E_V2_RUNTIME")?.task_cancel;
                 let status = call(self.builder, function, &args);
                 self.cli_success(status);

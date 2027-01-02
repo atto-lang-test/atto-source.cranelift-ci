@@ -536,7 +536,7 @@ pub(super) fn resolve(
                     value,
                     Value::TaskSpawn(..) | Value::TaskSpawnV2(..) | Value::TaskSpawnV3(..)
                 );
-            cancels |= matches!(value, Value::Cli(CliOp::TaskCancel, _));
+            cancels |= matches!(value, Value::Cli(CliOp::TaskCancel(_), _));
             Ok(())
         })?;
     }
@@ -609,14 +609,13 @@ pub(super) fn resolve(
                         needs.discards_response = true;
                     }
                 }
-                Value::Cli(CliOp::TaskCancel, all) => {
+                Value::Cli(CliOp::TaskCancel(known), all) => {
                     let origin = from(&all[0]);
-                    if origin.channel
+                    let other = origin.channel
                         || origin.runtime
                         || origin.unknown && !origin.task
-                        || !origin.held.is_empty()
-                        || !spawns
-                    {
+                        || !origin.held.is_empty();
+                    if other && !*known || !spawns {
                         return Err(error(
                             "E_TASK_CANCEL_TARGET: only a Future that is known to come from a \
                              task can be cancelled",

@@ -62,6 +62,8 @@ fn no_control(name: &str, owner: &str) -> String {
 const ERROR_VALUE: u32 = 11;
 /// A function value in a layout. Must match ORES_SOURCE_VALUE_FUNCTION.
 const FUNCTION_VALUE: u32 = 12;
+/// A Future that a task gets or brings: only its handle moves.
+const FUTURE_VALUE: u32 = 13;
 
 impl Declarations {
     pub(super) fn union_members(&self, ty: Ty) -> Vec<Ty> {
@@ -183,6 +185,7 @@ impl Declarations {
                 Ty::Channel(id) => (10, 0, vec![d.channel_types.borrow()[id]], 0),
                 Ty::Void => (5, 0, vec![], 0),
                 Ty::Enum(_) => (1, 0, vec![], 0),
+                Ty::Future(_) | Ty::TaskFuture(_) if stays => (FUTURE_VALUE, 0, vec![], 0),
                 Ty::Worker(id) => (FUNCTION_VALUE, id as i64 + 1, vec![], 0),
                 Ty::Data(id) => (
                     4,
@@ -687,7 +690,8 @@ impl Checker<'_> {
                     .find(|(_, b)| b.index == place && b.access == Access::Own)
                     .map(|(name, _)| name.clone())
                     .ok_or_else(|| error("task control requires owned handle"))?;
-                if scope[&name_of_owner].task_as_future && name != "cancel" {
+                let known = !scope[&name_of_owner].task_as_future;
+                if !known && name != "cancel" {
                     return Err(no_control(name, &name_of_owner));
                 }
                 if !args.is_empty() {
@@ -707,7 +711,7 @@ impl Checker<'_> {
                         // Cancellation is part of the recursive value runtime,
                         // even when this task's own result is a plain scalar.
                         self.uses_arrays = true;
-                        Ok(self.cli_value(Ty::Void, CliOp::TaskCancel, vec![receiver.value]))
+                        Ok(self.cli_value(Ty::Void, CliOp::TaskCancel(known), vec![receiver.value]))
                     }
                     _ => Err(error("unknown task control method")),
                 }
@@ -726,7 +730,7 @@ impl Checker<'_> {
                     return Err(error("task control arity"));
                 }
                 self.uses_arrays = true;
-                Ok(self.cli_value(Ty::Void, CliOp::TaskCancel, vec![receiver.value]))
+                Ok(self.cli_value(Ty::Void, CliOp::TaskCancel(false), vec![receiver.value]))
             }
             Ty::ActorRef(actor) if self.declarations.is_mail_actor(actor) => {
                 self.mail_method(scope, actor, receiver.value, name, args)
@@ -998,6 +1002,7 @@ impl Checker<'_> {
             uses_cli: true,
             uses_channel_probe: false,
             starts_channels: false,
+            uses_futures: false,
             uses_nio: false,
             uses_files: false,
             uses_durable_calls: false,

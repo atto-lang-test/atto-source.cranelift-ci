@@ -443,7 +443,7 @@ fn actor_cli(op: CliOp) -> bool {
                 | CliOp::ThreadRun
                 | CliOp::ThreadRunResult(_)
                 | CliOp::TaskAwait
-                | CliOp::TaskCancel
+                | CliOp::TaskCancel(_)
                 | CliOp::TaskKeep
                 | CliOp::TaskScopeOpen
                 | CliOp::TaskScopeClose

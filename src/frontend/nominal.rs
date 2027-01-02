@@ -84,6 +84,8 @@ mod names;
 mod namespace;
 pub(crate) use names::{CONSTANTS, Flow, FunctionValue, Place, Range, Use, WRITES};
 pub(crate) use namespace::{published_names, shared_names};
+#[path = "nominal_future.rs"]
+mod future;
 #[path = "nominal_members.rs"]
 mod members;
 #[path = "nominal_pair.rs"]
@@ -691,6 +693,7 @@ struct RawUnit {
     pairs: pair::Use,
     /// Whether the file may call a method whose body is a shared function.
     calls_members: bool,
+    calls_futures: bool,
     /// Brought along by the compiler. It does not count as a file of the program.
     built_in: bool,
     /// Holds the methods of `Option` or `Result` that are shared functions.
@@ -1677,6 +1680,7 @@ impl Parser {
                 }
                 self.cover_call(start, token, written, args.len());
                 self.thread_options(&value, &mut args, depth)?;
+                future::takes_argument(&value, &mut args);
                 value = Expr::Call(Box::new(value), args);
                 continue;
             }
@@ -1742,7 +1746,7 @@ impl Parser {
             root = self.at;
             self.at += 1;
             let rhs = self.expr(level + 1, depth + 1)?;
-            value = Expr::Binary(op, Box::new(value), Box::new(rhs));
+            value = future::compared(&op, value, rhs);
         }
         self.root = root;
         Ok(value)
@@ -3538,6 +3542,7 @@ impl Parser {
             facade: false,
             pairs: self.pair_use(),
             calls_members: self.calls_members(),
+            calls_futures: self.calls_futures(),
             built_in: false,
             members_of: None,
             words: std::mem::take(&mut self.words),
@@ -4366,6 +4371,7 @@ pub(crate) struct Program {
     pub(crate) uses_channel_probe: bool,
     /// Whether `nb` starts a channel operation somewhere.
     pub(crate) starts_channels: bool,
+    pub(crate) uses_futures: bool,
     /// Whether a task is stored in another value.
     pub(crate) keeps_tasks: bool,
     pub(crate) uses_nio: bool,
@@ -4665,6 +4671,7 @@ struct GenericBorrowDispatch {
     first_type_argument: usize,
     instances: HashMap<usize, usize>,
 }
+const TAKES_OWNER: &str = "E_BORROW: take requires an owner without any active loans";
 struct Declarations {
     units: Vec<RawUnit>,
     classes: Vec<Class>,
@@ -4688,6 +4695,8 @@ struct Declarations {
     /// The element of each `Array<T>` and `List<T>`; `lists` says which are lists.
     array_types: RefCell<Vec<Ty>>,
     lists: RefCell<BTreeSet<usize>>,
+    /// Whether the function that is checked at the moment has a lambda.
+    makes_lambda: Cell<bool>,
     product_types: RefCell<Vec<Vec<Ty>>>,
     option_types: RefCell<Vec<Ty>>,
     function_types: RefCell<Vec<function::FunctionType>>,
@@ -5856,6 +5865,7 @@ impl Declarations {
             class_only_constructors: HashSet::new(),
             array_types: RefCell::new(Vec::new()),
             lists: RefCell::default(),
+            makes_lambda: Cell::new(false),
             product_types: RefCell::new(Vec::new()),
             option_types: RefCell::new(Vec::new()),
             function_types: RefCell::new(Vec::new()),
@@ -6623,7 +6633,7 @@ impl Declarations {
             if open.is_empty() || signature.actor.is_some() {
                 continue;
             }
-            let makes_lambda = Cell::new(false);
+            self.makes_lambda.set(false);
             let checks = |owned: HashSet<usize>| {
                 let mut checker = Checker::new(self, signature);
                 checker.owned_parameters = owned;
@@ -6631,20 +6641,16 @@ impl Declarations {
                 if signature.implicit_receiver {
                     checker.receiver_effects = Some(ReceiverEffects::default());
                 }
-                let checked = checker.callable(&mut None).map(drop);
-                // A lambda that could not keep what it uses may do so once its
-                // callee is known to keep the lambda.
-                let refused = matches!(&checked, Err(why) if why.contains("E_CAPTURE"));
-                let makes = refused || !checker.lambdas.is_empty();
-                makes_lambda.set(makes_lambda.get() | makes);
-                checked
+                checker.callable(&mut None).map(drop)
             };
             // The first check may end before it reaches a lambda.
             let lent = checks(HashSet::new());
             let owned = lent
                 .is_err()
                 .then(|| checks(open.iter().copied().collect()));
-            if makes_lambda.get() {
+            // Also one that was refused: it may do more once its callee is known to
+            // keep it.
+            if self.makes_lambda.get() {
                 lambdas.push(index);
             }
             let (Err(lent), Some(owned)) = (lent, owned) else {
@@ -6653,8 +6659,8 @@ impl Declarations {
             if let Err(failure) = &owned
                 && !failure.contains("E_MOVED:")
             {
-                // A lambda in the body has to own them, so report the other error.
-                if lent.contains(function::ONLY_LENT) {
+                // The body has to own them, so report the other error.
+                if lent.contains("is only lent here") || lent.contains(TAKES_OWNER) {
                     kept.extend(open.iter().map(|position| (index, *position)));
                 }
                 continue;
@@ -6788,6 +6794,7 @@ struct Checker<'a> {
     uses_cli: bool,
     uses_channel_probe: bool,
     starts_channels: bool,
+    uses_futures: bool,
     uses_nio: bool,
     uses_files: bool,
     uses_durable_calls: bool,
@@ -6933,6 +6940,7 @@ impl<'d> Checker<'d> {
             uses_cli: false,
             uses_channel_probe: false,
             starts_channels: false,
+            uses_futures: false,
             uses_nio: false,
             uses_files: false,
             uses_durable_calls: false,
@@ -7923,7 +7931,7 @@ impl<'d> Checker<'d> {
             || scope.values().any(|other| other.borrows(binding.index))
         {
             return Err(error(format!(
-                "E_BORROW: take requires an owner without any active loans: {name}"
+                "{TAKES_OWNER}: {name}"
             )));
         }
         if self
@@ -8057,6 +8065,7 @@ impl<'d> Checker<'d> {
             | Ty::Shared(_)
             | Ty::Function(_)
             | Ty::Worker(_)
+            | Ty::Channel(_)
             // A stored task belongs to its scope, not to the place that holds it.
             | Ty::Future(_)
             | Ty::TaskFuture(_)
@@ -8235,6 +8244,9 @@ impl<'d> Checker<'d> {
         {
             let result = self.declarations.future_types.borrow()[at];
             return self.generic_task(scope, result, body);
+        }
+        if let Some(value) = self.cancelled_error(expr, expected) {
+            return Ok(value);
         }
         if let (Expr::Call(callee, args), Some(Ty::Product(at) | Ty::OwningProduct(at))) =
             (expr, expected)
@@ -9091,6 +9103,7 @@ impl<'d> Checker<'d> {
                 value
             }
             Expr::Member(receiver, name) => {
+                let reads = self.temporary_loans.clone();
                 let part = std::mem::take(&mut self.reads_part);
                 if let Some(value) = self.named_lifetime_projection(scope, receiver, name)? {
                     self.note_property(None, name);
@@ -9246,6 +9259,8 @@ impl<'d> Checker<'d> {
                     && (name == "size" || name == "length" && self.declarations.is_list(receiver.ty))
                 {
                     self.uses_arrays = true;
+                    // The number is known then, and the list free again.
+                    self.temporary_loans = reads;
                     return Ok(TypedValue::plain(
                         Ty::Int,
                         Value::ArraySize(Box::new(receiver.value)),
@@ -9708,7 +9723,10 @@ impl<'d> Checker<'d> {
                 if double::applies(op, lhs.ty, rhs.ty) {
                     return double::binary(op, lhs, rhs);
                 }
-                if lhs.ty != rhs.ty {
+                // Two channels can be compared whatever they carry: it asks whether they
+                // are one channel.
+                let channels = matches!((lhs.ty, rhs.ty), (Ty::Channel(_), Ty::Channel(_)));
+                if lhs.ty != rhs.ty && !channels {
                     if [&lhs, &rhs]
                         .iter()
                         .any(|side| held::target(&side.value).is_some())
@@ -9728,8 +9746,8 @@ impl<'d> Checker<'d> {
                 }
                 let (operation, ty) = match (op.as_str(), lhs.ty) {
                     ("is", Ty::Shared(_)) => (Binary::Eq, Ty::Bool),
-                    ("==" | "eq", Ty::Int | Ty::Bool | Ty::Enum(_)) => (Binary::Eq, Ty::Bool),
-                    ("!=" | "neq", Ty::Int | Ty::Bool | Ty::Enum(_)) => (Binary::Ne, Ty::Bool),
+                    ("==" | "eq", Ty::Int | Ty::Bool | Ty::Enum(_) | Ty::Channel(_)) => (Binary::Eq, Ty::Bool),
+                    ("!=" | "neq", Ty::Int | Ty::Bool | Ty::Enum(_) | Ty::Channel(_)) => (Binary::Ne, Ty::Bool),
                     ("==" | "eq", Ty::Text) => (Binary::TextEq, Ty::Bool),
                     ("!=" | "neq", Ty::Text) => (Binary::TextNe, Ty::Bool),
                     ("+", Ty::Text) => (Binary::Concat, Ty::Text),
@@ -10070,6 +10088,9 @@ impl<'d> Checker<'d> {
         if matches!(callee,Expr::Name(name) if name=="emit") {
             return self.pipe_emit(scope, args);
         }
+        if let Some(value) = self.future_operation(scope, callee, args)? {
+            return Ok(value);
+        }
         if let Some(value) = self.target_call(scope, callee, args)? {
             return Ok(value);
         }
@@ -10399,6 +10420,9 @@ impl<'d> Checker<'d> {
                     }
                     if receiver.ty.cli_receiver() {
                         return self.cli_method(scope, receiver, name, args, &previous_reads);
+                    }
+                    if matches!(receiver.ty, Ty::Channel(_)) && name == "is_closed" {
+                        return self.channel_is_closed(receiver, args);
                     }
                     if matches!(receiver.ty, Ty::Channel(_)) && name == "close" {
                         return self.cli_channel_close(receiver, args);
@@ -11740,7 +11764,7 @@ impl<'d> Checker<'d> {
                             continue;
                         }
                         if !binding.flavor.rebinds() || binding.ty.owner() {
-                            return Err(error("set requires a rebindable scalar"));
+                            return Err(error(format!("set requires a rebindable scalar: {name}")));
                         }
                         let value = self.expression(scope, value)?.expect(binding.ty, false)?;
                         let value = self.hoist_numeric_continuations(value, &mut result)?;
@@ -11872,7 +11896,17 @@ impl<'d> Checker<'d> {
                             audit.unsupported("row store outside bounded ownership observation");
                         }
                         let before = self.temporary_loans.clone();
-                        let mut rows = self.expression(scope, rows)?;
+                        let list = rows.as_ref();
+                        let mut rows = self.expression(scope, list)?;
+                        if matches!(rows.ty, Ty::Array(_)) {
+                            // `set xs[i] <- x` is `xs.set(i, x)`.
+                            self.temporary_loans = before;
+                            let set = Expr::Member(Box::new(list.clone()), "set".into());
+                            let args = [index.as_ref().clone(), value.clone()];
+                            let stored = self.call(scope, &set, &args, false)?;
+                            result.push(Instruction::Eval(stored.value));
+                            continue;
+                        }
                         if self.declarations.stored_rows(rows.ty).is_none() {
                             return Err(error("set requires a mutable local or field place"));
                         }
@@ -12846,6 +12880,7 @@ fn checked_units(
     let mut uses_cli = false;
     let mut uses_channel_probe = false;
     let mut starts_channels = false;
+    let mut uses_futures = false;
     let mut uses_nio = false;
     let mut uses_files = false;
     let mut uses_durable_calls = false;
@@ -12923,6 +12958,7 @@ fn checked_units(
         uses_cli |= checker.uses_cli;
         uses_channel_probe |= checker.uses_channel_probe;
         starts_channels |= checker.starts_channels;
+        uses_futures |= checker.uses_futures;
         uses_nio |= checker.uses_nio;
         uses_files |= checker.uses_files;
         uses_durable_calls |= checker.uses_durable_calls;
@@ -13041,6 +13077,7 @@ fn checked_units(
         uses_cli,
         uses_channel_probe,
         starts_channels,
+        uses_futures,
         keeps_tasks: kept.keeps_task,
         uses_nio,
         uses_files,

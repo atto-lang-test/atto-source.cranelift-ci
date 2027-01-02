@@ -573,7 +573,7 @@ impl Declarations {
             Ty::Array(element) => self.enum_owns(self.array_element(element)),
             Ty::Option(id) => {
                 let inner = self.option_types.borrow()[id];
-                self.enum_owns(inner)
+                inner == Ty::Error || self.enum_owns(inner)
             }
             Ty::Result(id) => {
                 let (ok, err) = self.result_types.borrow()[id];

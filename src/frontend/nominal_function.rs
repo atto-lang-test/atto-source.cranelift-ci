@@ -357,6 +357,10 @@ pub(super) fn sendable(name: &[String], args: &[TypeSyntax]) -> Option<TypeSynta
 pub(super) fn is_sendable(ty: &TypeSyntax) -> bool {
     ty.name.as_slice() == [SENDABLE]
 }
+/// Whether the function type `pattern` has a `Future` as its result.
+pub(super) fn gives_future(pattern: &TypeSyntax) -> bool {
+    pattern.args[0].name == ["Future"]
+}
 /// Whether `ty` is that of a lambda, or of a named function, and `pattern` a
 /// `Sendable` function type.
 pub(super) fn takes_literal(pattern: &TypeSyntax, ty: Ty) -> bool {
@@ -759,8 +763,9 @@ impl Checker<'_> {
         arity: usize,
         params: Option<Vec<Ty>>,
         result: Option<Ty>,
-        worker: bool,
+        pattern: &TypeSyntax,
     ) -> Result<Option<Ty>, String> {
+        let worker = is_sendable(pattern);
         let syntax = match expr {
             Expr::Lambda(name, suspends, body) => short_lambda(name, *suspends, body),
             Expr::Function(syntax) => syntax.as_ref().clone(),
@@ -781,7 +786,7 @@ impl Checker<'_> {
         let loans = self.temporary_loans.clone();
         self.lends_lambda = !worker;
         let value = if worker {
-            self.worker_lambda(scope, &syntax, params, result)
+            self.worker_lambda(scope, &syntax, params, result, gives_future(pattern))
         } else {
             self.lambda_of(scope, &syntax, params, result)
         };
@@ -897,16 +902,19 @@ impl Checker<'_> {
                 return Ok(None);
             }
         };
-        self.worker_lambda(scope, &syntax, Some(params), Some(result))
+        let future = matches!(result, Ty::Future(_));
+        self.worker_lambda(scope, &syntax, Some(params), Some(result), future)
             .map(Some)
     }
-    /// Checks the body as it is, and then with an `await` at each result.
+    /// Checks the body as it is, and then with an `await` at each result, unless
+    /// the function is expected to give a `future`.
     fn worker_lambda(
         &mut self,
         scope: &mut Scope,
         syntax: &LambdaSyntax,
         known: Option<Vec<Ty>>,
         result: Option<Ty>,
+        future: bool,
     ) -> Result<TypedValue, String> {
         let mut syntax = LambdaSyntax {
             suspends: true,
@@ -923,7 +931,7 @@ impl Checker<'_> {
             }
             _ => false,
         };
-        if matches!(&first, Ok(value) if !waits(self, value.ty)) {
+        if future || matches!(&first, Ok(value) if !waits(self, value.ty)) {
             return first;
         }
         *scope = before;
@@ -1257,6 +1265,7 @@ impl Checker<'_> {
         syntax: &LambdaSyntax,
         lent: bool,
     ) -> Result<Vec<Capture>, String> {
+        self.declarations.makes_lambda.set(true);
         let params = syntax.params.iter().map(|(_, name)| Some(name.clone()));
         let mut names = BTreeSet::new();
         let mut sets = BTreeSet::new();
@@ -1410,6 +1419,7 @@ impl Checker<'_> {
         self.uses_arrays |= inner.uses_arrays;
         self.uses_channel_probe |= inner.uses_channel_probe;
         self.starts_channels |= inner.starts_channels;
+        self.uses_futures |= inner.uses_futures;
         self.uses_cleanup |= inner.uses_cleanup;
         self.uses_nio |= inner.uses_nio;
         self.uses_files |= inner.uses_files;
