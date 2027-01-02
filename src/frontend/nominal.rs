@@ -11483,7 +11483,7 @@ impl<'d> Checker<'d> {
                     if let Some(audit) = &mut self.audit {
                         audit.try_enter(scope);
                     }
-                    let outside = protocol::takes_every_error(catch).then(|| self.caught.len());
+                    let outside = protocol::takes_every_error(catch).then_some(self.caught.len());
                     if outside.is_some() {
                         self.caught.push(scope.keys().cloned().collect());
                     }
