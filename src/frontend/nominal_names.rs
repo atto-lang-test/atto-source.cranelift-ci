@@ -24,6 +24,8 @@ pub(crate) struct Local {
     /// What the checker says about the type.
     found: Option<Found>,
     module: Option<String>,
+    /// Where it is declared. Parameters of the function are at 0.
+    token: usize,
     pub(crate) mutable: bool,
     pub(crate) line: usize,
     pub(crate) column: usize,
@@ -180,18 +182,21 @@ pub(crate) struct Names {
     /// The declared fields, as `Owner.field`.
     pub(crate) fields: HashSet<String>,
     scope: Vec<(String, Bound)>,
-    /// The state accesses and tasks around the current token, each with the
-    /// values that its own `return`s give.
+    /// The state accesses, tasks and lambdas around the current token, each with
+    /// the values that its own `return`s give.
     answers: Vec<Vec<Range>>,
     /// Statements in a state access or a task. Only what it returns goes into
     /// the value around it.
     inside: Vec<Range>,
+    /// The lambdas. A lambda keeps the locals from outside that it reads, and
+    /// nothing else in it is a part of its value.
+    lambdas: Vec<Range>,
     /// What is read, in the order of the tokens. Filled by `resolve`.
     read: Vec<usize>,
 }
 
 /// What to put back when the parser reads the same tokens again.
-pub(super) struct NamesMark([usize; 10]);
+pub(super) struct NamesMark([usize; 11]);
 
 impl Names {
     pub(super) fn mark(&self) -> NamesMark {
@@ -206,6 +211,7 @@ impl Names {
             self.members.len(),
             self.free.len(),
             self.answers.last().map_or(0, Vec::len),
+            self.lambdas.len(),
         ])
     }
     pub(super) fn rewind(&mut self, NamesMark(mark): &NamesMark) {
@@ -221,6 +227,7 @@ impl Names {
         self.inside.truncate(mark[6]);
         self.members.truncate(mark[7]);
         self.free.truncate(mark[8]);
+        self.lambdas.truncate(mark[10]);
     }
     pub(super) fn leave(&mut self) {
         self.scope.clear();
@@ -258,21 +265,27 @@ impl Names {
     fn read_in(&self, (from, to): Range) -> impl Iterator<Item = &Place> {
         let first = (self.read).partition_point(|&one| self.uses[one].token < from);
         let read = self.read[first..].iter().map(|&one| &self.uses[one]);
-        let inside = self.inside.iter();
-        let inside: Vec<_> = inside
-            .filter(|(first, last)| from <= *first && *last <= to)
-            .collect();
+        let parts = |ranges: &[Range]| {
+            let inner = |range: &&Range| from <= range.0 && range.1 <= to;
+            ranges.iter().filter(inner).copied().collect::<Vec<_>>()
+        };
+        let (inside, lambdas) = (parts(&self.inside), parts(&self.lambdas));
         read.take_while(move |one| one.token < to)
             .filter(move |one| {
-                let within = |range: &&Range| range.0 <= one.token && one.token < range.1;
-                !inside.iter().any(within)
+                let within = |range: &Range, token: usize| range.0 <= token && token < range.1;
+                let kept = |range: &Range| match one.place {
+                    Place::Local(local) => !within(range, self.locals[local].token),
+                    _ => false,
+                };
+                let hidden = |range: &Range| within(range, one.token) && !kept(range);
+                !inside.iter().any(|range| within(range, one.token)) && !lambdas.iter().any(hidden)
             })
             .map(|one| &one.place)
     }
-    /// Whether a part of a value takes part in it. A state block or a
-    /// task in it does not: only what it returns does.
+    /// Whether a call in a value takes part in it. One in a state block or a
+    /// task does not, unless it is returned there, and one in a lambda never does.
     pub(crate) fn counts(&self, (from, to): Range, part: Range) -> bool {
-        let mut inside = self.inside.iter();
+        let mut inside = self.inside.iter().chain(&self.lambdas);
         part.1 <= to
             && !inside.any(|(first, last)| {
                 from <= *first && *last <= to && *first <= part.0 && part.1 <= *last
@@ -421,6 +434,7 @@ pub(crate) const WRITES: &str = "writes-into-objects-not-exported";
 pub(crate) const CONSTANTS: &str = "constants-and-function-names-not-exported";
 const ARMS: &str = "ternary arms are not guard-indexed";
 const CAUGHT: &str = "sources-of-caught-errors-not-exported";
+const LAMBDAS: &str = "parameters-and-results-of-lambdas-not-exported";
 
 /// `Owner.field`, named as the functions of the owner are.
 fn qualified(module: &Option<String>, owner: &str, field: &str) -> String {
@@ -502,6 +516,7 @@ impl Plan {
             ty: None,
             found: None,
             module: self.module.clone(),
+            token: at,
             mutable,
             line,
             column,
@@ -821,6 +836,30 @@ impl Parser {
     pub(super) fn names_task(&mut self) {
         if let Some(plan) = self.naming() {
             plan.names.answers.push(Vec::new());
+        }
+    }
+    /// A lambda begins. Who calls it, and with what, is not listed.
+    pub(super) fn names_lambda(&mut self) {
+        if let Some(plan) = self.naming() {
+            plan.names.answers.push(Vec::new());
+            plan.noted(LAMBDAS);
+        }
+    }
+    /// A parameter of the lambda was read from `start` up to here.
+    pub(super) fn names_parameter(&mut self, start: usize, name: &str) {
+        let at = (start..self.at).find(|&at| self.peek_at(at) == name);
+        let at = at.unwrap_or(start);
+        if let Some(plan) = self.naming() {
+            plan.declare(name, at, false);
+        }
+    }
+    /// The lambda that began at `start` ends here.
+    pub(super) fn names_lambda_end(&mut self, scope: usize, start: usize) {
+        self.names_end(scope);
+        let end = self.at;
+        if let Some(plan) = self.naming() {
+            plan.names.answers.pop();
+            plan.names.lambdas.push((start, end));
         }
     }
     /// The arms of `test ? a : b` have no guards.
