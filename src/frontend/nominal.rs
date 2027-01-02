@@ -8940,7 +8940,24 @@ impl<'d> Checker<'d> {
         )))
     }
     fn expression(&mut self, scope: &mut Scope, expr: &Expr) -> Result<TypedValue, String> {
-        self.expression_context(scope, expr, false)
+        if !matches!(expr, Expr::Member(..) | Expr::Index(..)) {
+            return self.expression_context(scope, expr, false);
+        }
+        let reads = self.temporary_loans.clone();
+        let fields = self.temporary_field_loans.clone();
+        let value = self.expression_context(scope, expr, false)?;
+        if value.access == Access::Copy
+            && matches!(
+                value.ty,
+                Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_)
+            )
+        {
+            // The value was read. Nothing holds the objects that it came from, so
+            // `c.x + c.grow()` may change `c`.
+            self.temporary_loans = reads;
+            self.temporary_field_loans = fields;
+        }
+        Ok(value)
     }
 
     /// Does the ownership graph show this call of a member in full? A method of a
@@ -9287,7 +9304,6 @@ impl<'d> Checker<'d> {
                 } else {
                     None
                 };
-                let fields = self.temporary_field_loans.clone();
                 let receiver = if let Some((object, lent)) =
                     self.beside_lent_fields(scope, receiver, name)
                 {
@@ -9408,12 +9424,7 @@ impl<'d> Checker<'d> {
                     _ => return Err(error("field receiver must be nominal")),
                 };
                 let moved = direct.as_ref().map(|binding| &binding.moved_fields);
-                let value = self.class_field(receiver, class, name, moved)?;
-                if value.access == Access::Copy && !value.ty.owner() {
-                    // Nothing is left of the objects that it was read through.
-                    self.temporary_field_loans = fields;
-                }
-                value
+                self.class_field(receiver, class, name, moved)?
             }
             Expr::Index(array, index) => {
                 let array = self.expression(scope, array)?;
