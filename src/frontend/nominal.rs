@@ -96,6 +96,8 @@ mod stream;
 mod targets;
 #[path = "nominal_waiting.rs"]
 mod waiting;
+#[path = "nominal_waits.rs"]
+mod waits;
 pub(crate) use errors::ERROR_HAS_FIELDS;
 pub(crate) use generic_actor::{
     ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA,
@@ -1290,7 +1292,9 @@ impl Parser {
                     if !future {
                         self.need("readch")?;
                     }
+                    let source = self.at;
                     let endpoint = self.expr(0, depth + 1)?;
+                    let until = self.at;
                     self.need(":")?;
                     self.eat("val");
                     let saved = self.at;
@@ -1301,8 +1305,11 @@ impl Parser {
                     } else {
                         (Some(candidate), self.name()?)
                     };
+                    let names = self.names_begin();
+                    self.names_selected(&binding, (source, until));
                     self.need("->")?;
                     let arm = self.expr(0, depth + 1)?;
+                    self.names_end(names);
                     arms.push(SelectArmSyntax {
                         future,
                         endpoint,
@@ -1412,9 +1419,12 @@ impl Parser {
             if !matches!(self.peek(), "readch" | "writech" | "select") {
                 self.try_value(depth)?
             } else if self.eat("writech") {
+                let start = self.at;
                 let channel = self.expr(0, depth + 1)?;
                 self.need(",")?;
+                let middle = self.at;
                 let value = self.expr(0, depth + 1)?;
+                self.names_written(start, middle);
                 Expr::TryChannelWrite(Box::new(channel), Box::new(value))
             } else {
                 self.need("readch")?;
@@ -2084,9 +2094,16 @@ impl Parser {
                 continue;
             }
             let statement = if matches!(self.peek(), "val" | "const" | "let") {
+                self.cover_binds(head);
                 let stmt = self.binding_decl()?;
                 self.need(";")?;
-                stmt
+                match self.cover_bound(head) {
+                    Some((before, after)) => {
+                        body.extend([before, stmt]);
+                        after
+                    }
+                    None => stmt,
+                }
             } else if let Some(assignment) = self.guard_assignment()? {
                 assignment
             } else if self.peek() == "self"
@@ -2248,7 +2265,6 @@ impl Parser {
             } else if let Some(statement) = self.return_match_blocks(depth)? {
                 statement
             } else if self.eat("return") || self.eat("^") {
-                self.cover_return();
                 let void = self.eat("void");
                 let value = if void || self.peek() == ";" {
                     None
@@ -2292,9 +2308,12 @@ impl Parser {
     }
     /// After the word `writech`.
     fn write_channel(&mut self) -> Result<Stmt, String> {
+        let start = self.at;
         let channel = self.expr(0, 0)?;
         self.need(",")?;
+        let middle = self.at;
         let value = self.expr(0, 0)?;
+        self.names_written(start, middle);
         self.need(";")?;
         Ok(Stmt::WriteChannel(channel, value))
     }
@@ -2483,8 +2502,9 @@ impl Parser {
             self.need(">")?;
         }
         let subject = self.at;
+        let reported = self.cover_binding(head);
         let target = self.expr(0, 0)?;
-        self.cover_match(head, subject);
+        self.cover_match(reported, subject);
         let statement = self.match_arms(target, depth)?;
         self.cover_close();
         Ok(statement)
@@ -4183,7 +4203,8 @@ pub(crate) enum Value {
     Await(Ty, Box<Value>),
     StateGuard(Vec<Instruction>, Box<Value>),
     ActorInline(Vec<Instruction>, Box<Value>),
-    /// Straight-line bindings, then a value. Never suspends.
+    /// Straight-line bindings, then a value. Suspends only as the operand of a
+    /// `trap!` that the scheduler runs.
     Block(Vec<Instruction>, Box<Value>),
     ArrayPop(i64, Box<Value>),
     /// A store and a row index. Only the checker holds one.
@@ -4347,6 +4368,9 @@ pub(crate) struct Program {
     pub(crate) actor_interfaces: Vec<ActorInterface>,
     #[allow(dead_code)]
     pub(crate) widths: Widths,
+    /// The same for code that looks into errors.
+    #[allow(dead_code)]
+    pub(crate) widths_with_errors: Widths,
     /// For each function and then each task that suspends, how each local is laid
     /// out. `None` if another host cannot put its values away and read them back.
     #[allow(dead_code)]
@@ -4582,6 +4606,10 @@ pub(crate) struct ActorSignature {
     pub(crate) function: usize,
     pub(crate) fields: Vec<ActorStateField>,
     pub(crate) init: Option<usize>,
+    /// Whether `init` runs each time the actor starts, as a lone `on_start`
+    /// does. In a general actor it always does and knows what to skip.
+    #[allow(dead_code)]
+    pub(crate) starts_again: bool,
     pub(crate) retire: Option<usize>,
     retire_effects: (bool, bool),
     receive_effects: (bool, bool),
@@ -6378,6 +6406,7 @@ impl Declarations {
                     unary: actor.unary,
                     function: index,
                     fields,
+                    starts_again: init.is_some() && !actor.init_written,
                     init,
                     retire,
                     retire_effects,
@@ -6653,6 +6682,8 @@ struct Binding {
     /// The binding is then its own `loan_root`, so that a further loan keeps
     /// it from being set.
     lenders: BTreeSet<usize>,
+    /// The loan covers only this field of `loan_root`: a loop over `x.field`.
+    loan_field: Option<usize>,
     loan_expired: bool,
     /// It borrows by a declaration or `set`, so its loan ends at its last use.
     named_loan: bool,
@@ -7340,6 +7371,7 @@ impl<'d> Checker<'d> {
                 flavor,
                 loan_root,
                 lenders: BTreeSet::new(),
+                loan_field: None,
                 loan_expired: false,
                 named_loan: false,
                 loan_ended: false,
@@ -7857,8 +7889,19 @@ impl<'d> Checker<'d> {
     fn acquire_write(
         &mut self,
         scope: &Scope,
+        value: TypedValue,
+        previous_reads: &HashSet<usize>,
+    ) -> Result<TypedValue, String> {
+        self.acquire_field_write(scope, value, previous_reads, None)
+    }
+    /// The same for a store into one `field` of the root, or into any part of
+    /// it if that is `None`. Loans of its other fields do not matter.
+    fn acquire_field_write(
+        &mut self,
+        scope: &Scope,
         mut value: TypedValue,
         previous_reads: &HashSet<usize>,
+        field: Option<usize>,
     ) -> Result<TypedValue, String> {
         if !value.writable || !value.ty.owner() || matches!(value.ty, Ty::Shared(_)) {
             // A borrowing formal or view cannot be upgraded to a writable
@@ -7890,7 +7933,10 @@ impl<'d> Checker<'d> {
                 || self.temporary_exclusive.contains(&root)
                 || scope
                     .values()
-                    .any(|other| other.borrows(root) && Some(other.index) != value.place)
+                    .filter(|other| other.borrows(root) && Some(other.index) != value.place)
+                    .any(|other| {
+                        field.is_none() || other.loan_field.is_none_or(|lent| Some(lent) == field)
+                    })
             {
                 return Err(error("E_BORROW: conflicting rooted mutable loan"));
             }
@@ -7904,6 +7950,28 @@ impl<'d> Checker<'d> {
         }
         value.access = Access::Write;
         Ok(value)
+    }
+    /// The local that `place` names, if that is an object and not a loan of a
+    /// part of another one.
+    fn whole_local(scope: &Scope, place: &Expr) -> Option<usize> {
+        let Expr::Name(name) = Self::first_value(place).0 else {
+            return None;
+        };
+        let binding = scope.get(name)?;
+        (matches!(binding.ty, Ty::Class(_)) && !binding.lends()).then_some(binding.index)
+    }
+    /// The local and the field of `local.field`.
+    fn field_of_local(&self, scope: &Scope, place: &Expr) -> Option<(usize, usize)> {
+        let Expr::Member(object, name) = Self::first_value(place).0 else {
+            return None;
+        };
+        let root = Self::whole_local(scope, object)?;
+        let Ty::Class(class) = self.local_types[root] else {
+            return None;
+        };
+        let fields = &self.declarations.classes[class].fields;
+        let field = fields.iter().position(|field| field.name == *name)?;
+        Some((root, field))
     }
     /// Values that a plain store can move. Handles with their own retirement
     /// rules (sockets, bytes, channels) are not.
@@ -11684,7 +11752,26 @@ impl<'d> Checker<'d> {
                                 ),
                             }
                         }
-                        let receiver = self.acquire_write(scope, receiver, &before)?;
+                        let whole = match Self::first_value(target).0 {
+                            Expr::Member(place, _) => Self::whole_local(scope, place),
+                            _ => None,
+                        };
+                        let stored = whole
+                            .filter(|root| receiver.root == Some(*root))
+                            .map(|_| index);
+                        if let Some(audit) = &mut self.audit
+                            && let Some(root) = receiver.root
+                            && stored.is_some()
+                            && scope
+                                .values()
+                                .any(|other| other.borrows(root) && other.loan_field.is_some())
+                        {
+                            audit.unsupported(
+                                "write beside a lent field outside bounded ownership observation",
+                            );
+                        }
+                        let receiver =
+                            self.acquire_field_write(scope, receiver, &before, stored)?;
                         result.push(Instruction::SetField(
                             class,
                             index,
@@ -11804,7 +11891,11 @@ impl<'d> Checker<'d> {
                 Stmt::ForEach(name, exclusive, array, body) => {
                     self.loan_control_depth += 1;
                     let before = self.temporary_loans.clone();
+                    let lent_field = self.field_of_local(scope, array);
                     let mut array = self.expression(scope, array)?;
+                    let lent_field = lent_field
+                        .filter(|(root, _)| !*exclusive && array.root == Some(*root))
+                        .map(|(_, field)| field);
                     if *exclusive {
                         array = self.acquire_write(scope, array, &before)?;
                     }
@@ -11881,6 +11972,11 @@ impl<'d> Checker<'d> {
                         },
                         if element.owner() { Some(root) } else { None },
                     )?;
+                    for binding in loop_scope.values_mut() {
+                        if [array_index, element_index].contains(&binding.index) {
+                            binding.loan_field = lent_field;
+                        }
+                    }
                     self.enter_loop_edges();
                     let (body, body_terminates) = self.arm(&mut loop_scope, body)?;
                     if let Some(audit) = &mut self.audit {
@@ -12787,6 +12883,9 @@ fn checked_units(
     }
     // Errors that pass an `await` have a text, also when `main` is ordinary.
     uses_text |= uses_cli;
+    if uses_cli && !uses_http {
+        waits::bind(&declarations, &mut functions, &mut tasks)?;
+    }
     // A function joins the tasks it started before it returns. That scope is
     // part of the typed task runtime, which also carries array access.
     if functions
@@ -12829,7 +12928,7 @@ fn checked_units(
     let actor_interfaces = declarations.actor_interfaces()?;
     let local_layouts = declarations.local_layouts(&functions, &tasks);
     let error_layouts = declarations.error_layouts();
-    let widths = declarations.widths();
+    let (widths, widths_with_errors) = (declarations.widths(false), declarations.widths(true));
     let array_free = declarations.array_free_types();
     let threads = declarations.thread_entries.take();
     Ok(entry.map(|entry| Program {
@@ -12840,6 +12939,7 @@ fn checked_units(
         mail_actors,
         actor_interfaces,
         widths,
+        widths_with_errors,
         local_layouts,
         error_layouts,
         errors: declarations.error_identities(),
@@ -13807,6 +13907,34 @@ pub fnc main(): int { return 0; }";
     }
 
     #[test]
+    fn an_error_has_words_for_whoever_looks_into_it() {
+        let source = "define class Far extends Error as pub val int at; pub val String name; end
+define class Away extends Far as pub val bool very; end
+define class Other extends Error as pub val String text; end
+fnc far(): Result<String, Far> { return Ok(\"\"); }
+pub fnc main(): int { return 0; }";
+        let program = parse(source, &[]).unwrap();
+        let (silent, widths) = (&program.widths, &program.widths_with_errors);
+        let (int, text) = (Ty::Int, Ty::Text);
+        // The code and the message, then `at`, `name`, `very` and `text`. The last one is at the place of `at`, but a string.
+        let error = [int, text, int, text, int, text];
+        assert_eq!(widths.words(Ty::Error), error);
+        assert_eq!(widths.words(Ty::ErrorClass(0)), error);
+        assert_eq!(silent.words(Ty::Error), [Ty::Error]);
+        let fields = |class: usize| (0..3).filter_map(move |at| widths.error_field(class, at));
+        assert_eq!(fields(0).collect::<Vec<_>>(), [2, 3]);
+        assert_eq!(fields(1).collect::<Vec<_>>(), [2, 3, 4]);
+        assert_eq!(fields(2).collect::<Vec<_>>(), [5]);
+        assert_eq!(silent.error_field(0, 0), None);
+        let result = program.functions[0].result;
+        let all = [[int, text].as_slice(), &error].concat();
+        assert_eq!(
+            (widths.words(result), silent.words(result)),
+            (all, vec![int, text])
+        );
+    }
+
+    #[test]
     fn the_words_of_an_array_and_of_its_elements() {
         let source = "define class Row as pub val int at; pub val String name; end
 fnc rows(): Array<Row> { let Array<Row> rows = []; return rows; }
@@ -14395,6 +14523,73 @@ pub susp fnc main() -> int {
             );
         }
     }
+    /// A loop lends the field that it reads, and no other one.
+    #[test]
+    fn a_loop_over_a_field_leaves_the_other_fields_free() {
+        let program = |run: &str, main: &str| {
+            format!(
+                "define class C as pub let mut int x = 1; end
+                 define class Bag as
+                   pub let mut Array<C> items;
+                   pub let mut Array<C> others;
+                   pub let mut int total = 0;
+                   pub let mut C last;
+                   constructor() {{ self.items = [new C()]; self.others = [new C()]; self.last = new C(); }}
+                   pub grow(mut self)(): void {{ self.items.add(new C()); }}
+                   pub run(mut self)(): void {{ {run} }}
+                 end
+                 define class Box as
+                   pub let mut int total = 0;
+                   pub let mut Bag bag;
+                   constructor() {{ self.bag = new Bag(); }}
+                 end
+                 pub fnc main(): int {{ {main} }}"
+            )
+        };
+        let bag = "let mut Bag b = new Bag();";
+        for run in [
+            "for (const v of self.items) { self.total = self.total + v.x; }",
+            "for (const v of self.items) { self.last = new C(); self.total = v.x; }",
+            "for (const v of self.items) { for (const w of self.others) { self.total = v.x + w.x; } }",
+            "for (const v of self.items) { self.total = v.x; } self.items = [new C()];",
+        ] {
+            let source = program(run, &format!("{bag} b.run(); return b.total;"));
+            assert!(
+                check(&source, &[]).is_ok(),
+                "{run}: {:?}",
+                check(&source, &[])
+            );
+        }
+        for run in [
+            "for (const v of self.items) { self.items = [new C()]; }",
+            "for (const v of self.items) { self.grow(); }",
+            "for (const v of self.items) { self.items.add(new C()); }",
+            "for (const v of self.items) { for (const w of self.others) { self.items = [new C()]; } }",
+            "for (const v of self.items) { for (const w of self.others) { self.others = [new C()]; } }",
+        ] {
+            let source = program(run, &format!("{bag} b.run(); return b.total;"));
+            let error = check(&source, &[]).expect_err(run);
+            assert!(error.contains("E_BORROW"), "{run}: {error}");
+        }
+        for (main, accepted) in [
+            ("for (const v of b.items) { b.total = v.x; }", true),
+            ("for (const v of b.items) { b.items = [new C()]; }", false),
+            // A loan of a part: its fields are not those of the lender.
+            (
+                "let mut Box o = new Box(); val p = borrow! mut o.bag; for (const v of p.items) { o.bag = new Bag(); }",
+                false,
+            ),
+            (
+                "let mut Box o = new Box(); for (const v of o.bag.items) { o.bag = new Bag(); }",
+                false,
+            ),
+        ] {
+            let source = program("", &format!("{bag} {main} return b.total;"));
+            let result = check(&source, &[]);
+            assert_eq!(result.is_ok(), accepted, "{main}: {result:?}");
+        }
+    }
+
     #[test]
     fn explicit_shared_val_loans_keep_rooted_read_only_permission() {
         let declarations = "define class Meter as pub let int reading = 21; end";
