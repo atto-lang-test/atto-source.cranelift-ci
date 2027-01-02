@@ -10476,7 +10476,8 @@ impl<'d> Checker<'d> {
         if signature.suspends
             && let Some(class) = signature.owner
         {
-            self.declarations.class_goes_to_tasks(class, &signature.name)?;
+            self.declarations
+                .class_goes_to_tasks(class, &signature.name)?;
         }
         // The receiver, then the arguments. A named argument is looked up again
         // later, and only a synchronous call admits one.
