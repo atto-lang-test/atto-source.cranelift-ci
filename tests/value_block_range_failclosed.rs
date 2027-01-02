@@ -44,13 +44,13 @@ const UNSUPPORTED: &[Case] = &[
         id: "range_exclusive_count",
         kind: "accept_execute",
         source: "pub fnc main(): int {\n  let int sum = 0;\n  let int needs_comma = 0;\n  stdio.stdout.write(\"[\");\n  for id in 1..5 {\n    if needs_comma eq 1 then\n      stdio.stdout.write(\",\");\n    fi\n    stdio.stdout.write(id);\n    set needs_comma <- 1;\n    set sum <- sum + id;\n  }\n  stdio.stdout.write(\"]\");\n  return sum;\n}",
-        json_source: "\"pub fnc main(): int {\\n  let int sum = 0;\\n  let int needs_comma = 0;\\n  stdio.stdout.write(\\\"[\\\");\\n  for id in 1..5 {\\n    if needs_comma eq 1 then\\n      stdio.stdout.write(\\\",\\\");\\n    fi\\n    stdio.stdout.write(id);\\n    needs_comma = 1;\\n    sum = sum + id;\\n  }\\n  stdio.stdout.write(\\\"]\\\");\\n  return sum;\\n}\"",
+        json_source: "\"pub fnc main(): int {\\n  let int sum = 0;\\n  let int needs_comma = 0;\\n  stdio.stdout.write(\\\"[\\\");\\n  for id in 1..5 {\\n    if needs_comma eq 1 then\\n      stdio.stdout.write(\\\",\\\");\\n    fi\\n    stdio.stdout.write(id);\\n    set needs_comma <- 1;\\n    set sum <- sum + id;\\n  }\\n  stdio.stdout.write(\\\"]\\\");\\n  return sum;\\n}\"",
     },
     Case {
         id: "range_inclusive_count",
         kind: "accept_execute",
         source: "pub fnc main(): int {\n  let int sum = 0;\n  let int needs_comma = 0;\n  stdio.stdout.write(\"[\");\n  for id in 1..=5 {\n    if needs_comma eq 1 then\n      stdio.stdout.write(\",\");\n    fi\n    stdio.stdout.write(id);\n    set needs_comma <- 1;\n    set sum <- sum + id;\n  }\n  stdio.stdout.write(\"]\");\n  return sum;\n}",
-        json_source: "\"pub fnc main(): int {\\n  let int sum = 0;\\n  let int needs_comma = 0;\\n  stdio.stdout.write(\\\"[\\\");\\n  for id in 1..=5 {\\n    if needs_comma eq 1 then\\n      stdio.stdout.write(\\\",\\\");\\n    fi\\n    stdio.stdout.write(id);\\n    needs_comma = 1;\\n    sum = sum + id;\\n  }\\n  stdio.stdout.write(\\\"]\\\");\\n  return sum;\\n}\"",
+        json_source: "\"pub fnc main(): int {\\n  let int sum = 0;\\n  let int needs_comma = 0;\\n  stdio.stdout.write(\\\"[\\\");\\n  for id in 1..=5 {\\n    if needs_comma eq 1 then\\n      stdio.stdout.write(\\\",\\\");\\n    fi\\n    stdio.stdout.write(id);\\n    set needs_comma <- 1;\\n    set sum <- sum + id;\\n  }\\n  stdio.stdout.write(\\\"]\\\");\\n  return sum;\\n}\"",
     },
     Case {
         id: "empty_descending_range",
