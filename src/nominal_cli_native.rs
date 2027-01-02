@@ -474,6 +474,12 @@ impl Lower<'_, '_> {
             self.cli_success(status);
             return Ok(constant(self.builder, 0));
         }
+        if op == CliOp::TaskKeep {
+            let function = self.imports.keep.ok_or("E_TASK_RUNTIME")?;
+            let status = call(self.builder, function, &args);
+            self.cli_success(status);
+            return Ok(args[0]);
+        }
         if let CliOp::Bytes(op, release) = op {
             return self.bytes_operation(op, release, args);
         }
@@ -671,6 +677,7 @@ impl Lower<'_, '_> {
             | CliOp::ActorStageReplyV2(_)
             | CliOp::TaskCancel
             | CliOp::TaskDiscard
+            | CliOp::TaskKeep
             | CliOp::TaskScopeOpen
             | CliOp::TaskScopeClose
             | CliOp::ActorStateGet(..)
