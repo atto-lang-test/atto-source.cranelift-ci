@@ -2379,7 +2379,7 @@ impl Parser {
         self.at += 2;
         let block = self.expr(0, 0).is_ok()
             && self.eat("over")
-            && self.peek() == "on"
+            && matches!(self.peek(), "on" | "default")
             && self.pattern().is_ok()
             && self.peek() == "{";
         self.at = start;
@@ -2423,7 +2423,9 @@ impl Parser {
         self.need("over")?;
         // Channel receipts and typed mail both have an `on` introducer.
         // Only the type pattern narrows a borrowed message payload.
-        if self.peek() == "on" && !self.tokens.get(self.at + 1).is_some_and(|v| v == "is") {
+        if self.peek() == "default"
+            || self.peek() == "on" && !self.tokens.get(self.at + 1).is_some_and(|v| v == "is")
+        {
             let start = self.at;
             let mark = self.cover_mark();
             return match self.outcome_arms(depth) {
