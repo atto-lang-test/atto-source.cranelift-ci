@@ -90,7 +90,7 @@ pub(crate) use generic_actor::{
     ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA,
     PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
 };
-pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
+pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA, STATE_TEXT_ARRAY};
 #[allow(unused_imports)] // used by the CLI, not the library build
 pub(crate) use messages::actor_messages;
 pub(crate) use migration::{MailDefault, MailField};
@@ -639,6 +639,8 @@ struct RawUnit {
     /// The words of the source, until its imports are bound.
     words: HashSet<String>,
     provider: Option<cli::Provider>,
+    /// The name of a file that comes with the compiler, such as `atto.std/fs`.
+    library: Option<String>,
     uses_http: bool,
 }
 /// Passed as the precedence, reads one operand and stops at any binary operator.
@@ -3194,6 +3196,7 @@ impl Parser {
             built_in: false,
             words: std::mem::take(&mut self.words),
             provider: None,
+            library: None,
         };
         unit.apply(&exports)?;
         extension::check_names(&unit.functions)?;
@@ -3248,7 +3251,6 @@ impl ModuleGraph {
             }
             let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(true, false)?;
             parsed.provider = match unit.exported_name.as_str() {
-                "fs" => Some(cli::Provider::Fs),
                 "http" => Some(cli::Provider::HttpClient),
                 "sqlite" => Some(cli::Provider::Sqlite),
                 "stream" => Some(cli::Provider::Stream),
@@ -3301,6 +3303,11 @@ impl ModuleGraph {
         self.bind_imports(&mut parsed, &unit.imports)?;
         parsed.reach.scope.clone_from(&unit.scope);
         parsed.reach.package.clone_from(&unit.package);
+        // A file of a package always has an absolute path.
+        parsed.library = (!path.is_absolute()).then(|| path.display().to_string());
+        if parsed.library.as_deref() == Some("atto.std/fs") {
+            parsed.provider = Some(cli::Provider::Fs);
+        }
         for mut inner in std::mem::take(&mut parsed.file_modules) {
             inner.namespace.clone_from(&parsed.namespace);
             let Some((name, _)) = inner.module.clone() else {
@@ -3333,6 +3340,8 @@ impl ModuleGraph {
         module.named = file.named.clone();
         module.reach.scope.clone_from(&file.reach.scope);
         module.reach.package.clone_from(&file.reach.package);
+        module.library.clone_from(&file.library);
+        module.provider = file.provider;
         let index = self.units.len();
         if let Some((name, _)) = &module.module
             && file.imports.insert(name.clone(), index).is_some()
@@ -3989,6 +3998,7 @@ pub(crate) struct Program {
     pub(crate) uses_cli: bool,
     pub(crate) uses_channel_probe: bool,
     pub(crate) uses_nio: bool,
+    pub(crate) uses_files: bool,
     pub(crate) uses_cleanup: bool,
     pub(crate) uses_pop: bool,
     pub(crate) uses_codepoints: bool,
@@ -4007,6 +4017,15 @@ pub(crate) struct Program {
     /// The actors another host could run, in source order.
     #[allow(dead_code)]
     pub(crate) actor_interfaces: Vec<ActorInterface>,
+    /// For each function and then each task that suspends, how each local is laid
+    /// out. `None` if another host cannot put its values away and read them back.
+    #[allow(dead_code)]
+    pub(crate) local_layouts: Vec<Vec<Option<ActorValueLayout>>>,
+    /// For each error class the fields that follow the message, in the same way. The
+    /// upper half of an error's code word, without `ERROR_HAS_FIELDS`, is the number of
+    /// its class from 1, or 0 for a plain `Error`.
+    #[allow(dead_code)]
+    pub(crate) error_layouts: Vec<Option<Vec<ActorValueLayout>>>,
     /// The code word and name of each error class, to report an uncaught one.
     pub(crate) errors: Vec<(i64, String)>,
 }
@@ -4641,9 +4660,11 @@ impl Declarations {
             _ => return Err(error("unsupported nominal type path")),
         };
         if let Some(provider) = self.units[owner].provider {
-            return provider
-                .ty(name)
-                .ok_or_else(|| error("unknown provider type"));
+            match provider.ty(name) {
+                Some(ty) => return Ok(ty),
+                None if provider.has_source() => {}
+                None => return Err(error("unknown provider type")),
+            }
         }
         if let Some(class) = self.class_names.get(&(owner, name.clone())).copied() {
             if !self.admits((owner, name, None), unit, self.classes[class].public) {
@@ -5475,8 +5496,9 @@ impl Declarations {
                     .insert(result.actor_names[&(unit, actor.name.clone())]);
             }
         }
-        result.register_errors()?;
+        let errors = result.register_errors()?;
         result.register_enums()?;
+        result.register_error_fields(&errors)?;
         result.check_equalities()?;
         result.register_targets()?;
         for unit in 0..result.units.len() {
@@ -6295,6 +6317,7 @@ struct Checker<'a> {
     uses_cli: bool,
     uses_channel_probe: bool,
     uses_nio: bool,
+    uses_files: bool,
     tail_initial_reads: usize,
     channel_reads: usize,
     tasks: Vec<TaskSignature>,
@@ -6420,6 +6443,7 @@ impl<'d> Checker<'d> {
             uses_cli: false,
             uses_channel_probe: false,
             uses_nio: false,
+            uses_files: false,
             tail_initial_reads: 0,
             channel_reads: 0,
             tasks: Vec::new(),
@@ -11794,6 +11818,7 @@ fn checked_units(
     let mut uses_cli = false;
     let mut uses_channel_probe = false;
     let mut uses_nio = false;
+    let mut uses_files = false;
     let mut uses_cleanup = false;
     let mut tasks = Vec::new();
     let mut lambdas = Vec::new();
@@ -11883,6 +11908,7 @@ fn checked_units(
         uses_cli |= checker.uses_cli;
         uses_channel_probe |= checker.uses_channel_probe;
         uses_nio |= checker.uses_nio;
+        uses_files |= checker.uses_files;
         uses_cleanup |= checker.uses_cleanup;
         tasks.extend(checker.tasks);
         lambdas.extend(checker.lambdas);
@@ -11957,11 +11983,15 @@ fn checked_units(
     }
     let mail_actors = declarations.mail_programs(&mail_tasks);
     let actor_interfaces = declarations.actor_interfaces()?;
+    let local_layouts = declarations.local_layouts(&functions, &tasks);
+    let error_layouts = declarations.error_layouts();
     let array_free = declarations.array_free_types();
     let threads = declarations.thread_entries.take();
     Ok(entry.map(|entry| Program {
         mail_actors,
         actor_interfaces,
+        local_layouts,
+        error_layouts,
         errors: declarations.error_identities(),
         functions,
         array_free,
@@ -11975,6 +12005,7 @@ fn checked_units(
         uses_cli,
         uses_channel_probe,
         uses_nio,
+        uses_files,
         uses_cleanup,
         uses_pop,
         uses_codepoints,
@@ -12047,6 +12078,67 @@ mod library_checks {
         assert!(matches!(adder.kind, ActorKind::Request));
         assert!(names(&adder.messages).contains("Ask"));
         assert_eq!(names(&adder.replies), "int");
+    }
+
+    #[test]
+    fn suspending_functions_have_layouts_for_their_locals() {
+        let program = parse(
+            r#"
+            define class Late extends Error as
+              pub val int by;
+              pub val String who;
+            end
+            fnc plain(String s): int { return 1; }
+            susp fnc waits(String s, Array<int> seen): int { await process.sleep_async(1); return seen.size; }
+            susp fnc fails(Error given): int {
+              try { await process.sleep_async(1); throw! new Late("late", 3, "me"); }
+              catch (Late late) { await process.sleep_async(late.by); return given.message.length; }
+            }
+            pub susp fnc main(): int {
+              val later = task<int> { await process.sleep_async(1); return 2; };
+              val first = await waits("a", [1]);
+              return first + await later;
+            }
+            "#,
+            &[],
+        );
+        let program = match program {
+            Ok(program) => program,
+            Err(error) => panic!("{error}"),
+        };
+        assert_eq!(
+            program.local_layouts.len(),
+            program.functions.len() + program.tasks.len()
+        );
+        let of = |function: usize| &program.local_layouts[function];
+        let waits = (program.functions.iter())
+            .position(|function| function.suspends && function.parameters == 2)
+            .unwrap();
+        let plain = (program.functions.iter())
+            .position(|function| !function.suspends && function.parameters == 1)
+            .unwrap();
+        assert!(of(plain).is_empty());
+        let kinds: Vec<_> = (of(waits)[..2].iter())
+            .map(|layout| {
+                let layout = layout.as_ref().unwrap();
+                layout.nodes[layout.root as usize].kind
+            })
+            .collect();
+        assert_eq!(kinds, [3, 8]);
+        let fails = (program.functions.iter())
+            .position(|function| function.suspends && function.parameters == 1)
+            .unwrap();
+        let errors = (of(fails).iter().flatten())
+            .filter(|layout| layout.nodes[layout.root as usize].kind == 11)
+            .count();
+        assert!(errors >= 2);
+        let [Some(late)] = &program.error_layouts[..] else {
+            panic!("one error class")
+        };
+        let kinds: Vec<_> = late.iter().map(|field| field.nodes[0].kind).collect();
+        assert_eq!(kinds, [1, 3]);
+        // A future stays on its host.
+        assert!(of(program.entry).iter().any(Option::is_none));
     }
 
     #[test]
