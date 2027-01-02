@@ -251,6 +251,7 @@ impl Checker<'_> {
     }
     pub(super) fn generic_state_read(
         &mut self,
+        scope: &Scope,
         index: usize,
         ty: Ty,
         mutable: bool,
@@ -262,7 +263,7 @@ impl Checker<'_> {
                 ));
             }
             if matches!(ty, Ty::Class(_)) || self.declarations.state_cells(ty).is_none() {
-                return self.mail_state_owner(index, ty, mutable);
+                return self.mail_state_owner(scope, index, ty, mutable);
             }
             return self.mail_state_read(index, ty);
         }
@@ -890,6 +891,7 @@ impl Checker<'_> {
             owned_parameters: HashSet::new(),
             inferring: false,
             site: self.site,
+            calling: names::Calling::default(),
         };
         let (mut instructions, returned) = inner.statements(&mut task_scope, body)?;
         if !returned {

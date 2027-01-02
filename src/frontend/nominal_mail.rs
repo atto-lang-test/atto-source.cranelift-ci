@@ -1401,6 +1401,7 @@ impl Checker<'_> {
     /// local.
     pub(super) fn mail_state_owner(
         &mut self,
+        scope: &Scope,
         index: usize,
         ty: Ty,
         mutable: bool,
@@ -1408,6 +1409,13 @@ impl Checker<'_> {
         let write = self.state_guard.as_ref().is_some_and(|(_, write)| *write);
         let local = self.state_local(index, ty, mutable && write)?;
         let root = MAX_LOCALS + index;
+        if self.temporary_exclusive.contains(&root)
+            || scope
+                .values()
+                .any(|other| other.borrows(root) && other.access == Access::Write)
+        {
+            return Err(error("E_BORROW: read conflicts with exclusive object loan"));
+        }
         self.temporary_loans.insert(root);
         Ok(TypedValue {
             ty,
