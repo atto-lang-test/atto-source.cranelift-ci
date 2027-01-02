@@ -2028,17 +2028,26 @@ impl Parser {
     fn for_statement(&mut self, depth: usize, before: &mut Vec<Stmt>) -> Result<Stmt, String> {
         let header = self.at;
         let names = self.names_begin();
-        self.need("(")?;
+        // `for const x of xs {` needs no parentheses.
+        let bare = matches!(self.peek(), "const" | "val" | "let");
+        if !bare {
+            self.need("(")?;
+        }
         if let Some((name, exclusive)) = self.element_loop()? {
             let source = self.at;
             let array = self.expr(0, 0)?;
             self.cover_guard("for-in", header - 1, source);
             self.names_element(&name, header, source);
-            self.need(")")?;
+            if !bare {
+                self.need(")")?;
+            }
             let body = self.loop_body(depth)?;
             self.names_end(names);
             self.cover_close();
             return Ok(Stmt::ForEach(name, exclusive, array, body));
+        }
+        if bare {
+            return Err(error("a loop with a counter needs parentheses"));
         }
         before.extend(self.cover_statement(self.at));
         let init = self.binding_decl()?;
@@ -4791,7 +4800,11 @@ impl Declarations {
     /// Whether this is the outcome of a `try writech` that may give an owned value
     /// back. Only such an outcome has to be matched (atto-spec chapter 27).
     fn holds_unsent(&self, ty: Ty) -> bool {
-        matches!(ty, Ty::TryWrite(id) if self.channel_types.borrow()[id].owner())
+        let Ty::TryWrite(id) = ty else {
+            return false;
+        };
+        let item = self.channel_types.borrow()[id];
+        item.owner() && !self.copy_sum(item)
     }
     fn try_write_schema(index: usize) -> i64 {
         (1 << 22) + index as i64
@@ -7796,6 +7809,7 @@ impl<'d> Checker<'d> {
             return Ok(list);
         }
         let binding = Self::local(scope, name)?.clone();
+        self.stays_kept(name, &binding)?;
         // The controls that are left may move to another name here. Everyone else
         // would expect the result too.
         if binding.task_result_consumed && !self.moves_controls {
@@ -7936,6 +7950,9 @@ impl<'d> Checker<'d> {
             | Ty::Shared(_)
             | Ty::Function(_)
             | Ty::Worker(_)
+            // A stored task belongs to its scope, not to the place that holds it.
+            | Ty::Future(_)
+            | Ty::TaskFuture(_)
             | Ty::Owning(_) => true,
             Ty::Array(kind) => self.exchangeable(self.declarations.array_element(kind)),
             Ty::Option(_) => self
@@ -8062,6 +8079,21 @@ impl<'d> Checker<'d> {
         }
         self.uses_arrays = true;
         Ok(value)
+    }
+    /// `to_string(value)` and `value.to_string()`.
+    fn scalar_text(&mut self, value: TypedValue) -> Result<TypedValue, String> {
+        if value.ty == Ty::Text {
+            return Ok(value);
+        }
+        if !matches!(value.ty, Ty::Int | Ty::Double | Ty::Bool) {
+            return Err(error("to_string requires scalar value"));
+        }
+        self.uses_text = true;
+        self.uses_double_text |= value.ty == Ty::Double;
+        Ok(TypedValue::plain(
+            Ty::Text,
+            Value::ToText(value.ty, Box::new(value.value)),
+        ))
     }
     fn expression_expected(
         &mut self,
@@ -9401,6 +9433,7 @@ impl<'d> Checker<'d> {
                                 "field move requires exclusive disjoint owner projection",
                             ));
                         }
+                        self.stays_kept(name, binding)?;
                         let ty = field.ty;
                         let owner = Value::Local(binding.index);
                         if let Some(audit) = &mut self.audit {
@@ -9990,18 +10023,7 @@ impl<'d> Checker<'d> {
             }
             self.builtin_as_written(callee);
             let value = self.expression(scope, &args[0])?;
-            if value.ty == Ty::Text {
-                return Ok(value);
-            }
-            if !matches!(value.ty, Ty::Int | Ty::Double | Ty::Bool) {
-                return Err(error("to_string requires scalar value"));
-            }
-            self.uses_text = true;
-            self.uses_double_text |= value.ty == Ty::Double;
-            return Ok(TypedValue::plain(
-                Ty::Text,
-                Value::ToText(value.ty, Box::new(value.value)),
-            ));
+            return self.scalar_text(value);
         }
         let mut actuals = Vec::new();
         let index = match callee {
@@ -10534,6 +10556,11 @@ impl<'d> Checker<'d> {
                     }
                     let class = match receiver.ty {
                         Ty::Class(id) | Ty::Shared(id) | Ty::Row(id) => id,
+                        Ty::Int | Ty::Double | Ty::Bool | Ty::Text
+                            if name == "to_string" && args.is_empty() =>
+                        {
+                            return self.scalar_text(receiver);
+                        }
                         _ => return Err(error("method receiver must be a class")),
                     };
                     if matches!(receiver.ty, Ty::Row(_))

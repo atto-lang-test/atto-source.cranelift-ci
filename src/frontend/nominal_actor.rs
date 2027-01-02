@@ -88,7 +88,7 @@ impl Declarations {
     /// What goes to or comes from a task, also through a channel. That may hold
     /// `Sendable` functions, which `settle_functions` fills in at the end.
     pub(super) fn task_value_layout(&self, ty: Ty) -> Result<ActorValueLayout, String> {
-        self.value_layout(ty, false)
+        self.value_layout(ty, true)
     }
     /// Gives each function value in `layout` the records that it can be. That is
     /// known once every function value of the program has been checked.

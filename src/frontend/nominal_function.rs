@@ -67,6 +67,9 @@ struct Capture {
     value: Value,
     /// The body sets it, so the variable lives in the record from now on.
     set: bool,
+    /// How the body may use it.
+    access: Access,
+    flavor: BindingFlavor,
 }
 /// The compiled body of one function value. Its first parameter is the record.
 pub(super) struct Lambda {
@@ -861,7 +864,16 @@ impl Checker<'_> {
                     body: vec![Stmt::Return(Some(call))],
                 }
             }
-            _ => return Ok(None),
+            _ => {
+                if let Expr::Name(name) = expr
+                    && let Some(Ty::Function(_)) = scope.get(name).map(|binding| binding.ty)
+                {
+                    return Err(error(
+                        "E_TASK_CAPTURE: this function value may keep something that tasks cannot share; write the lambda here, or declare it as a Sendable function",
+                    ));
+                }
+                return Ok(None);
+            }
         };
         self.worker_lambda(scope, &syntax, Some(params), Some(result))
             .map(Some)
@@ -992,7 +1004,7 @@ impl Checker<'_> {
         known: Option<Vec<Ty>>,
         mut result: Option<Ty>,
     ) -> Result<TypedValue, String> {
-        let lent = std::mem::take(&mut self.lends_lambda);
+        let lent = std::mem::take(&mut self.lends_lambda) && !syntax.worker;
         let unit = self.signature.unit;
         if let Some(known) = &known
             && known.len() != syntax.params.len()
@@ -1083,19 +1095,17 @@ impl Checker<'_> {
         let environment = ENVIRONMENT + inner.lambda_base;
         let mut locals = Vec::new();
         let mut variables = BTreeMap::new();
-        for (field, Capture { name, ty, set, .. }) in captures.iter().enumerate() {
-            let access = if ty.owner() {
-                Access::Read
-            } else {
-                Access::Copy
-            };
-            let flavor = if *set { BindingFlavor::Rebind } else { read };
-            let local = inner.bind(&mut inside, name.clone(), *ty, access, flavor, None)?;
-            if *set {
-                variables.insert(local, (field, *ty));
+        for (field, capture) in captures.iter().enumerate() {
+            let (name, ty) = (capture.name.clone(), capture.ty);
+            let (access, flavor) = (capture.access, capture.flavor);
+            let local = inner.bind(&mut inside, name, ty, access, flavor, None)?;
+            if capture.set {
+                variables.insert(local, (field, ty));
+            }
+            if capture.set || access == Access::Own {
                 inner.kept_variables.insert(local);
             }
-            locals.push((local, *ty));
+            locals.push((local, ty));
         }
         let (mut code, result) = inner.lambda_body(&mut inside, syntax, result)?;
         let tasks = !inner.tasks.is_empty() || inner.starts_channels;
@@ -1174,7 +1184,9 @@ impl Checker<'_> {
         syntax: &LambdaSyntax,
         result: Option<Ty>,
     ) -> Result<(Vec<Instruction>, Ty), String> {
-        if let [Stmt::Return(Some(value))] = syntax.body.as_slice() {
+        // A wait may stand anywhere in a statement, so a body that waits is one.
+        let whole = result.is_some() && syntax.suspends;
+        if let ([Stmt::Return(Some(value))], false) = (syntax.body.as_slice(), whole) {
             let value = self.expression_expected(scope, value, result)?;
             let result = result.unwrap_or(value.ty);
             let value = self.expect_value(value, result, result.owner())?;
@@ -1200,6 +1212,15 @@ impl Checker<'_> {
             code.push(Instruction::Return(None));
         }
         Ok((code, result))
+    }
+    /// A function value may be called again, so it keeps the objects it owns.
+    pub(super) fn stays_kept(&self, name: &str, binding: &Binding) -> Result<(), String> {
+        if binding.ty.owner() && self.kept_variables.contains(&binding.index) {
+            return Err(error(format!(
+                "E_CAPTURE: {name} belongs to the function value, which may be called again, so it cannot be moved out"
+            )));
+        }
+        Ok(())
     }
     /// The outer bindings that the body uses, read where the value is made. A
     /// `lent` lambda ends with the call that it is an argument of, so it borrows.
@@ -1240,6 +1261,20 @@ impl Checker<'_> {
                 continue;
             };
             let ty = binding.ty;
+            let changed = match binding.flavor.writable() {
+                true => BindingFlavor::RebindMut,
+                false => BindingFlavor::Rebind,
+            };
+            // A variable that moves in stays the value's own, so it can change it.
+            let (access, flavor) = match (sets.contains(&name), ty.owner()) {
+                (true, true) => (Access::Own, changed),
+                (true, false) => (Access::Copy, BindingFlavor::Rebind),
+                (false, true) if !lent && binding.flavor.writable() => {
+                    (Access::Own, BindingFlavor::MutableValue)
+                }
+                (false, true) => (Access::Read, BindingFlavor::Read),
+                (false, false) => (Access::Copy, BindingFlavor::Read),
+            };
             if !self.declarations.captured(ty) {
                 return Err(error(format!(
                     "E_CAPTURE: a function value cannot keep {name}, because of its type"
@@ -1247,12 +1282,14 @@ impl Checker<'_> {
             }
             let set = sets.contains(&name);
             let value = if set {
-                let refused = if lent {
+                let refused = if syntax.worker {
+                    "because several tasks may hold the function"
+                } else if lent {
                     "which is declared outside it, because it is only lent to the call"
                 } else if self.kept_variables.contains(&binding.index) {
                     "which the function value around it keeps"
-                } else if ty.owner() {
-                    "an object that is declared outside it"
+                } else if ty.owner() && !self.replaceable(ty) {
+                    "because a value of its type cannot be replaced"
                 } else if !binding.flavor.rebinds() {
                     "which is not declared with `let`"
                 } else {
@@ -1264,7 +1301,7 @@ impl Checker<'_> {
                     )));
                 }
                 // The variable moves in, so that there is only one of it.
-                self.consume(scope, &name)?.expect(ty, false)?
+                self.consume(scope, &name)?.expect(ty, ty.owner())?
             } else if !ty.owner() || lent {
                 self.expression(scope, &Expr::Name(name.clone()))?
                     .expect(ty, false)?
@@ -1280,6 +1317,8 @@ impl Checker<'_> {
                 ty,
                 value,
                 set,
+                access,
+                flavor,
             });
         }
         if captures.len() > MAX_CAPTURES {
