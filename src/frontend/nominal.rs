@@ -4406,6 +4406,8 @@ struct Signature {
     routine: bool,
     suspends: bool,
     actor: Option<usize>,
+    /// Only instance methods have a receiver. A static method may also take its class.
+    instance_receiver: bool,
     /// `params[0]` is a receiver whose loan is still to be read off the body.
     implicit_receiver: bool,
     params: Vec<Formal>,
@@ -4473,6 +4475,8 @@ struct Declarations {
     /// The extensions that each file declares or imports by name.
     extensions: extension::Active,
     generic_borrows: HashMap<(usize, String, usize), GenericBorrowDispatch>,
+    /// Instance method lookup selects a family before resolving its arity.
+    method_families: HashSet<(usize, String)>,
     method_names: HashMap<(usize, String, usize), usize>,
     /// Methods of copied classes that checked code calls.
     called_copies: RefCell<BTreeSet<usize>>,
@@ -5332,6 +5336,7 @@ impl Declarations {
                 self.static_names
                     .insert((class, function.name, params.len()), index)
             } else {
+                self.method_families.insert((class, function.name.clone()));
                 self.method_names
                     .insert((class, function.name, params.len() - 1), index)
             }
@@ -5353,6 +5358,7 @@ impl Declarations {
             routine: function.routine,
             suspends: function.suspends,
             actor: None,
+            instance_receiver: owner.is_some() && !function.static_method,
             implicit_receiver,
             params,
             result,
@@ -5592,6 +5598,7 @@ impl Declarations {
             function_names: HashMap::new(),
             extensions: HashMap::new(),
             generic_borrows: HashMap::new(),
+            method_families: HashSet::new(),
             method_names: HashMap::new(),
             called_copies: RefCell::new(BTreeSet::new()),
             static_names: HashMap::new(),
@@ -9396,6 +9403,34 @@ impl<'d> Checker<'d> {
         immediately_awaited: bool,
     ) -> Result<TypedValue, String> {
         let unit = self.signature.unit;
+        // Resolve the family before free functions or builtins. A lexical callable
+        // wins, while another local of that name prevents implicit receiver lookup.
+        // Use the explicit member path for visibility, loans and write inference.
+        if let Expr::Name(name) = callee
+            && self.signature.instance_receiver
+            && let Some(class) = self.signature.owner
+            && self
+                .declarations
+                .method_families
+                .contains(&(class, name.clone()))
+        {
+            if let Some(local) = scope.get(name) {
+                if !matches!(local.ty, Ty::Function(_)) {
+                    return Err(error(format!("local '{name}' shadows an instance method")));
+                }
+            } else {
+                if !self
+                    .declarations
+                    .method_names
+                    .contains_key(&(class, name.clone(), args.len()))
+                {
+                    return Err(error(format!("unknown method or arity {name}")));
+                }
+                let receiver = Expr::Name(self.signature.params[RECEIVER].name.clone());
+                let member = Expr::Member(Box::new(receiver), name.clone());
+                return self.call(scope, &member, args, immediately_awaited);
+            }
+        }
         // A completed ordinary call cannot retain a caller-side argument loan.
         // Preserve any earlier enclosing-expression loans and only release
         // the new receiver/argument loans after a non-borrowed result.
