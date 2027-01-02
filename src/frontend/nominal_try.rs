@@ -172,6 +172,7 @@ impl Parser {
                     captures: Vec::new(),
                     body,
                     suspends: true,
+                    finally: true,
                 },
             )
         } else {
