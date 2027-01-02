@@ -3726,6 +3726,8 @@ fn primitive_type(name: &str) -> Option<Ty> {
         _ => return None,
     })
 }
+/// The schemas of `Result` types start here, those of `Option` types below.
+pub(crate) const RESULT_SCHEMAS: i64 = 1 << 21;
 pub(crate) const ERROR_SCHEMA: i64 = 1 << 25;
 
 impl Ty {
@@ -4503,7 +4505,7 @@ impl Declarations {
         // Distinct nominal record schema spaces, independent of class IDs.
         match ty {
             Ty::Option(index) => Some((1 << 20) + index as i64),
-            Ty::Result(index) => Some((1 << 21) + index as i64),
+            Ty::Result(index) => Some(RESULT_SCHEMAS + index as i64),
             _ => None,
         }
     }
@@ -9657,6 +9659,9 @@ impl<'d> Checker<'d> {
                             let payload = self.declarations.sum_payload(receiver.ty, true)?;
                             if payload == Ty::Text {
                                 self.uses_text = true;
+                            }
+                            if let Some(audit) = &mut self.audit {
+                                audit.may_throw(scope);
                             }
                             let value = Value::SumUnwrap(schema, 1, Box::new(receiver.value));
                             return Ok(if payload.owner() {
