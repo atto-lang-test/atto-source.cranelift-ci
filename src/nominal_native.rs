@@ -594,6 +594,8 @@ fn tail_output(function: &Function) -> Option<PreparedOutput> {
 
 struct FunctionGraph<'a> {
     program: &'a Program,
+    /// The functions that each function calls itself.
+    edges: &'a [Vec<usize>],
     lifetimes: &'a array_lifetime::ArrayLifetimes,
     handles: &'a array_lifetime::ArrayLifetimes,
     ids: &'a [Option<FuncId>],
@@ -3383,6 +3385,7 @@ fn build<'a>(
     let lifetimes = array_lifetime::ArrayLifetimes::new(program, array_lifetime::Kind::Arrays);
     let graph = FunctionGraph {
         program,
+        edges: &edges,
         lifetimes: &lifetimes,
         handles: &handles,
         ids: &ids,
