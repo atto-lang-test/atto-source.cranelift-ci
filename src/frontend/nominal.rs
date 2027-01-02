@@ -95,7 +95,7 @@ pub(crate) use generic_actor::{
 };
 pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA, STATE_TEXT_ARRAY};
 #[allow(unused_imports)] // used by the CLI, not the library build
-pub(crate) use messages::actor_messages;
+pub(crate) use messages::{actor_messages, actor_outside};
 pub(crate) use migration::{MailDefault, MailField};
 pub(crate) use stream::StreamStage;
 
@@ -1242,7 +1242,8 @@ impl Parser {
                     if values.len() > MAX_ARGUMENTS {
                         return Err(error("list element limit"));
                     }
-                    if !self.eat(",") {
+                    // A comma can follow the last element too.
+                    if !self.eat(",") || self.peek() == "]" {
                         break;
                     }
                 }
@@ -1504,6 +1505,14 @@ impl Parser {
             let after = self.at;
             if let Some(arguments) = self.call_type_arguments(&value) {
                 value = Expr::Generic(Box::new(value), arguments);
+            }
+            if self.braced_case(&value) {
+                self.at += 1;
+                value = self
+                    .variant_fields(value, depth)?
+                    .map_err(|_| error("enum fields"))?;
+                self.need(")")?;
+                continue;
             }
             if self.peek() == "(" {
                 let mut args = self.arguments(depth + 1)?;
