@@ -49,6 +49,9 @@ jobs:
           git worktree add -q --detach "$RUNNER_TEMP/older" "$older"
           git log -1 --format='older: %h %cd %s' "$older"
           git log -1 --format='newer: %h %cd %s'
+          # Installs the toolchain of each side. Two builds at once cannot install the same one.
+          (cd "$RUNNER_TEMP/older" && cargo --version)
+          cargo --version
           (cd "$RUNNER_TEMP/older" && cargo build --locked --bin orescranelift) & before=$!
           cargo build --locked --bin orescranelift
           wait "$before"
